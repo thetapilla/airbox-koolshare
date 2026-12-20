@@ -1,0 +1,128 @@
+"""Stands in for the core: it installs the rules that sing-box would, prints the same messages and
+reacts to the same signals.
+
+The config decides how it behaves, in the member "fake", and so does the state "core", whose "plans"
+change one run each:
+    check: TEXT               the check ends with this error
+    fail: TEXT                the start ends with this error
+    after: SECONDS, exit: N   it crashes with N after that time on the router's clock
+    delay: SECONDS            the start takes that long, in real time
+    hup, term: false          it ignores the signal
+A config without a tun installs no rules; the log level "warn" hides the messages about the start.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+from fakes import DIR, State, record
+import network
+
+PROC = os.environ["AIRBOX_PROC"]
+
+
+def fatal(text):
+    print(f"FATAL[0000] {text}", flush=True)
+    sys.exit(1)
+
+
+def decode(path):
+    with open(path) as source:
+        text = source.read()
+    try:
+        return json.loads(text)
+    except ValueError as error:
+        fatal(f"decode config at {path}: {error.msg}: row {error.lineno}, column {error.colno}")
+
+
+def queue(total=0, handled=0, pid=None):
+    with open(f"{PROC}/net/netfilter/nfnetlink_queue", "w") as out:
+        if pid:
+            out.write(f"  100 {pid:6} {total:5} 2 65531     0     0 {total + handled:8}  1\n")
+
+
+def phase():
+    try:
+        with open(os.environ["RUN"] + "/phase") as source:
+            return source.read().split("|")[0]
+    except OSError:
+        return ""
+
+
+def run(path):
+    with State("core") as core:
+        plan = core["plans"].pop(0) if core.get("plans") else {}
+    with State("net") as net:
+        leftovers = bool(network.jumps(net))
+    record("core", "run", leftovers)
+    config = decode(path)
+    plan = {**config.get("fake", {}), **plan}
+    quiet = config.get("log", {}).get("level") == "warn"
+    tun = [inbound for inbound in config.get("inbounds", []) if inbound["type"] == "tun"]
+
+    def say(text):
+        if not quiet:
+            print(f"INFO[0000] {text}", flush=True)
+
+    if "fail" in plan:
+        fatal(plan["fail"])
+    numbers = {"redirect": str(100000 + os.getpid())}
+
+    def begin():
+        say("network: updated default interface ppp0, index 28")
+        time.sleep(plan.get("delay", 0))
+        if tun:
+            if os.environ.get("DISABLE_NFTABLES") != "1" or subprocess.run(["iptables", "-w", "-t", "nat", "-S"], stdout=subprocess.DEVNULL).returncode:
+                fatal("start service: start inbound/tun[tun-in]: iptables nat table is required")
+            queue(pid=os.getpid())
+            with State("net") as net:
+                network.install(net, **numbers)
+            for name in os.listdir(f"{PROC}/sys/net/ipv4/conf"):
+                with open(f"{PROC}/sys/net/ipv4/conf/{name}/rp_filter", "w") as out:
+                    out.write("0\n")
+        say("sing-box started (0.10s)")
+
+    def end():
+        with State("net") as net:
+            network.remove(net, **numbers)
+        queue()
+
+    received = []
+    for number in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(number, lambda number, _: received.append(number))
+    begin()
+    while True:
+        if "exit" in plan and phase() == "running":
+            with open(f"{PROC}/uptime") as source:
+                now = float(source.read().split()[0])
+            with open(f"{PROC}/uptime.new", "w") as out:
+                out.write(f"{now + plan['after']:.2f} 0.00\n")
+            os.replace(f"{PROC}/uptime.new", f"{PROC}/uptime")
+            sys.exit(plan["exit"])
+        while received:
+            number = received.pop(0)
+            record("core", signal.Signals(number).name)
+            if number == signal.SIGHUP and plan.get("hup", True):
+                end()
+                begin()
+            elif number == signal.SIGTERM and plan.get("term", True):
+                end()
+                sys.exit(0)
+        time.sleep(0.01)
+
+
+def main():
+    command, args = sys.argv[1], sys.argv[2:]
+    if command == "run":
+        run(args[args.index("-c") + 1])
+    elif command == "check":
+        record("core", "check")
+        path = args[args.index("-c") + 1]
+        if error := decode(path).get("fake", {}).get("check"):
+            fatal(error)
+    elif command == "version":
+        record("core", "version")
+        with State("core") as core:
+            print(f"sing-box version {core.get('version', '1.15.0-beta.4')}\n\nTags: with_quic\nRevision: unknown")

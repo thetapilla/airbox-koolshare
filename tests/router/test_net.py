@@ -2,22 +2,9 @@
 import copy
 from pathlib import Path
 
+import network
+from network import JUMPS, REDIRECT_TABLE, TUN_TABLE
 from support import Router, main
-
-# What sing-box installs with auto_redirect for a tun that covers br0.
-CHAINS = {"nat": ["prerouting", "cont-6", "local-7"], "mangle": ["prerouting-prematch", "prerouting-mark", "include-3", "cont-1", "local-2"],
-          "filter": ["input", "reset"]}
-JUMPS = {"nat": [("PREROUTING", "-j sing-box-prerouting")],
-         "mangle": [("PREROUTING", "-j sing-box-prerouting-prematch"), ("PREROUTING", "-p udp -j sing-box-prerouting-mark"),
-                    ("PREROUTING", "-p icmp -j sing-box-prerouting-mark")],
-         "filter": [("INPUT", "-j sing-box-input"), ("INPUT", "-j sing-box-reset"), ("OUTPUT", "-j sing-box-reset"), ("FORWARD", "-j sing-box-reset")]}
-REDIRECT_TABLE, TUN_TABLE = "734512", "2022"
-
-
-def policy(start=9000, fallback=32768, redirect=REDIRECT_TABLE):
-    return [[1, f"from all lookup {redirect}"], [start, f"from all fwmark 0x2024/0x2025 goto {start + 2}"],
-            [start + 1, f"from all fwmark 0x2023 lookup {TUN_TABLE}"], [start + 2, "from all nop"],
-            [fallback, f"not from all fwmark 0x2024/0x2025 lookup {TUN_TABLE}"]]
 
 
 class NetTests(Router):
@@ -32,16 +19,7 @@ class NetTests(Router):
     def install_rules(self, **numbers):
         """Change the state the way a started core does."""
         net = self.load("net")
-        for tool, tables in (("iptables", CHAINS), ("ip6tables", {name: CHAINS[name] for name in ("mangle", "filter")})):
-            for table, chains in tables.items():
-                for chain in chains:
-                    net[tool][table]["sing-box-" + chain] = ["-i lo -j RETURN"]
-                net[tool][table]["sing-box-" + chains[0]].append(f"-j sing-box-{chains[-1]}")
-                for chain, rule in reversed(JUMPS[table]):
-                    net[tool][table][chain].insert(0, rule)
-        for family in "46":
-            net["rules" + family] += policy(**numbers)
-        net["routes"][numbers.get("redirect", REDIRECT_TABLE)] = ["local 127.0.0.1 dev br0"]
+        network.install(net, **numbers)
         self.store("net", net)
         for name in ("all", "default", "br0", "ppp0"):
             self.sysctl(f"ipv4/conf/{name}/rp_filter", "0")

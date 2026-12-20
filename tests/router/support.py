@@ -68,6 +68,7 @@ class Router(unittest.TestCase):
         self.store("net", {"iptables": tables, "ip6tables": {name: chains for name, chains in tables.items() if name != "nat"},
                            "rules4": rules + other, "rules6": rules + other[1:], "codes": [], "missing": [], "wait": False,
                            "routes": {"52": ["100.64.0.0/10 dev tailscale0"], "100": ["default dev wgc1"], "111": ["default dev tun11"]}})
+        (self.proc / "uptime").write_text("1000.00 9000.00\n")
         for name in ("all", "default", "br0", "ppp0"):
             self.sysctl(f"ipv4/conf/{name}/rp_filter", "-1" if name == "all" else "1")
             self.sysctl(f"ipv6/conf/{name}/accept_ra", "1")
@@ -105,6 +106,75 @@ class Router(unittest.TestCase):
         path = self.dir / "calls.jsonl"
         lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
         return [line for line in lines] if name is None else [line[1:] for line in lines if line[0] == name]
+
+    # The core
+
+    def core(self, *plans, **state):
+        """Install the stand-in for the core, with a home.json that covers the LAN."""
+        target = self.root / "airbox/core/sing-box"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"#!{sys.executable} -IS\nimport sys\nsys.path.insert(0, {str(FAKE.parent)!r})\n"
+                          "sys.dont_write_bytecode = True\nimport fake_core\nfake_core.main()\n")
+        target.chmod(0o755)
+        self.store("core", {"plans": list(plans), **state})
+        self.config("home.json")
+        (self.root / "configs/airbox/.active").write_text("home.json\n")
+        self.store("dbus", {"airbox_enable": "1"})
+
+    def config(self, name, text=None, **fake):
+        """Write a config that makes the stand-in behave as FAKE says."""
+        path = self.root / "configs/airbox" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text if text is not None else json.dumps({"inbounds": [{"type": "tun"}], "fake": fake}))
+
+    def virtual_time(self):
+        """Let sleep and usleep move the router's clock instead of waiting. The file "slept" lists the seconds."""
+        for name in ("sleep", "usleep"):
+            (self.bin / name).write_text("""#!/opt/busybox/ash
+exec 8>>"$AIRBOX_FAKES/clock"
+flock 8
+IFS='. ' read -r seconds hundredths rest <"$AIRBOX_PROC/uptime"
+case ${0##*/} in
+    sleep) add=$(($1 * 100)); echo "$1" >>"$AIRBOX_FAKES/slept";;
+    *) add=$(($1 / 10000));;
+esac
+total=$((seconds * 100 + ${hundredths#0} + add))
+printf '%d.%02d 0.00\\n' $((total / 100)) $((total % 100)) >"$AIRBOX_PROC/uptime.sleep"
+mv -f "$AIRBOX_PROC/uptime.sleep" "$AIRBOX_PROC/uptime"
+exec /opt/busybox/usleep 5000
+""")
+            (self.bin / name).chmod(0o755)
+
+    def slept(self):
+        path = self.dir / "slept"
+        return path.read_text().split() if path.exists() else []
+
+    def service(self, *args, **kwargs):
+        """Run airbox_service as the software center and cron do."""
+        return self.sh('exec "$AIRBOX_ROOT/scripts/airbox_service" "$@"', *args, **kwargs)
+
+    def phase(self):
+        path = self.run_dir / "phase"
+        return path.read_text().split("|")[0] if path.exists() else "stopped"
+
+    def reason(self):
+        return tuple((self.run_dir / "phase").read_text().rstrip("\n").split("|", 3)[2:])
+
+    def reach(self, phase):
+        self.until(lambda: self.phase() == phase, f"the phase {phase}")
+
+    def core_calls(self, what):
+        return len([call for call in self.calls("core") if call[0] == what])
+
+    def processes(self):
+        """The command lines of the plugin's processes."""
+        found = []
+        for path in Path("/proc").glob("[0-9]*/cmdline"):
+            with contextlib.suppress(OSError):
+                line = path.read_bytes().replace(b"\0", b" ").decode(errors="replace")
+                if str(self.root) in line and int(path.parent.name) != os.getpid():
+                    found.append(line)
+        return found
 
     def start(self, code, *args, **kwargs):
         """Start CODE in a shell that has the plugin's library loaded."""

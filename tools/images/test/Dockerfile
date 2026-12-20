@@ -13,5 +13,7 @@ RUN sh busybox.sh
 FROM python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36 AS router
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl >/dev/null && rm -rf /var/lib/apt/lists/*
 COPY --from=busybox /opt/busybox /opt/busybox
+# The scripts name /bin/sh, and that is BusyBox on the router.
+RUN ln -sf /opt/busybox/busybox /bin/sh
 LABEL org.opencontainers.image.source=https://github.com/thetapilla/airbox-koolshare \
       org.opencontainers.image.description="The firmware's shell for the tests of Airbox"

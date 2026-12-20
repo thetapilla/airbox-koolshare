@@ -86,17 +86,32 @@ class LibTests(Router):
         self.assertEqual({len(row) for row in rows}, {3})
         self.assertEqual((self.run_dir / "log.gen").read_text(), "1\n")
 
+    def core_says(self, *lines, name="home.json", **env):
+        self.sh('printf "%s\n" "$@" | (shift $#; ab_logger "$NAME")', *lines, env={"NAME": name, **env})
+
     def test_core_output_gets_a_time_and_loses_the_cores_own(self):
-        self.sh(r'''printf '%s\n' "+0800 2026-12-20 12:00:01 INFO network: up" "INFO[0003] tab	here" "plain" |
-                    awk -v out="$RUN/log" -v trim="$AB_TRIM" -v max="$AB_LOG_MAX" "$AB_LOGGER"''')
-        self.assertEqual([row[1:] for row in self.log_lines()], [["c", "INFO network: up"], ["c", "INFO[0003] tab here"], ["c", "plain"]])
+        self.core_says("+0800 2026-12-20 12:00:01 INFO network: up", "INFO[0003] tab\there", "plain", "WARN[0012] [88 5ms] x[0]")
+        self.assertEqual([row[1:] for row in self.log_lines()],
+                         [["c", "INFO network: up"], ["c", "INFO tab here"], ["c", "plain"], ["c", "WARN [88 5ms] x[0]"]])
 
     def test_core_output_is_bounded_too(self):
-        self.sh('''i=0; while [ "$i" -lt 60 ]; do printf '%01000d\n' "$i"; i=$((i + 1)); done |
-                   awk -v out="$RUN/log" -v trim="$AB_TRIM" -v max=20000 "$AB_LOGGER"''', env={"AIRBOX_LOG_MAX": "20000"})
+        self.core_says(*(f"{number:01000}" for number in range(60)), AIRBOX_LOG_MAX="20000")
         self.assertLess((self.run_dir / "log").stat().st_size, 21100)
         self.assertEqual(int(self.log_lines()[-1][2]), 59)
         self.assertGreater(int((self.run_dir / "log.gen").read_text()), 0)
+
+    def test_core_output_tells_how_the_start_went(self):
+        self.core_says("WARN[0000] old option")
+        self.assertEqual([name for name in ("talks", "started", "fatal") if (self.run_dir / name).exists()], [])
+        self.core_says("INFO[0000] network: up")
+        self.assertEqual([name for name in ("talks", "started", "fatal") if (self.run_dir / name).exists()], ["talks"])
+        self.core_says("+0800 2026-12-20 12:00:01 INFO sing-box started (3.20s)")
+        self.assertTrue((self.run_dir / "started").exists())
+        # The core names the copy that it runs; the user knows the config by its name.
+        odd = 'a\\n & "b".json'
+        self.core_says(f"FATAL[0000] decode config at {self.run_dir}/config.json: row 3, column 7", name=odd)
+        self.assertEqual((self.run_dir / "fatal").read_text(), f"decode config at {odd}: row 3, column 7\n")
+        self.assertEqual(self.log_lines()[-1][2], f"FATAL decode config at {odd}: row 3, column 7")
 
     def test_flush_works_without_the_fsync_command(self):
         self.sh('ab_flush "$RUN/lock"')
@@ -106,11 +121,11 @@ class LibTests(Router):
         self.assertEqual(self.calls("sync"), [[]])
 
     def test_phase_round_trips(self):
-        before = int(time.time())
+        # The time since the boot, which does not jump when the router sets its clock.
+        (self.proc / "uptime").write_text("1234.56 99.00\n")
         self.sh('ab_phase_set gaveup config "bad | value\nhere"')
         out = self.sh(r'ab_phase; printf "%s\n" "$AB_PHASE" "$AB_REASON" "$AB_TEXT" "$AB_SINCE"').splitlines()
-        self.assertEqual(out[:3], ["gaveup", "config", "bad | value here"])
-        self.assertTrue(before <= int(out[3]) <= time.time())
+        self.assertEqual(out, ["gaveup", "config", "bad | value here", "1234"])
         # Without a record the plugin is stopped.
         (self.run_dir / "phase").unlink()
         self.assertEqual(self.sh('ab_phase; echo "$AB_PHASE $AB_REASON$AB_TEXT"'), "stopped \n")

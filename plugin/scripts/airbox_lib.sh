@@ -77,18 +77,35 @@ ab_log_trim() { sh -c "$AB_TRIM" sh "$RUN/log" $((AB_LOG_MAX / 2)); }
 AB_TRIM='tail -c "$2" "$1" | sed 1d >"$1.new" && mv -f "$1.new" "$1" &&
     echo $(($(cat "$1.gen" 2>/dev/null || echo 0) + 1)) >"$1.gen.new" && mv -f "$1.gen.new" "$1.gen"'
 
-# The awk program that writes the core's output to the log.
-AB_LOGGER='
-function trimmed() { system("sh -c \047" trim "\047 sh \047" out "\047 " int(max / 2)); size = int(max / 2) }
-BEGIN { while ((getline line < out) > 0) size += length(line) + 1; close(out) }
-{
-    sub(/^[+-][0-9][0-9][0-9][0-9] [0-9]+-[0-9]+-[0-9]+ [0-9:]+ /, "")
-    gsub(/\t/, " ")
-    line = systime() "\tc\t" $0
-    print line >> out
-    close(out)
-    if ((size += length(line) + 1) > max) trimmed()
-}'
+# Writes the core's output from stdin to the log, without the core's own time
+# and with NAME for the copy of the config that it runs. Three files tell the
+# guard how the start went: "started", "talks" once the core's log level shows
+# such messages at all, and "fatal" with the reason for an exit. This ends a
+# pipeline, and exec saves the shell that would wait there.
+ab_logger() {
+    AB_NAME=$1 exec awk -v run="$RUN" -v trim="$AB_TRIM" -v max="$AB_LOG_MAX" '
+        function trimmed() { system("sh -c \047" trim "\047 sh \047" log_file "\047 " int(max / 2)); size = int(max / 2) }
+        function mark(name, text) { print text > (run "/" name); close(run "/" name) }
+        BEGIN {
+            log_file = run "/log"
+            config = run "/config.json"
+            while ((getline line < log_file) > 0) size += length(line) + 1
+            close(log_file)
+        }
+        {
+            sub(/^[+-][0-9][0-9][0-9][0-9] [0-9]+-[0-9]+-[0-9]+ [0-9:]+ /, "")
+            if (match($0, /^[A-Z]+\[[0-9]+\] /)) $0 = substr($0, 1, index($0, "[") - 1) substr($0, RLENGTH)
+            if (at = index($0, config)) $0 = substr($0, 1, at - 1) ENVIRON["AB_NAME"] substr($0, at + length(config))
+            gsub(/\t/, " ")
+            if (!talks && /^(TRACE|DEBUG|INFO) /) { talks = 1; mark("talks", "") }
+            if (/^INFO sing-box started \(/) mark("started", "")
+            if (/^FATAL /) mark("fatal", substr($0, 7))
+            line = systime() "\tc\t" $0
+            print line >> log_file
+            close(log_file)
+            if ((size += length(line) + 1) > max) trimmed()
+        }'
+}
 
 # Sets AB_LINE to TEXT on one line.
 ab_one_line() {
@@ -120,10 +137,15 @@ ab_reply() {
     fi
 }
 
+# Sets AB_UPTIME to the seconds since the boot. Unlike the time of day it does
+# not jump when the router sets its clock.
+ab_uptime() { IFS=. read -r AB_UPTIME _ <"$PROC/uptime"; }
+
 # What the plugin is doing: "phase|since|reason|text".
 ab_phase_set() {
     ab_one_line "${3:-}"
-    printf '%s|%s|%s|%s\n' "$1" "$(date +%s)" "${2:-}" "$AB_LINE" >"$RUN/phase.new" && mv -f "$RUN/phase.new" "$RUN/phase"
+    ab_uptime
+    printf '%s|%s|%s|%s\n' "$1" "$AB_UPTIME" "${2:-}" "$AB_LINE" >"$RUN/phase.new" && mv -f "$RUN/phase.new" "$RUN/phase"
 }
 
 ab_phase() {
