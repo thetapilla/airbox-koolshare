@@ -19,9 +19,10 @@ export class Router {
   close() { this.server.closeAllConnections(); this.server.close(); }
 
   // What a test may change: how long the parts of an action take; how many milliseconds lie between what an action, such as
-  // "poll", has done and its answer; how long the next files take to arrive; whether the storage is full; and an error that
-  // every longer action ends with.
-  calm() { Object.assign(this, { skin: 'ASUSWRT', pause: 120, late: {}, reads: [], full: false, refuse: null }); }
+  // "poll", has done and its answer; how long the next files take to arrive; how long the next choices of a channel take before
+  // they are stored; whether the storage is full; an error that every longer action ends with; and the time that files get.
+  calm() { Object.assign(this, { skin: 'ASUSWRT', pause: 120, late: {}, reads: [], waits: [], full: false, refuse: null, frozen: null }); }
+  stamp() { return this.frozen ?? now(); }
   reset(configs = {}) {
     Object.assign(this, { configs: new Map(), active: '', phase: 'stopped', reason: '', text: '', since: now(), enabled: false, memory: 0, task: null, channel: 'beta', dpi: false,
       core: { id: '1.15.0-beta.4-r1', edition: 'lite', arch: 'arm64', size: 9363456 }, generation: (this.generation || 100) + 1, log: '', broken: '', offers: {}, update: null });
@@ -71,13 +72,14 @@ export class Router {
     const words = this.check(name, text), live = name === this.active && this.enabled;
     if (live && words) return { state: 'failed', error: 'check_failed', saved: false, message: words };
     if (this.full) return { state: 'failed', error: 'no_space', saved: false };
-    this.configs.set(name, { text, time: now() });
+    this.configs.set(name, { text, time: this.stamp() });
     if (!live) return { saved: true, message: words };
     await this.halt(); const failed = await this.boot();
     return failed ? { state: 'failed', error: 'start_failed', saved: true, message: failed } : { saved: true };
   }
-  async replace(channel, edition, force) {
+  async replace(channel, edition, core, force) {
     const offer = this.offers[channel], size = edition === 'full' ? 14600000 : 9363456;
+    this.shown = core;
     for (let k = 0; k <= 4; k++) { this.task = { ...this.task, stage: 'download', size, done: size * k / 4 }; await sleep(this.pause); }
     if (this.update && !(this.update.error === 'rejected' && force)) return { state: 'failed', ...this.update };
     this.task = { ...this.task, stage: 'switch' }; await sleep(this.pause);
@@ -92,8 +94,9 @@ export class Router {
     const has = name => this.configs.has(name), busy = this.task?.state === 'running', name = args[0] && /^[\w-]+$/.test(args[0]) ? unwire(args[0]) : '';
     if (action === 'poll') return this.poll(args);
     if (action === 'log_clear') { this.log = ''; this.generation++; return {}; }
-    if (action === 'channel') { this.channel = args[0]; return {}; }
+    if (action === 'channel') { await sleep(this.waits.shift() || 0); this.channel = args[0]; return {}; }
     if (action === 'read') { if (!has(name)) return 'not_found'; const file = `airbox-${this.id}.txt`; this.lent.set(file, this.configs.get(name).text); return { file }; }
+    if (action === 'log_read') { const file = `airbox-${this.id}.txt`; this.lent.set(file, this.log); return { file }; }
     if (busy) return 'busy';
     switch (action) {
       case 'add': { const text = this.take(args[1]); if (text === undefined) return 'no_upload'; if (!/\.jsonc?$/i.test(name) || /^\.|\//.test(name)) return 'bad_name';
@@ -111,7 +114,7 @@ export class Router {
         return this.job('check', name, async () => { const message = this.check(name, text); return message ? { state: 'failed', error: 'check_failed', message } : {}; }); }
       case 'core_check': return this.job('core_check', '', async () => { const offer = this.offers[args[0]]; if (this.update?.error === 'offline') return { state: 'failed', error: 'offline' };
         return offer ? { relation: this.relation(offer, args[1]), core: offer, edition: args[1], arch: 'arm64', size: args[1] === 'full' ? 14600000 : 9363456 } : { relation: 'none' }; });
-      case 'core_update': return this.job('core_update', '', () => this.replace(args[0], args[1], args[2]));
+      case 'core_update': return this.job('core_update', '', () => this.replace(...args));
       default: return 'bad_request';
     }
   }
