@@ -194,6 +194,8 @@ prepare
 ab_phase
 was=$AB_PHASE
 case $was in stopped) ;; *) echo "正在停止核心…"; changed=1; ab_stop;; esac
+# The page's download of a new core holds no lock, and would go on with the old scripts.
+ab_download_end
 replace
 register
 if [ "$was" != stopped ]; then

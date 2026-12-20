@@ -195,6 +195,16 @@ exec /opt/busybox/usleep 5000
                     found.append(line)
         return found
 
+    def commands(self):
+        """The command lines of everything that this test has started and that still runs."""
+        found = []
+        for path in Path("/proc").glob("[0-9]*/cmdline"):
+            with contextlib.suppress(OSError):
+                line = path.read_bytes().replace(b"\0", b" ").decode(errors="replace")
+                if str(self.dir) in line and int(path.parent.name) != os.getpid():
+                    found.append(line)
+        return found
+
     def start(self, code, *args, **kwargs):
         """Start CODE in a shell that has the plugin's library loaded."""
         prologue = 'export PATH="$AIRBOX_PATH"\n' if not self.loads_plugin else (

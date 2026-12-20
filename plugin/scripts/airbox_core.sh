@@ -24,15 +24,18 @@ ab_process() {
 ab_guard() { ab_process guard airbox_service; }
 ab_core() { ab_process core "$DATA/core/sing-box"; }
 
-# Prints every process of the core, noted or not.
-ab_cores() {
+# Prints the processes that have TEXT in their command line.
+ab_processes() {
     local path line
     for path in /proc/[0-9]*; do
         line=
         { read -r line <"$path/cmdline"; } 2>/dev/null
-        case $line in *"$DATA/core/sing-box"*) echo "${path#/proc/}";; esac
+        case $line in *"$1"*) echo "${path#/proc/}";; esac
     done
 }
+
+# Prints every process of the core, noted or not.
+ab_cores() { ab_processes "$DATA/core/sing-box"; }
 
 # Sets AB_OTHER to another plugin that handles the LAN's traffic now.
 ab_conflict() {
@@ -323,6 +326,12 @@ ab_end() {
         tries=$((tries + 1))
     done
     kill -KILL "$@" 2>/dev/null
+}
+
+# Ends the page's download of a new core, which holds no lock.
+ab_download_end() {
+    ab_end 2 $(ab_processes "$KSROOT/scripts/airbox_api") $(ab_processes "$RUN/new.")
+    rm -f "${RUN:?}"/new.*
 }
 
 # Stops the core and puts the network back. It works in every state, and twice.

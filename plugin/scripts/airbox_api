@@ -111,13 +111,15 @@ ab_name() { AB_NAME_ARG=$(ab_decode "${1:-}") && [ -n "$AB_NAME_ARG" ] || ab_fai
 ab_quick() { ! ab_job && ab_lock_wait 10 || ab_fail busy; }
 
 # Answers that the action KIND has begun and waits for its turn. NAME is the
-# config that it is about.
+# config that it is about. The actions about a new core first download something.
+# They need no turn for that, and ab_update waits for its own afterwards.
 ab_begin() {
     AB_KIND=$1 AB_ABOUT=${2:-}
     ! ab_job || ab_fail busy
     echo $$ >"$RUN/job"
     ab_task "$AB_KIND" running "" "$AB_ABOUT"
     ab_reply "{\"ok\":true,\"task\":\"$AB_TASK\"}"
+    case $1 in core_*) return 0;; esac
     ab_lock_wait 90 && return 0
     ab_task "$AB_KIND" failed "" "$AB_ABOUT" '"error":"busy"'
     exit 0

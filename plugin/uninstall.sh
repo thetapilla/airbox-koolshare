@@ -13,6 +13,7 @@ done
 if [ "$whole" = 1 ] && ab_init; then
     ab_lock_wait 60 || { echo "插件的另一个操作还没结束，请稍后再卸载"; exit 1; }
     ab_stop
+    ab_download_end
 else
     echo "插件文件不完整，直接删除。如果网络不正常，请重启路由器。"
     cru d airbox
