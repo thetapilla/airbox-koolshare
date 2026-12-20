@@ -73,6 +73,21 @@ class CoreBuildTests(unittest.TestCase):
             with mock.patch.dict(core_build.RECIPE["max_size"], lite=3), self.assertRaises(SystemExit):
                 core_build.build(plan, "lite", "arm64")
 
+    def test_a_core_from_before_without_its_file_is_built_again(self):
+        plan = {"version": "1.15.0-beta.4", "commit": "c" * 40, "go": "1.27.5"}
+
+        class Rebuild(Exception):
+            pass
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(core_build, "CORES", Path(folder)):
+            target = Path(folder) / core_build.core_id(plan["version"]) / "lite/arm64"
+            target.mkdir(parents=True)
+            (target / "build.json").write_text(json.dumps({"recipe": core_build.fingerprint(plan, "lite"), "sha256": "0" * 64}))
+            with mock.patch.object(core_build.shutil, "rmtree", side_effect=Rebuild), self.assertRaises(Rebuild):
+                core_build.build(plan, "lite", "arm64")
+            (target / "build.json").write_text("{")
+            with mock.patch.object(core_build.shutil, "rmtree", side_effect=Rebuild), self.assertRaises(Rebuild):
+                core_build.build(plan, "lite", "arm64")
+
     def test_core_id_names_version_and_build(self):
         self.assertEqual(core_build.core_id("1.15.0-beta.4"), f"1.15.0-beta.4-r{core_build.RECIPE['build']}")
         for version in ("v1.15.0", "1.15", "1.15.0-beta", "1.15.0-beta.4-r1", "1.15.0;id", "../1.15.0"):

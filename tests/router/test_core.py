@@ -121,6 +121,48 @@ class CoreTests(Router):
                 self.assertEqual((self.core_calls("run"), set(self.rules().values()), "airbox" in self.load("cru")),
                                  (runs, {1} if enabled == "1" else set(), enabled == "1"))
 
+    def test_a_stop_that_was_cut_off_before_the_guard_ended(self):
+        # The guard noted afterwards that the core runs: the stop's own note tells the minute task.
+        self.run_core()
+        pid = self.pid()
+        self.sh(': >"$RUN/stop"')
+        self.store("dbus", {"airbox_enable": "0"})
+        self.service("watch")
+        self.reach("stopped")
+        self.assertFalse(os.path.exists(f"/proc/{pid}/exe"))
+        self.assertEqual((self.rules(), "airbox" in self.load("cru"), self.core_calls("run")), ({}, False, 1))
+
+    def test_a_stop_from_the_command_line_is_not_cut_off(self):
+        # Ctrl-C or the end of the SSH session must not leave it half done: the minute task would start the core again.
+        self.run_core({"term": False})
+        stop = self.start('exec "$AIRBOX_ROOT/scripts/airbox_service" stop')
+        self.until(lambda: self.phase() == "stopping", "the stop")
+        for number in (signal.SIGINT, signal.SIGHUP):
+            os.killpg(stop.pid, number)
+        stop.communicate(timeout=60)
+        self.reach("stopped")
+        self.service("watch")
+        self.assertEqual((self.phase(), self.core_calls("run"), self.rules()), ("stopped", 1, {}))
+
+    def test_a_guard_that_comes_too_late_does_nothing(self):
+        # Its start took so long that another one has begun, or it was stopped, before it got going.
+        self.sh(':')
+        for note in ("1\n", None):
+            with self.subTest(note):
+                if note:
+                    (self.run_dir / "guard").write_text(note)
+                else:
+                    (self.run_dir / "guard").unlink()
+                guard = self.start('exec "$AIRBOX_ROOT/scripts/airbox_service" run now')
+                self.assertEqual(guard.wait(30), 0)
+                self.assertEqual((self.core_calls("run"), self.phase()), (0, "stopped"))
+
+    def test_a_restart_from_the_command_line_keeps_to_the_switch(self):
+        self.store("dbus", {"airbox_enable": "0"})
+        result = self.run_sh('exec "$AIRBOX_ROOT/scripts/airbox_service" restart')
+        self.assertEqual((result.returncode, self.core_calls("run"), self.phase()), (1, 0, "stopped"))
+        self.assertIn("开关", result.stdout)
+
     def test_what_is_left_of_the_last_run_does_not_disturb_the_next(self):
         # The shell that waits for the old core gets no time to write down its end until the new one runs.
         self.run_core()
@@ -444,6 +486,27 @@ class CoreTests(Router):
         self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "核心启动了 3 分钟还没完成\n", ""))
         self.assertEqual((self.active(), self.phase(), set(self.rules().values())), ("home.json", "running", {1}))
 
+    def test_switch_that_cannot_go_back(self):
+        # The old config went away meanwhile: the new one stays selected, and nobody claims otherwise.
+        self.run_core()
+        self.config("travel.json")
+        stubs = ('tries=0; ab_start() { :; }; ab_stop() { :; }; ab_phase() { AB_PHASE=running; }; '
+                 'ab_started() { tries=$((tries + 1)); [ $tries != 1 ] && return 0; rm -f "$CONF/home.json"; AB_TEXT="start service: port taken"; return 1; }; ')
+        result = self.locked(stubs + 'ab_use travel.json; echo "$? $tries"')
+        self.assertEqual(result.stdout, "start service: port taken\n2 1\n")
+        self.assertEqual(self.active(), "travel.json")
+        log = (self.run_dir / "log").read_text()
+        self.assertNotIn("已换回", log)
+        self.assertIn("没能换回 home.json", log)
+
+    def test_a_switch_while_the_switch_cannot_be_read(self):
+        # The software center's database does not answer for a moment. The core that runs is still the one that matters.
+        self.run_core()
+        self.config("travel.json")
+        (self.bin / "dbus").write_text("#!/opt/busybox/ash\nexit 1\n")
+        self.assertEqual(self.locked("ab_use travel.json").returncode, 0)
+        self.assertEqual((self.active(), self.phase(), self.core_calls("run")), ("travel.json", "running", 2))
+
     def test_switch_does_not_go_back_to_one_that_did_not_work(self):
         self.config("home.json", fail="create service: no")
         self.run_core(phase="gaveup")
@@ -573,6 +636,42 @@ class CoreTests(Router):
         self.service("start_nat")
         self.until(lambda: self.core_calls("SIGHUP") == 1 and self.phase() == "running", "the second look")
         self.until(lambda: "disturbed" not in (self.run_dir / "hooks").read_text(), "the list of the rules")
+
+    def lost_during_the_start(self, tun, lose, there):
+        """Let the firmware take rules away after the core installed them and before it says that it has started."""
+        self.level("info", tun=tun, slow=[[0, 30]])
+        self.service("start")
+        self.until(there, "the rules")
+        lose()
+        self.reach("running")
+        # Nobody tells the plugin, and the rules come back all the same.
+        self.until(lambda: self.core_calls("SIGHUP") == 1 and "disturbed" not in (self.run_dir / "hooks").read_text(), "the second look")
+        self.until(there, "the rules again")
+        self.assertEqual((self.core_calls("run"), (self.run_dir / "events").exists()), (1, False))
+
+    def test_a_table_lost_during_the_start_is_noticed(self):
+        # At a boot the firmware rebuilds its firewall while the core starts, and runs the hook seconds later.
+        nat = lambda: [jump for jump in self.rules() if jump[1] == "nat"]
+        self.lost_during_the_start(TUN, lambda: self.lose("nat"), nat)
+        self.assertIn("iptables nat -A PREROUTING -j sing-box-prerouting", (self.run_dir / "hooks").read_text().splitlines())
+
+    def test_policy_rules_lost_during_the_start_are_noticed(self):
+        def lose():
+            with self.state_of("net") as net:
+                for family in ("rules4", "rules6"):
+                    net[family] = [rule for rule in net[family] if rule not in network.ROUTE_ONLY]
+        self.lost_during_the_start({"type": "tun", "auto_route": True}, lose,
+                                   lambda: [rule for rule in self.load("net")["rules4"] if rule in network.ROUTE_ONLY] == network.ROUTE_ONLY)
+
+    def test_a_core_that_installs_less_is_reloaded_once_at_most(self):
+        # What it installed after a quiet reload is what it installs.
+        self.level("info", only=["mangle"])
+        self.run_core()
+        self.until(lambda: "disturbed" not in (self.run_dir / "hooks").read_text(), "a list without doubts")
+        for _ in range(3):
+            self.service("watch")
+        self.until(lambda: not [line for line in self.processes() if "airbox_service recheck" in line], "the rechecks")
+        self.assertEqual((self.core_calls("SIGHUP") <= 1, self.core_calls("run")), (True, 1))
 
     def test_firewall_event_during_a_switch(self):
         self.run_core()

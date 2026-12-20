@@ -42,7 +42,7 @@
 
 ### 持续集成
 
-[Plugin checks](../.github/workflows/test.yml) 在每次推送和拉取请求时运行除真实固件以外的全部检查。路由器脚本的测试分三片，按 [tests/durations.json](../tests/durations.json) 里记下的耗时分配。耗时变化大时，用最近一次运行刷新它：
+[Plugin checks](../.github/workflows/test.yml) 在每次推送和拉取请求时运行除真实固件和 `smoke_core.py` 以外的全部检查；四个核心的冒烟测试在 [Core release](../.github/workflows/core-release.yml) 编译新核心时运行。路由器脚本的测试分三片，按 [tests/durations.json](../tests/durations.json) 里记下的耗时分配。耗时变化大时，用最近一次运行刷新它：
 
 ```sh
 python3 tools/update_test_durations.py <RUN_ID>

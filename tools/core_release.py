@@ -122,14 +122,19 @@ def published(github, name, public):
     return cores
 
 
-def release_core(github, version, folder, key, public, target):
-    """Make a public release of the four cores of VERSION and return their descriptions."""
+def release_core(github, version, folder, key, public, target, listed=()):
+    """Make a public release of the four cores of VERSION and return their descriptions. LISTED are the cores of the list
+    that routers and the mirror have now."""
     name = core_id(version)
     tag = f"core-v{name}"
     cores = [json.loads((folder / name / edition / arch / "build.json").read_text()) for edition in EDITIONS for arch in ARCHES]
     # Each was built on a machine of its own, which asked upstream for the version itself.
     if len({(core["commit"], core["go"]) for core in cores}) != 1:
         raise SystemExit(f"{tag}: the four cores were not built from the same source. Run the workflow again")
+    # A release that is gone may still be named by that list. Other files must not take the place of its files.
+    named = {core_index.path(core): core["sha256"] for core in listed if core["id"] == name}
+    if named and named != {core_index.path(core): core["sha256"] for core in cores}:
+        raise SystemExit(f"{tag}: the published list names other files. Raise the build number in tools/core_recipe.json")
     existing = github.release(tag)
     if existing is not None and not existing["isDraft"]:
         listed = published(github, name, public)
@@ -165,23 +170,28 @@ def release_core(github, version, folder, key, public, target):
 
 def publish(github, plan, folder, key, public=core_index.PUBLIC_KEY, target="main"):
     """Carry out a plan of tools/core_plan.py. Returns whether the list of cores has changed."""
+    current = github.fetch("core-feed/index.txt", missing=True)
+    listed = core_index.read(current.decode(), public) if current is not None else (NONE, [])
     cores = {}
     for version in plan["build"]:
-        cores[core_id(version)] = release_core(github, version, folder, key, public, target)
+        cores[core_id(version)] = release_core(github, version, folder, key, public, target, listed[1])
     for name in sorted({name for name in plan["channels"].values() if name} - set(cores)):
         cores[name] = published(github, name, public)
     offered = [core for name, found in cores.items() if name in plan["channels"].values() for core in found]
     text = core_index.render(plan["channels"], offered)
-    current = github.fetch("core-feed/index.txt", missing=True)
-    if current is not None and core_index.render(*core_index.read(current.decode(), public)) == text:
+    if current is not None and core_index.render(*listed) == text:
         return False
     with tempfile.TemporaryDirectory() as temporary:
         index = Path(temporary) / "index.txt"
         index.write_text(signed(text, key, public))
-        if github.release("core-feed") is None:
+        feed = github.release("core-feed")
+        if feed is None:
             github.create("core-feed", "Core feed", FEED_NOTES, [index], target, draft=False)
         else:
             github.upload("core-feed", index)
+            # An earlier run may have stopped before the release was public.
+            if feed["isDraft"]:
+                github.publish("core-feed")
     return True
 
 

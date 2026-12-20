@@ -155,20 +155,25 @@ undo() {
     settings=$(dbus list airbox_; dbus list "$KEYS")
     echo "$settings" | while IFS='=' read -r name value; do [ -z "$name" ] || dbus remove "$name"; done
     while IFS= read -r line; do dbus set "$line"; done <"$STAGE/dbus"
-    [ "$whole" = 1 ] || { echo "没能全部恢复，原来的文件在 $STAGE/old"; return 1; }
+    [ "$({ dbus list airbox_ && dbus list "$KEYS"; } 2>/dev/null)" = "$(cat "$STAGE/dbus")" ] || whole=0
+    [ "$whole" = 1 ] || { echo "没能全部恢复，原来的文件和设置在 $STAGE"; return 1; }
 }
 
 finish() {
-    local code=$?
+    local code=$? version=
     trap - EXIT HUP INT TERM
-    exec 8>&-
     if [ "$done" = 0 ]; then
         ! undo || [ "$staged" = 0 ] || rm -rf "${STAGE:?}"
-        if [ -n "$old_version" ]; then
+        # What is installed now: another installer may have been at work meanwhile.
+        installed
+        [ -n "$version" ] || version=$old_version
+        if [ -n "$version" ]; then
             code=2
-            dbus set "${KEYS}version=$old_version"
+            dbus set "${KEYS}version=$version"
             [ "$changed" = 0 ] || echo "已恢复成安装前的样子。"
         fi
+        # Whatever the old version starts must not hold the lock for the page's actions.
+        exec 8>&-
         if [ "$was" != stopped ] && [ "$changed" = 1 ]; then
             ab_unlock
             "$KSROOT/scripts/airbox_service" restart >/dev/null 2>&1
@@ -178,9 +183,12 @@ finish() {
     exit "$code"
 }
 
-# The version that is installed now, by its own file: the software center has
-# already removed what it knew about it.
-[ ! -f "$KSROOT/airbox/version" ] || read -r old_version <"$KSROOT/airbox/version"
+# Sets VERSION to the version that is installed, by its own file: the software
+# center has already removed what it knew about it.
+installed() { version=; [ ! -f "$KSROOT/airbox/version" ] || read -r version <"$KSROOT/airbox/version"; }
+
+installed
+old_version=$version
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 check_platform
@@ -192,7 +200,10 @@ for lib in lib store net core; do . "$PKG/scripts/airbox_$lib.sh"; done
 ab_init || fail "不能使用 $RUN，它不属于 root 或者是一个链接"
 umask 022
 ab_lock_wait 60 || fail "插件的另一个操作还没结束，请稍后再装"
-had_run=$found
+# Only a first installation may take away the folder that it made itself. Until
+# now another installer may have been at work.
+installed
+[ -n "$version" ] || had_run=$found
 missing=$(echo $(ab_kernel_missing))
 [ -z "$missing" ] || fail "这台路由器的内核缺少核心需要的功能：$missing"
 choose_core
@@ -205,7 +216,6 @@ case $was in stopped) ;; *) echo "正在停止核心…"; changed=1; ab_stop;; e
 ab_jobs_end
 replace
 register
-exec 8>&-
 if [ "$was" != stopped ]; then
     echo "正在启动核心…"
     umask 077
@@ -217,6 +227,7 @@ if [ "$was" != stopped ]; then
     fi
 fi
 done=1
+exec 8>&-
 rm -rf "${STAGE:?}"
 if [ "$new_core" = 1 ]; then echo "Airbox $(cat "$PKG/version") 已安装，核心是 $core_id ${core_edition}。"
 else echo "Airbox $(cat "$PKG/version") 已安装，核心和配置保持不变。"

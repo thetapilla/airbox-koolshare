@@ -135,6 +135,7 @@ class CoreSource(Router):
         """Publish an index with these channels and every core that was offered."""
         body = "".join(["airbox-core-index 1\n", *(f"channel {name} {channels.get(name, '-')}\n" for name in ("release", "rc", "beta", "alpha")),
                         *(line + "\n" for line in sorted(self.offers.values()))])
+        self.channels = channels
         (self.dir / "body").write_text(body)
         signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key or self.key, self.dir / "body"], check=True, stdout=subprocess.PIPE).stdout
         text = edit(body + f"signature {base64.b64encode(signature).decode()}\n")
@@ -149,9 +150,10 @@ class CoreSource(Router):
         self.assertEqual(result.stderr, "")
         return result.returncode, result.stdout.strip()
 
-    def update(self, *args, code=0):
-        """Replace the core, and return what was printed."""
-        result = self.run_sh('ab_update "$@"', *args)
+    def update(self, channel, edition, *force, core=None, code=0):
+        """Replace the core, and return what was printed. CORE is the one that the user was shown: the one that the
+        published list offers, unless named."""
+        result = self.run_sh('ab_update "$@"', channel, edition, core or getattr(self, "channels", {}).get(channel) or "1.0.0-r1", *force)
         self.assertEqual((result.returncode, result.stderr), (code, ""), result.stdout)
         return result.stdout.rstrip("\n")
 

@@ -104,12 +104,15 @@ async function change(...params) {
 }
 const wire = name => btoa(String.fromCharCode(...new TextEncoder().encode(name))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 async function upload(content) {
-  const tag = String(1e8 + Math.floor(Math.random() * 8e8)), name = `airbox-${tag}.up`, form = new FormData();
-  form.append(name, new Blob([content]), name);
+  const tag = String(1e8 + Math.floor(Math.random() * 8e8)), name = `airbox-${tag}.up`, form = new FormData(), blob = new Blob([content]);
+  if (blob.size > 1048576) throw new Refused('too_big');
+  form.append(name, blob, name);
   await ask('/_upload', { method: 'POST', body: form });
   return tag;
 }
-const read = async name => (await ask('/_temp/' + (await call('read', wire(name))).file)).text();
+// A file that the router lends for a moment: a config, or the log.
+const lent = async (...params) => (await ask('/_temp/' + (await call(...params)).file)).text();
+const read = name => lent('read', wire(name));
 
 // Longer actions: the router answers at once, and the result comes with a later poll.
 const open_tasks = new Map();
@@ -247,17 +250,19 @@ function take(answer, whole) {
   }
   if (whole || phase !== S.phase || worked !== busy()) rows();
 }
-// The router's list is the truth. What the page knows about a config stays as long as its file has not changed.
+// The router's list is the truth. What the page knows about a config stays as long as its file has not changed. The first list
+// after the page's own save tells about that save, as far as the size is the one of what was saved.
 function reconcile(configs) {
   const known = new Map(S.list.map(c => [c.name, c]));
   S.list = configs.map(({ name, size, time }) => {
     const c = known.get(name) || cfg(name);
     known.delete(name);
-    if (c.size !== size || c.time !== time) {
-      if (c.size !== null && !c.fresh) { c.saved = null; if (c.ed && !c.ed.hidden && !dirty(c)) load(c, true); }
-      Object.assign(c, { size, time, fresh: false });
+    if ((c.size !== size || c.time !== time) && c.size !== null && c.fresh !== size) {
+      // A reading that has not come back yet is from before.
+      c.saved = c.loading = null;
+      if (c.ed && !c.ed.hidden && !dirty(c)) load(c);
     }
-    c.gone = false;
+    Object.assign(c, { size, time, fresh: null, gone: false });
     return c;
   });
   known.forEach(c => {
@@ -267,11 +272,11 @@ function reconcile(configs) {
   const c = active();
   if (c && c.saved === null) load(c);
 }
-const cfg = name => ({ name, size: null, time: 0, saved: null, draft: null, err: null, fail: '', slot: '', say: '', li: null, ed: null, fresh: false, gone: false, loading: null });
+const cfg = name => ({ name, size: null, time: 0, saved: null, draft: null, err: null, fail: '', slot: '', say: '', li: null, ed: null, fresh: null, gone: false, loading: null });
 
 // Fetches a config's text: for the editor, for the download, and to look for hints in the one in use.
-function load(c, again = false) {
-  if (c.loading && !again) return c.loading;
+function load(c) {
+  if (c.loading) return c.loading;
   const mine = c.loading = read(c.name).catch(() => null).then(text => {
     // The file has changed since this reading began: a later one counts.
     if (c.loading !== mine) return c.loading;
@@ -302,6 +307,7 @@ function head() {
   // Switching off has to work at any time, also while the core keeps failing.
   $('power').disabled = !S.ready || busy() || (!switched() && !c);
   $('restart').hidden = working || !(p === 'running' || p === 'stopped' && S.enabled && c);
+  $('restart').disabled = busy();
   $('restart').textContent = p === 'stopped' ? '启动' : '重启';
   notice();
 }
@@ -524,9 +530,10 @@ async function open(c) {
   }
   c.ed.hidden = false;
   const b = c.li.querySelector('[data-a=edit]'), t = c.ed.querySelector('textarea'); b.classList.add('open'); b.setAttribute('aria-expanded', 'true');
+  t.readOnly = c.saved === null;
   foot(c); sync(c);
   if (c.saved === null) {
-    t.readOnly = true; say(c, '正在读取…');
+    say(c, '正在读取…');
     await load(c);
     if (c.saved === null) { say(c, '读取失败，请收起后再打开', 'bad'); return; }
     say(c);
@@ -556,7 +563,7 @@ function foot(c) {
   q('[data-a=undo]').disabled = !!c.storing;
   q('[data-a=save]').textContent = live(c) ? '保存并应用' : '保存';
   q('[data-a=save]').disabled = !dirty(c) || busy() || c.working;
-  q('[data-a=check]').disabled = busy() || c.working || c.saved === null;
+  q('[data-a=check]').disabled = busy() || c.working || q('textarea').readOnly;
 }
 function say(c, text = '', kind = '', e = null) {
   const m = c.ed.querySelector('.ab-msg'); m.className = 'ab-msg ' + kind; m.textContent = text;
@@ -586,7 +593,7 @@ async function look(c) {
       if (task.state === 'ok') say(c, '检查通过', 'good');
       else task.error === 'check_failed' ? jump(c, trouble(task)) : say(c, '没有检查：' + why(task), 'bad');
     }
-  } catch (error) { say(c, said(error), 'bad'); }
+  } catch (error) { say(c, '没有检查：' + said(error), 'bad'); }
   c.working = false; foot(c); rows();
 }
 // Uploads the draft and has the router save it. Returns the finished task. Until then the changes cannot be given
@@ -596,7 +603,7 @@ async function store(c) {
   hold(true);
   try {
     const task = await operate('save', wire(c.name), await upload(text));
-    if (task.saved) { c.loading = null; c.saved = text; if (c.draft === text) c.draft = null; c.fresh = true; c.err = task.state === 'ok' && task.message ? trouble(task) : null; }
+    if (task.saved) { c.loading = null; c.saved = text; if (c.draft === text) c.draft = null; c.fresh = new Blob([text]).size; c.err = task.state === 'ok' && task.message ? trouble(task) : null; }
     return task;
   } finally { hold(false); }
 }
@@ -622,6 +629,14 @@ async function keep(c) {
 /* ---------- Log ---------- */
 
 const KINDS = { i: 'own', w: 'own warn', e: 'own bad' };
+// The whole log as the router keeps it, for a download: each line with its date.
+function whole(text) {
+  const two = n => String(n).padStart(2, '0');
+  return text.split('\n').filter(line => line.includes('\t')).map(line => {
+    const [time, kind, ...rest] = line.split('\t'), d = new Date(time * 1000);
+    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${d.toTimeString().slice(0, 8)} ${KINDS[kind] ? '[Airbox] ' : ''}${rest.join('\t')}`;
+  }).join('\n') + '\n';
+}
 function logs({ at: next, reset, text }) {
   const box = $('log');
   if (reset) box.replaceChildren();
@@ -654,7 +669,8 @@ const offer = html => { const o = $('offer'); o.innerHTML = html; o.hidden = !ht
 const FAILED = {
   offline: () => '下载失败，GitHub 和镜像都连不上，过几分钟再试。', bad_signature: () => '下载的内容没有通过签名校验，没有采用。', busy: () => SAY.busy + '。',
   none: () => '这个通道里已经没有可用的核心。', cannot_run: () => '下载的核心在这台路由器上跑不起来，没有更换。',
-  no_space: n => n ? `存储空间不够，还差 ${mib(n * 1024)} MiB。` : SAY.no_space + '。', no_memory: n => `内存不够，还差 ${mib(n * 1024)} MiB。` };
+  no_space: n => n ? `存储空间不够，还差 ${mib(n * 1024)} MiB。` : SAY.no_space + '。', no_memory: n => `内存不够，还差 ${mib(n * 1024)} MiB。`,
+  lost: () => '原来的核心没能放回去，存储空间可能满了。腾出空间后再点一次更换，它会先回到原处。' };
 const refused = task => FAILED[task.error] ? FAILED[task.error](Number(task.message)) : esc(why(task)) + '。';
 async function lookForCore() {
   const b = $('core-check'), edition = $('edition').value, channel = $('channel').value;
@@ -668,25 +684,34 @@ async function lookForCore() {
 }
 function propose(task, channel, edition) {
   const name = `${task.core} ${edition}`, get = `需要下载 ${mib(task.size || 0)} MiB，换好后会重启核心。`;
-  offered = { channel, edition, name, size: task.size };
+  offered = { channel, edition, name, size: task.size, core: task.core };
   if (task.state !== 'ok') offer(`<p><b>没能检查更新。</b>${refused(task)}</p>`);
   else if (task.relation === 'none') offer(`<p><b>${CHANNELS[channel]} 通道里还没有 1.15 的版本。</b>${channel === 'alpha' ? '' : '可以改选 ' + (channel === 'beta' ? 'alpha' : 'beta 或 alpha') + '。'}</p>`);
   else if (task.relation === 'same') offer('<p><b>已经是最新版本。</b></p>');
   else if (task.relation === 'older') offer(`<p><b>可以换成 ${name}，比现在用的 ${S.core?.id} 旧。</b>旧核心可能不认配置里的新写法，更换前会先检查。${get}</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore();
   else offer(`<p><b>可以换成 ${name}</b><br>${get}</p><button class="ab-btn main">下载并更换</button>`).onclick = () => replaceCore();
 }
+// The choices wait while a core is replaced: what the page shows meanwhile is about that one.
 async function replaceCore(force) {
-  const { channel, edition, name } = offered;
-  offer(`<p><b>正在准备 ${name}…</b></p>`); $('core-check').disabled = true;
+  const { channel, edition, name, core } = offered, choices = [$('core-check'), $('channel'), $('edition')];
+  let again = false;
+  offer(`<p><b>正在准备 ${name}…</b></p>`); choices.forEach(x => { x.disabled = true; });
   try {
-    const task = await operate('core_update', channel, edition, ...(force ? ['force'] : [])), words = task.message ? `<code>${esc(task.message)}</code>` : '';
+    const task = await operate('core_update', channel, edition, core, ...(force ? ['force'] : [])), words = task.message ? `<code>${esc(task.message)}</code>` : '';
     // A newer core may have taken the place of the one that was offered.
-    if (task.state === 'ok') { await poll_full(); offer(`<p><b>已换成 ${S.lost ? name : `${S.core.id} ${S.core.edition}`}。</b></p>`); }
+    if (task.state === 'ok') {
+      await poll_full();
+      offer(`<p><b>已换成 ${S.lost ? name : `${S.core.id} ${S.core.edition}`}${!S.lost && S.enabled && S.phase === 'gaveup' ? '，但核心没有启动，原因见页面顶部' : ''}。</b></p>`);
+    }
+    // The list offers another core by now, and an older one than the one in use: the user decides anew.
+    else if (task.error === 'changed') again = true;
     else if (task.error === 'rejected') offer(`<p><b>新核心不接受现在的配置</b>${words}更换后代理会停下，改好配置才能恢复。</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore(true);
     else if (task.error === 'start_failed') offer(`<p><b>新核心启动失败，已换回原来的核心</b>${words}</p>`);
+    else if (task.error === 'lost') offer(`<p><b>没能换好核心。</b>${refused(task)}</p>`);
     else offer(`<p><b>没有更换核心。</b>${refused(task)}</p>`);
   } catch (error) { offer(`<p><b>没有更换核心。</b>${said(error)}。</p>`); }
-  $('core-check').disabled = false; rows(); head();
+  choices.forEach(x => { x.disabled = false; }); rows(); head();
+  if (again) await lookForCore();
 }
 // The progress of a replacement, with every poll.
 function step() {
@@ -705,9 +730,14 @@ function init() {
   $('file').onchange = e => addFiles([...e.target.files]);
   $('new').onclick = $('new2').onclick = create;
   $('log-clear').onclick = () => change('log_clear').then(soon, error => tell(said(error)));
-  $('log-save').onclick = () => give('airbox.log', [...$('log').children].map(d => d.querySelector('time').textContent + ' ' + d.lastChild.textContent).join('\n') + '\n');
+  $('log-save').onclick = () => lent('log_read').then(text => give('airbox.log', whole(text)), error => tell(said(error)));
   $('edition').onchange = () => { offer(''); core(); };
-  $('channel').onchange = () => { offer(''); core(); S.channel = $('channel').value; change('channel', S.channel).catch(error => offer(`<p>${said(error)}。</p>`)); };
+  // One after the other, so that the last choice is the one that stays.
+  let chosen = Promise.resolve();
+  $('channel').onchange = () => {
+    offer(''); core(); S.channel = $('channel').value;
+    chosen = chosen.then(() => change('channel', S.channel)).catch(error => offer(`<p>${said(error)}。</p>`));
+  };
   $('core-check').onclick = lookForCore;
   document.addEventListener('click', closeMenu);
   document.addEventListener('keydown', e => { if (e.key === 'Escape') { if (openMenu) openMenu.btn.focus(); closeMenu(); S.list.forEach(c => big(c, false)); } });

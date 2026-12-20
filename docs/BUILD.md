@@ -65,7 +65,14 @@ SHA256SUMS
 
 核心索引用 ECDSA P-256 签名，公钥是 [plugin/release.pem](../plugin/release.pem)，随插件安装。私钥在 GitHub 的 `core-release` 环境里，变量名是 `SIGNING_KEY`。本地需要签名时放在 `.secrets/release.key`，这个目录不进仓库。
 
-换密钥意味着已经装好的插件不再认新的索引，需要同时发布带新公钥的插件版本。
+换密钥以后，已经装好的插件不再认新的索引。步骤：
+
+1. 生成新的密钥对，公钥换进 `plugin/release.pem`，私钥换进 `core-release` 环境的 `SIGNING_KEY`。
+2. 把配方里的 `build` 加一。旧的核心 Release 和索引是旧密钥签的，换了编号才会重新编译、用新密钥签名。
+3. 删掉 `core-feed` 这个 Release，再手动运行一次 Core release。期间路由器改用镜像上的旧索引。
+4. 发布带新公钥的插件版本。旧版本的插件从此只会说新索引没有通过签名校验。
+
+已经发布的核心编号不能换内容：某个核心的 Release 丢了，但现在的索引还列着它时，重新编译出来的文件必须和索引里的一样，否则要先把 `build` 加一。
 
 ## 核心发布
 

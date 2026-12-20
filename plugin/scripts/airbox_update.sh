@@ -12,6 +12,8 @@
 #   cannot_run            the file does not run on this router
 #   rejected              the core objects to the config in use; its words follow
 #   start_failed          it did not start, the old one is back; its words follow
+#   changed               the list offers an older core than the user was shown
+#   lost                  the old core could not be put back; it waits in memory
 
 AB_GITHUB=${AIRBOX_GITHUB:-https://github.com/thetapilla/airbox-koolshare/releases/download}
 AB_MIRROR=${AIRBOX_MIRROR:-https://sbcore.thetapilla.xyz}
@@ -59,11 +61,12 @@ ab_index_good() {
     return "$code"
 }
 
-# Gets the newest list into RUN/index.
+# Gets the newest list into RUN/index, until END on the clock of ab_uptime when
+# that comes before 5 minutes are over.
 ab_index_fetch() {
-    local source error=offline end
+    local source error=offline end=${1:-}
     ab_uptime
-    end=$((AB_UPTIME + 300))
+    [ -n "$end" ] && [ "$end" -lt $((AB_UPTIME + 300)) ] || end=$((AB_UPTIME + 300))
     for source in "$AB_GITHUB" "$AB_MIRROR"; do
         ab_fetch "$source" core-feed/index.txt "$RUN/new.index" 65536 "$end" || continue
         if ab_index_good "$RUN/new.index"; then
@@ -118,16 +121,16 @@ ab_core_intact() {
     [ -f "$1" ] && [ "$(wc -c <"$1")" = "$2" ] && [ "$(openssl dgst -sha256 -r "$1" | cut -c 1-64)" = "$3" ]
 }
 
-# Gets the core at PATH, with this SIZE and SHA256, into RUN/new.core. One that
-# waits for the user's decision is used, or makes room for another. The page has
-# nothing else to do meanwhile, so it all ends after a quarter of an hour.
+# Gets the core at PATH, with this SIZE and SHA256, into RUN/new.core, until END
+# or for a quarter of an hour. One that waits for the user's decision is used,
+# or makes room for another.
 ab_core_get() {
     local source error=offline end
     if ab_core_intact "$RUN/kept.core" "$2" "$3" && mv -f "$RUN/kept.core" "$RUN/new.core"; then return 0; fi
     rm -f "$RUN/kept.core"
     ab_stage download "$2"
     ab_uptime
-    end=$((AB_UPTIME + 900))
+    end=${4:-$((AB_UPTIME + 900))}
     for source in "$AB_GITHUB" "$AB_MIRROR"; do
         ab_fetch "$source" "$1" "$RUN/new.core" "$2" "$end" || continue
         ! ab_core_intact "$RUN/new.core" "$2" "$3" || return 0
@@ -165,10 +168,20 @@ ab_core_room() {
     return 1
 }
 
-# Writes RUN/try.core beside the installed core, complete and flushed.
+# Writes FILE beside the installed core, complete and flushed.
 ab_core_write() {
-    { cat "$RUN/try.core" >"$DATA/core/sing-box.new"; } 2>/dev/null && chmod 755 "$DATA/core/sing-box.new" && ab_flush "$DATA/core/sing-box.new" && return 0
+    { cat "$1" >"$DATA/core/sing-box.new"; } 2>/dev/null && chmod 755 "$DATA/core/sing-box.new" && ab_flush "$DATA/core/sing-box.new" && return 0
     rm -f "$DATA/core/sing-box.new"
+    return 1
+}
+
+# Puts FILE, which lies beside the core, in its place, and LINE in the place of
+# the note about it. The note is ready first, so that the two change hands one
+# right after the other.
+ab_core_place() {
+    { printf '%s\n' "$2" >"$DATA/core/info.new"; } 2>/dev/null && ab_flush "$DATA/core/info.new" &&
+        mv -f "$1" "$DATA/core/sing-box" && mv -f "$DATA/core/info.new" "$DATA/core/info" && return 0
+    rm -f "$DATA/core/info.new"
     return 1
 }
 
@@ -181,52 +194,76 @@ ab_core_exchange() {
     local core=$DATA/core/sing-box
     case $AB_KEEP in
         "$DATA"/*)
-            ab_core_write || return 1
+            ab_core_write "$RUN/try.core" || return 1
             [ ! -f "$core" ] || ln "$core" "$AB_KEEP" 2>/dev/null || mv -f "$core" "$AB_KEEP" || { rm -f "$DATA/core/sing-box.new"; return 1; };;
         *)
             [ ! -f "$core" ] || { cat "$core" >"$AB_KEEP"; } 2>/dev/null || { rm -f "$AB_KEEP"; return 1; }
             rm -f "$core"
-            ab_core_write || return 1;;
+            ab_core_write "$RUN/try.core" || return 1;;
     esac
-    mv -f "$DATA/core/sing-box.new" "$core" && ab_core_note "$1"
+    ab_core_place "$DATA/core/sing-box.new" "$1"
 }
 
-# Brings back the core that waits at AB_KEEP.
+# Brings back the core that waits at AB_KEEP, which LINE describes. One that
+# cannot be written to the storage stays where it is, and the place of the core
+# stays empty.
 ab_core_back() {
-    local core=$DATA/core/sing-box
+    local from=$AB_KEEP
     [ -f "$AB_KEEP" ] || return 0
-    rm -f "$core"
-    mv -f "$AB_KEEP" "$core" && chmod 755 "$core" && ab_flush "$core"
-    ab_core_note "$1"
+    case $AB_KEEP in
+        "$DATA"/*) ;;
+        *) rm -f "$DATA/core/sing-box"; ab_core_write "$AB_KEEP" && from=$DATA/core/sing-box.new || { ab_core_note "$1"; return 1; };;
+    esac
+    ab_core_place "$from" "$1" || { ab_core_note "$1"; return 1; }
+    rm -f "$AB_KEEP"
 }
 
-# Replaces the core by the one that CHANNEL offers in EDITION. With "force" as
-# the third argument also when it objects to the config in use, unless the list
-# has another one by now, about which the user knows nothing. The old core
-# comes back when the new one does not start, if it did run. The caller does not
-# hold the lock: a download may take long, and what looks after the running core
-# must not wait for it.
+# Clears up after an update that was cut off. When that left no core in its
+# place, the old one goes back first.
+ab_core_left() {
+    for AB_KEEP in "$DATA/core/sing-box.old" "$RUN/core.old"; do
+        [ -f "$DATA/core/sing-box" ] || ab_core_back "$(cat "$DATA/core/info" 2>/dev/null)"
+    done
+    [ ! -f "$DATA/core/sing-box" ] || rm -f "$DATA/core/sing-box.old" "$RUN/core.old"
+    rm -f "$DATA/core/sing-box.new" "$DATA/core/info.new" "$RUN/try.core"
+}
+
+# Replaces the core by the one that CHANNEL offers in EDITION. CORE is the one
+# that the user was shown. When the list offers another one by now, that one is
+# taken instead, unless it is older than the installed one: the page asks again
+# then. With "force" as the fourth argument it is taken also when it objects to
+# the config in use, but only the core that the user was shown. The old core
+# comes back when the new one does not start, if it worked or was about to. The
+# caller does not hold the lock: a download may take long, and what looks after
+# the running core must not wait for it. The page has nothing else to do
+# meanwhile, so the downloads end after a quarter of an hour.
 ab_update() {
-    local offer relation id size hash info text refreshed= code
-    # An update that was cut off may have left these.
-    rm -f "$DATA/core/sing-box.old" "$DATA/core/sing-box.new" "$DATA/core/info.new" "$RUN/try.core" "$RUN/core.old"
-    [ -f "$RUN/index" ] || ab_index_fetch || return 1
+    local offer relation id size hash info text refreshed= code end
+    ab_core_left
+    ab_uptime
+    end=$((AB_UPTIME + 900))
+    [ -f "$RUN/index" ] || ab_index_fetch "$end" || return 1
     while :; do
         offer=$(ab_index_pick "$1" "$2")
         relation=${offer%% *} offer=${offer#* }
         case $relation in none) echo none; return 1;; same) return 0;; esac
         [ "$refreshed" != "$offer" ] || { echo offline; return 1; }
         info="core $offer" id=${offer%% *} hash=${offer##* } size=${offer% *} size=${size##* }
+        if [ "$id" != "$3" ]; then
+            [ "$relation" != older ] || { echo changed; return 1; }
+            set -- "$1" "$2" "$id"
+        fi
         ab_core_room "$size" "$2" || return 1
-        text=$(ab_core_get "core-v$id/airbox-core_${id}_$2_$(echo "$offer" | cut -d ' ' -f 3)" "$size" "$hash") && break
+        text=$(ab_core_get "core-v$id/airbox-core_${id}_$2_$(echo "$offer" | cut -d ' ' -f 3)" "$size" "$hash" "$end") && break
         # A newer core may have taken its place since the list was read.
-        [ "$text" = offline ] && [ -z "$refreshed" ] && ab_index_fetch >/dev/null || { echo "$text"; return 1; }
+        [ "$text" = offline ] && [ -z "$refreshed" ] && ab_index_fetch "$end" >/dev/null || { echo "$text"; return 1; }
         refreshed=$offer
     done
     ab_lock_wait 90 || { rm -f "$RUN/new.core"; echo busy; return 1; }
     mv -f "$RUN/new.core" "$RUN/try.core" 2>/dev/null || { echo offline; return 1; }
-    [ -z "$refreshed" ] || set -- "$1" "$2"
-    ab_core_try "$id" "${3:-}" "$info"
+    # A download that was cut off may have been at work on the same file.
+    ab_core_intact "$RUN/try.core" "$size" "$hash" || { rm -f "$RUN/try.core"; echo bad_signature; return 1; }
+    ab_core_try "$id" "${4:-}" "$info"
     code=$?
     rm -f "$RUN/try.core"
     return "$code"
@@ -247,15 +284,16 @@ ab_core_try() {
         return 1
     fi
     ab_stage switch
-    ! ab_enabled || enabled=1
+    ! ab_wanted || enabled=1
     ab_phase
-    [ "$AB_PHASE" != running ] || running=1
+    # Going back only helps when the old one worked, or had not failed yet.
+    case $AB_PHASE in running|starting|waiting) running=1;; esac
     [ "$enabled" = 0 ] || ab_stop
     old=$(cat "$DATA/core/info" 2>/dev/null)
     if ! ab_core_exchange "$3"; then
-        ab_core_back "$old"
+        ab_core_back "$old" && text="no_space 0" || text=lost
         [ "$enabled" = 0 ] || ab_start
-        echo no_space 0
+        echo "$text"
         return 1
     fi
     if [ "$enabled" = 1 ]; then
@@ -263,11 +301,16 @@ ab_core_try() {
         if ! ab_started && [ "$running" = 1 ] && ! { [ "$2" = force ] && [ "$AB_REASON" = config ]; }; then
             text=$AB_TEXT
             ab_stop
-            ab_core_back "$old"
-            ab_start
-            ab_started
-            ab_log warn "新核心启动失败，已换回原来的核心"
-            printf 'start_failed\n%s\n' "$text"
+            if ab_core_back "$old"; then
+                ab_start
+                ab_started
+                ab_log warn "新核心启动失败，已换回原来的核心"
+                printf 'start_failed\n%s\n' "$text"
+            else
+                ab_start
+                ab_log error "新核心启动失败，原来的核心也没能放回去，它还在内存里"
+                echo lost
+            fi
             return 1
         fi
     fi

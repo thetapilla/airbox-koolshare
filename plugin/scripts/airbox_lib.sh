@@ -56,8 +56,12 @@ ab_unlock() {
 ab_later() { sh -c "$@" </dev/null >/dev/null 2>&1 9>&- & }
 
 # Writes FILE through to the storage, so that a power cut right after it takes
-# the place of another file cannot leave it empty.
-ab_flush() { fsync "$1" 2>/dev/null || sync; }
+# the place of another file cannot leave it empty. Fails when the storage
+# reports an error. Without the fsync command, a sync does it.
+ab_flush() {
+    fsync "$1" 2>/dev/null
+    case $? in 0) ;; 127) sync;; *) return 1;; esac
+}
 
 # The log: "time<TAB>kind<TAB>text" lines. Kind is c for the core's output and
 # i, w or e for the plugin's own. Every line opens the file anew, so it may be
@@ -103,7 +107,7 @@ ab_logger() {
             gsub(/\t/, " ")
             if (/^INFO sing-box started \(/) mark("started", "")
             if (/^ERROR /) error = substr($0, 7)
-            if (/^FATAL /) mark("fatal", substr(/this feature, set environment variable/ && error != "" ? error : substr($0, 7), 1, 2000))
+            if (/^FATAL /) mark("fatal", substr(/this feature, set environment variable/ && error != "" ? error : substr($0, 7), 1, 1000))
             line = systime() "\tc\t" $0
             print line >> log_file
             close(log_file)

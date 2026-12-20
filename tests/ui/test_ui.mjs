@@ -24,7 +24,7 @@ const same = (what, found, wanted) => ok(what, JSON.stringify(found) === JSON.st
 
 const row = name => `[...document.querySelectorAll('#ab-list>li')].find(l => l.querySelector('.ab-name b')?.textContent === ${JSON.stringify(name)})`;
 const inRow = (name, selector) => `${row(name)}.querySelector(${JSON.stringify(selector)})`;
-const text = element => js(`(${element})?.innerText ?? ''`);
+const text = element => js(`(${element})?.innerText ?? ''`), text_of = text;
 const names = () => js(`[...document.querySelectorAll('#ab-list .ab-name b')].map(x => x.textContent).join()`);
 const using = () => js(`[...document.querySelectorAll('#ab-list>li.on .ab-name b')].map(x => x.textContent).join()`);
 const state = () => js(`document.querySelector('#ab-st').textContent + '|' + document.querySelector('#ab-stx').textContent`);
@@ -207,6 +207,7 @@ const tests = {
     const blocked = () => js(`[${inRow('draft.json', '.ab-slot button')}?.disabled, ${inRow('travel.json', '[data-a=save]')}.disabled, document.querySelector('#ab-power').disabled].join()`);
     router.task = { id: '777', kind: 'core_check', state: 'running', message: '', name: '' };
     ok('keeps the buttons busy', await until(`document.querySelector('#ab-power').disabled && ${inRow('draft.json', '.ab-slot button')}.disabled`), await blocked());
+    same('the restart, too', await js(`document.querySelector('#ab-restart').disabled`), true);
     router.task = { ...router.task, state: 'ok' };
     ok('until it is over', await until(`!document.querySelector('#ab-power').disabled && !${inRow('draft.json', '.ab-slot button')}.disabled && !${inRow('travel.json', '[data-a=save]')}.disabled`), await blocked());
     // One that begins and ends between two polls
@@ -233,6 +234,14 @@ const tests = {
     same('after that there is nothing to discard', [router.configs.get('home.json').text, await js(`${inRow('home.json', '[data-a=undo]')}.hidden`)], [EXAMPLE + '// new\n', true]);
     await write('home.json', 'x'); ok('and the next text can be', !(await js(`${inRow('home.json', '[data-a=undo]')}.disabled`)));
   },
+  async 'a text that is too large'() {
+    await open(three); await edit('draft.json'); await write('draft.json', `{ "x": "${'a'.repeat(1048577)}" }`); router.requests.length = 0;
+    await click(inRow('draft.json', '[data-a=check]'));
+    ok('is not checked', await until(`${message('draft.json')}.textContent === '没有检查：文件超过 1 MiB'`), await text(message('draft.json')));
+    await click(inRow('draft.json', '[data-a=save]'));
+    ok('nor saved', await until(`${message('draft.json')}.textContent === '没有保存：文件超过 1 MiB'`), await text(message('draft.json')));
+    same('and nothing was sent', actions(), []);
+  },
   async 'what is on the router'() {
     await open(three); await until(runs); await asked('read'); await sleep(100);
     const change = (name, text) => router.configs.set(name, { text, time: router.configs.get(name).time + 60 });
@@ -248,6 +257,29 @@ const tests = {
     ok('and can be edited', !(await js(`${inRow('travel.json', 'textarea')}.readOnly`)) && (await text(message('travel.json'))) === '', await text(message('travel.json')));
     router.configs.set('ssh.json', { text: '{}', time: 1797740000 }); await js(`window.dispatchEvent(new Event('focus'))`);
     ok('coming back from another window is enough to see a new file', await until(`${row('ssh.json')}`), await names());
+  },
+  async 'what changes on the router while the page reads it'() {
+    // The first reading of the config in use, without an editor, is slow, and the file changes meanwhile.
+    router.calm(); router.reset(three); router.run(); router.reads = [900]; router.requests.length = 0;
+    await b.go(router.url); await asked('read');
+    router.configs.set('home.json', { text: EXAMPLE.replace('"info"', '"warn"'), time: router.configs.get('home.json').time + 60 }); await again();
+    await sleep(1300); await edit('home.json');
+    ok('the newer text is the one in the editor', (await js(`${inRow('home.json', 'textarea')}.value`)).includes('"warn"'), await js(`${inRow('home.json', 'textarea')}.value.slice(0, 40)`));
+    // Two saves of the same size in the same second, and a change from the command line after them.
+    await click(inRow('draft.json', '[data-a=edit]')); await until(`${inRow('draft.json', 'textarea')}.value.length > 100`);
+    router.frozen = Math.floor(Date.now() / 1000);
+    for (const text of [EXAMPLE + '// one\n', EXAMPLE + '// two\n']) {
+      await write('draft.json', text); await click(inRow('draft.json', '[data-a=save]'));
+      ok('saved', await until(`${message('draft.json')}.textContent === '已保存'`), await text_of(message('draft.json')));
+      await js(`${message('draft.json')}.textContent = ''`);
+    }
+    await sleep(500);
+    router.configs.set('draft.json', { text: '{ "from": "ssh" }', time: router.frozen + 60 }); await again();
+    ok('is not taken for what the page saved', await until(`${inRow('draft.json', 'textarea')}.value === '{ "from": "ssh" }'`), await js(`${inRow('draft.json', 'textarea')}.value.slice(-20)`));
+    // Unsaved text stays when the file changes, and can be checked all the same.
+    await write('draft.json', '{ "mine": 1 }'); router.configs.set('draft.json', { text: '{ "from": "ssh", "again": 1 }', time: router.frozen + 120 }); await again(); await sleep(300);
+    same('the text stays', await js(`${inRow('draft.json', 'textarea')}.value`), '{ "mine": 1 }');
+    same('and can be checked', await js(`${inRow('draft.json', '[data-a=check]')}.disabled`), false);
   },
   async 'a button that is held while the list is refreshed'() {
     // Coming back to the page by pressing a button refreshes the list, and the answer may be there before the button is let go.
@@ -392,7 +424,10 @@ const tests = {
     ok('another edition', await shows('可以换成 1.15.0-beta.4-r1 full 需要下载 13.9 MiB，换好后会重启核心。'), await offer());
     await click(button('#ab-offer', '下载并更换'));
     ok('progress', await until(`document.querySelector('#ab-offer progress')?.value > 0`), await offer());
+    same('the choices wait meanwhile', await js(`[document.querySelector('#ab-channel').disabled, document.querySelector('#ab-edition').disabled]`), [true, true]);
     ok('done', await shows('已换成 1.15.0-beta.4-r1 full。') && await until(`${runs} && document.querySelector('#ab-core-now').textContent.startsWith('1.15.0-beta.4-r1 full')`), await offer());
+    same('and they can be changed again', await js(`[document.querySelector('#ab-channel').disabled, document.querySelector('#ab-edition').disabled]`), [false, false]);
+    same('the router was told which core the user saw', router.shown, '1.15.0-beta.4-r1');
     // Another one has taken its place since the page looked.
     router.offers = { beta: '1.15.1-r1' }; await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换')); router.offers = { beta: '1.15.2-r1' };
     await click(button('#ab-offer', '下载并更换')); ok('what came instead is named', await shows('已换成 1.15.2-r1 full。'), await offer());
@@ -411,15 +446,32 @@ const tests = {
     same('still the old one', router.core.id, '1.16.0-alpha.1-r1');
     await click(button('#ab-offer', '仍然更换'));
     ok('replaced all the same', await shows('已换成 1.15.0-r1 lite。'), await offer());
-    same('by force', router.requests.at(-1) && router.requests.filter(x => x.params[0] === 'core_update').map(x => x.params.slice(1)), [['release', 'lite'], ['release', 'lite', 'force']]);
+    same('by force', router.requests.at(-1) && router.requests.filter(x => x.params[0] === 'core_update').map(x => x.params.slice(1)),
+      [['release', 'lite', '1.15.0-r1'], ['release', 'lite', '1.15.0-r1', 'force']]);
+    // The list offers another core by now, which is older than the one in use.
+    router.offers = { release: '1.14.9-r1' }; router.update = { error: 'changed' }; router.requests.length = 0;
+    await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '仍然更换')); router.offers = { release: '1.14.8-r1' };
+    await click(button('#ab-offer', '仍然更换'));
+    ok('is offered again', await shows('可以换成 1.14.8-r1 lite，比现在用的'), await offer());
+    same('after another look', actions(), ['core_check', 'core_update', 'core_check']);
+    router.update = null;
+    // A core that does not start
+    router.configs.set(router.active, { ...router.configs.get(router.active), text: EXAMPLE + '// fail: start service: port taken\n' }); router.offers = { release: '1.15.1-r1' };
+    await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换')); await click(button('#ab-offer', '下载并更换'));
+    ok('is named as such', await shows('已换成 1.15.1-r1 lite，但核心没有启动，原因见页面顶部。'), await offer());
+    router.configs.set(router.active, { ...router.configs.get(router.active), text: EXAMPLE }); router.core = { ...router.core, id: '1.15.0-r1' }; router.run();
     for (const [update, words] of [[{ error: 'no_space', message: '3072' }, '没有更换核心。存储空间不够，还差 3.0 MiB。'], [{ error: 'no_space', message: '0' }, '没有更换核心。写不进去，存储空间可能满了。'],
       [{ message: '操作意外中断' }, '没有更换核心。操作意外中断。'], [{ error: 'no_memory', message: '20480' }, '内存不够，还差 20.0 MiB。'],
       [{ error: 'bad_signature', message: '' }, '下载的内容没有通过签名校验，没有采用。'], [{ error: 'cannot_run', message: '' }, '在这台路由器上跑不起来，没有更换。'],
-      [{ error: 'start_failed', message: 'start service: x' }, '新核心启动失败，已换回原来的核心 start service: x']]) {
+      [{ error: 'start_failed', message: 'start service: x' }, '新核心启动失败，已换回原来的核心 start service: x'],
+      [{ error: 'lost', message: '' }, '原来的核心没能放回去，存储空间可能满了。腾出空间后再点一次更换，它会先回到原处。']]) {
       router.offers = { release: '1.15.1-r1' }; router.update = update;
       await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换')); await click(button('#ab-offer', '下载并更换'));
       ok(words, await shows(words), await offer());
     }
+    // The last of two quick choices is the one that the router keeps.
+    router.waits = [300]; await choose('channel', 'beta'); await choose('channel', 'release'); await sleep(600);
+    same('the last choice stays', router.channel, 'release');
     router.update = { error: 'offline' }; await click(`document.querySelector('#ab-core-check')`);
     ok('offline', await shows('没能检查更新。下载失败，GitHub 和镜像都连不上，过几分钟再试。'), await offer());
     router.refuse = { message: '操作意外中断' }; await click(`document.querySelector('#ab-core-check')`);
@@ -458,6 +510,15 @@ const tests = {
     router.broken = '';
     ok('a config that changed on the router', await until(`document.querySelector('#ab-stx').textContent.startsWith('已运行')`));
     router.configs.set('ssh.json', { text: '{}', time: 1797740000 }); await b.go(router.url); ok('is listed', await until(`${row('ssh.json')}`), await names());
+  },
+  async 'the whole log'() {
+    await open(three); for (let k = 0; k < 700; k++) router.say(`INFO line ${k}`);
+    await until(`document.querySelectorAll('#ab-log div').length === 500`);
+    await b.send('Browser.setDownloadBehavior', { behavior: 'deny' });
+    await js(`{ const real = URL.createObjectURL; URL.createObjectURL = blob => { blob.text().then(text => { window.given = text; }); return real(blob); }; }`);
+    await click(`document.querySelector('#ab-log-save')`);
+    const saved = await until(`window.given`);
+    same('a download has every line on the router', [saved.trim().split('\n').length, /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d INFO line 0$/.test(saved.split('\n')[0])], [700, true]);
   },
   async 'a firmware whose menu fails'() {
     router.reset(three); router.run(); router.broken = 'menu'; await b.go(router.url);
