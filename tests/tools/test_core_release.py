@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -105,16 +106,16 @@ class ReleaseTests(unittest.TestCase):
         subprocess.run(["openssl", "ec", "-in", self.key, "-pubout", "-out", self.public], check=True, stderr=subprocess.DEVNULL)
         self.github, self.bucket = GitHub(), Bucket()
 
-    def built(self, version, text="core"):
+    def built(self, version, text="core", build=1):
         """The four cores of VERSION as tools/core_build.py leaves them."""
-        name = f"{version}-r1"
+        name = f"{version}-r{build}"
         for edition in ("lite", "full"):
             for arch in ("arm64", "arm"):
                 target = self.dir / "cores" / name / edition / arch
                 target.mkdir(parents=True, exist_ok=True)
                 data = f"{text} {name} {edition} {arch}".encode()
                 (target / "sing-box").write_bytes(data)
-                (target / "build.json").write_text(json.dumps({"id": name, "version": version, "build": 1, "edition": edition, "arch": arch, "commit": "c" * 40, "go": "1.27.5",
+                (target / "build.json").write_text(json.dumps({"id": name, "version": version, "build": build, "edition": edition, "arch": arch, "commit": "c" * 40, "go": "1.27.5",
                                                                "tags": ["with_quic"], "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}))
 
     def plan(self, tags):
@@ -156,13 +157,46 @@ class ReleaseTests(unittest.TestCase):
     def test_a_release_that_is_gone_is_made_again(self):
         self.built("1.15.0-beta.4")
         self.publish(self.plan(TAGS))
+        feed = self.github.fetch("core-feed/index.txt")
         del self.github.releases[f"core-v{BETA}"]
+        # The list that routers and the mirror have still names its files: another build of the same name may not take their place.
         self.built("1.15.0-beta.4", "once more")
         plan = self.plan(TAGS)
         self.assertEqual((plan["build"], plan["publish"]), (["1.15.0-beta.4"], True))
+        with self.assertRaises(SystemExit) as refused:
+            self.publish(plan)
+        self.assertIn("build number", str(refused.exception))
+        self.assertEqual((f"core-v{BETA}" in self.github.releases, self.github.fetch("core-feed/index.txt")), (False, feed))
+        # The same build again, as the recipe makes it, is published once more.
+        self.built("1.15.0-beta.4")
         self.publish(plan)
         for core in self.feed()[1]:
             self.assertEqual(hashlib.sha256(self.github.fetch(core_index.path(core))).hexdigest(), core["sha256"])
+
+    def test_a_feed_that_was_left_as_a_draft_is_published(self):
+        # An earlier run made the release and stopped before it was public.
+        self.built("1.15.0-beta.4")
+        self.github.releases["core-feed"] = {"draft": True, "files": {}, "title": "Core feed", "notes": ""}
+        self.assertTrue(self.publish(self.plan(TAGS)))
+        self.assertEqual(self.feed()[0]["beta"], BETA)
+
+    def test_a_new_key(self):
+        # The steps of docs/BUILD.md: a new key pair, a higher build number, and no list from before.
+        self.built("1.15.0-beta.4")
+        self.publish(self.plan(TAGS))
+        self.key, self.public = self.dir / "key2", self.dir / "public2"
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", self.key], check=True)
+        subprocess.run(["openssl", "ec", "-in", self.key, "-pubout", "-out", self.public], check=True, stderr=subprocess.DEVNULL)
+        with self.assertRaises(SystemExit):
+            self.plan(TAGS)
+        del self.github.releases["core-feed"]
+        with mock.patch.dict(core_release.core_id.__globals__["RECIPE"], build=2):
+            self.built("1.15.0-beta.4", build=2)
+            plan = self.plan(TAGS)
+            self.assertEqual((plan["build"], plan["channels"]["beta"]), (["1.15.0-beta.4"], "1.15.0-beta.4-r2"))
+            self.publish(plan)
+        channels, cores = self.feed()
+        self.assertEqual((channels["beta"], {core["id"] for core in cores}), ("1.15.0-beta.4-r2", {"1.15.0-beta.4-r2"}))
 
     # Publishing
 

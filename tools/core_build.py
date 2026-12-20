@@ -132,14 +132,24 @@ def fingerprint(plan, edition):
     return hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
 
 
+def kept(target, digest):
+    """The description of a core that the recipe DIGEST built before, while its file is the one described."""
+    try:
+        info = json.loads((target / "build.json").read_text())
+        if info["recipe"] == digest and hashlib.sha256((target / "sing-box").read_bytes()).hexdigest() == info["sha256"]:
+            return info
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
 def build(plan, edition, arch):
     """Build one core and return its description."""
     name, target = core_id(plan["version"]), CORES / core_id(plan["version"]) / edition / arch
     digest, described = fingerprint(plan, edition), target / "build.json"
-    if described.exists() and (info := json.loads(described.read_text()))["recipe"] == digest:
-        if hashlib.sha256((target / "sing-box").read_bytes()).hexdigest() == info["sha256"]:
-            check_size(target / "sing-box", edition)
-            return info
+    if info := kept(target, digest):
+        check_size(target / "sing-box", edition)
+        return info
     shutil.rmtree(target, ignore_errors=True)
     target.mkdir(parents=True)
     (CACHE / "go-mod").mkdir(parents=True, exist_ok=True)
