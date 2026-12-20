@@ -190,6 +190,12 @@ class ApiTests(CoreSource):
         self.assertEqual((self.phase(), self.load("dbus")["airbox_enable"]), ("stopped", "0"))
         self.assertIn("已停止，规则已撤掉", (self.run_dir / "log").read_text())
 
+    def test_an_action_that_is_over_leaves_no_number(self):
+        # The number of its process goes to another one some day, perhaps to a request of the page.
+        self.task("on")
+        self.assertFalse((self.run_dir / "job").exists())
+        self.assertEqual(self.call("restart")["ok"], True)
+
     def test_a_start_that_fails(self):
         self.config("home.json", fail="create service: no such outbound")
         task = self.task("on")
@@ -268,7 +274,8 @@ class ApiTests(CoreSource):
         self.assertEqual(self.task("check", wire("home.json"), "-")["state"], "ok")
 
     def test_a_name_that_looks_like_a_position(self):
-        for name, place in (("row 3a, column 2.json", None), ("row 03, column 2.json", None), ("a.json", (12, 7))):
+        for name, place in (("row 3a, column 2.json", None), ("row 03, column 2.json", None), ("a.json", (12, 7)),
+                            ("row 3, column 2, column x.json", None), ("row 3, column 2, column x-2.json", (12, 7))):
             with self.subTest(name):
                 self.config(name, check=f"decode config at {name}: " + ("row 12, column 7" if place else "no such field"))
                 task = self.task("check", wire(name), "-")
@@ -284,6 +291,26 @@ class ApiTests(CoreSource):
         self.task("on")
         answer = self.poll()
         self.assertEqual((answer["phase"], answer["reason"], answer["text"][:60], answer["task"]["message"][:60]), ("gaveup", "config", words[:60], words[:60]))
+
+    def test_the_longest_answer_fits(self):
+        # Thirty-two names of four-byte characters, and words of the core that are all backslashes, twice.
+        for number in range(31):
+            (self.conf / ("😀" * 57 + f"{number:02}.json")).write_text("{}")
+        words = "decode config at home.json: " + "\\" * 3000
+        self.config("home.json", fail=words)
+        self.task("on")
+        answer = self.poll(full="1")
+        self.assertEqual((answer["phase"], len(answer["configs"]), answer["task"]["message"][:30]), ("gaveup", 32, words[:30]))
+        # Files that were copied by hand may have longer names, and there may be more of them.
+        for number in range(40):
+            (self.conf / ("😀" * 60 + f"{number:02}.json")).write_text("{}")
+        self.assertIn("home.json", [config["name"] for config in self.poll(full="1")["configs"]])
+
+    def test_the_whole_log(self):
+        self.sh('ab_log info "第一行"; ab_log warn "第二行"')
+        answer = self.call("log_read")
+        self.assertEqual((self.web / answer["file"]).read_bytes(), (self.run_dir / "log").read_bytes())
+        self.assertEqual((self.web / answer["file"]).stat().st_mode & 0o777, 0o600)
 
     def test_a_storage_that_is_full(self):
         self.config("travel.json")
@@ -317,6 +344,7 @@ class ApiTests(CoreSource):
         self.assertEqual((task["state"], task["saved"], task["error"], task["message"]), ("failed", True, "start_failed", "start service: port taken"))
         self.assertEqual(self.call("save", wire("none.json"), self.upload(good)), {"ok": False, "error": "not_found"})
         self.assertEqual(self.call("save", wire("home.json"), self.upload(" " * ((1 << 20) + 1))), {"ok": False, "error": "too_big"})
+        self.assertEqual(self.call("check", wire("home.json"), self.upload(" " * ((1 << 20) + 1), "82")), {"ok": False, "error": "too_big"})
         self.until(lambda: not [path for path in self.run_dir.iterdir() if path.name.startswith(("upload", "words"))], "the uploaded files to go")
 
     # The core
@@ -340,7 +368,7 @@ class ApiTests(CoreSource):
                          {"state": "ok", "relation": "newer", "core": STABLE, "edition": "full", "arch": "arm64", "size": size})
         self.assertEqual(self.task("core_check", "rc", "lite")["relation"], "none")
         self.task("on")
-        task = self.task("core_update", "release", "full")
+        task = self.task("core_update", "release", "full", STABLE)
         self.assertEqual((task["kind"], task["state"], self.current(), self.phase()), ("core_update", "ok", f"{STABLE} full arm64", "running"))
         self.assertEqual(self.task("core_check", "release", "full")["relation"], "same")
 
@@ -349,7 +377,7 @@ class ApiTests(CoreSource):
         self.publish(release=STABLE)
         self.task("on")
         arrived = self.halfway()
-        number = self.call("core_update", "release", "lite")["task"]
+        number = self.call("core_update", "release", "lite", STABLE)["task"]
         arrived()
         # The rules are looked after meanwhile.
         self.lose("nat")
@@ -368,7 +396,7 @@ class ApiTests(CoreSource):
         other = self.start("ab_lock && echo held && sleep 600")
         self.assertEqual(other.stdout.readline(), "held\n")
         self.assertEqual(self.task("core_check", "release", "lite")["relation"], "newer")
-        task = self.task("core_update", "release", "lite")
+        task = self.task("core_update", "release", "lite", STABLE)
         self.assertEqual((task["state"], task["error"], self.current()), ("failed", "busy", f"{BETA} lite arm64"))
         self.assertEqual([path.name for path in self.run_dir.glob("*.core")], [])
 
@@ -380,18 +408,19 @@ class ApiTests(CoreSource):
         self.offer(STABLE, rejects=True)
         self.publish(release=STABLE)
         self.task("core_check", "release", "lite")
-        task = self.task("core_update", "release", "lite")
+        task = self.task("core_update", "release", "lite", STABLE)
         self.assertEqual((task["state"], task["error"], task["message"]),
                          ("failed", "rejected", "decode config at home.json: outbounds[0].old: json: unknown field"))
-        self.assertEqual(self.task("core_update", "release", "lite", "force")["state"], "ok")
+        self.assertEqual(self.task("core_update", "release", "lite", STABLE, "force")["state"], "ok")
         (self.bin / "df").write_text("#!/opt/busybox/ash\necho x 1 1 -90000 1 /\n")
         (self.bin / "df").chmod(0o755)
         self.have(BETA, "lite", "arm64")
-        task = self.task("core_update", "release", "lite")
+        task = self.task("core_update", "release", "lite", STABLE)
         self.assertEqual((task["error"], task["message"]), ("no_space", str(91024)))
         self.source.files = {}
         self.assertEqual(self.task("core_check", "release", "lite")["error"], "offline")
-        for params in (("core_check", "nightly", "lite"), ("core_update", "beta", "huge"), ("core_update", "beta")):
+        for params in (("core_check", "nightly", "lite"), ("core_update", "beta", "huge", STABLE), ("core_update", "beta"), ("core_update", "beta", "lite"),
+                       ("core_update", "beta", "lite", "1.15.0;id"), ("core_update", "beta", "lite", STABLE, "now")):
             self.assertEqual(self.call(*params), {"ok": False, "error": "bad_request"}, params)
 
     def test_progress_of_a_download(self):

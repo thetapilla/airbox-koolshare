@@ -78,6 +78,30 @@ class StoreTests(Router):
         self.sh("ab_rename b.json c.json && ab_remove c.json")
         self.assertEqual((self.active(), self.names()), ("home.json", ["home.json"]))
 
+    def test_a_rename_that_is_cut_off_leaves_a_selection(self):
+        # A power cut between the two steps must not leave the plugin without its config.
+        self.sh('ab_add a.json "$1" && ab_add b.json "$1"', str(self.source))
+        self.run_sh('ab_active_set() { exit 1; }; ab_rename a.json c.json')
+        self.assertIn(self.active(), ("a.json", "c.json"))
+        # A storage without hard links still renames.
+        self.sh('ln() { return 1; }; ab_rename b.json d.json')
+        self.sh('ab_active_set a.json; ln() { return 1; }; ab_rename a.json e.json')
+        self.assertEqual(self.active(), "e.json")
+        self.assertNotIn("a.json", self.names())
+
+    def test_a_write_that_does_not_reach_the_storage_changes_nothing(self):
+        self.sh('ab_add a.json "$1"', str(self.source))
+        (self.bin / "fsync").write_text("#!/opt/busybox/ash\nexit 1\n")
+        self.source.write_text("{}")
+        self.assertEqual(self.refused('ab_save a.json "$1"', str(self.source)), "no_space")
+        self.assertEqual(self.refused("ab_active_set a.json"), "no_space")
+        self.assertEqual((self.conf / "a.json").read_text(), '{"log":{}}')
+        self.assertEqual(sorted(path.name for path in self.conf.iterdir()), [".active", "a.json"])
+        # Without the command, a sync does it.
+        (self.bin / "fsync").unlink()
+        self.sh('ab_save a.json "$1"', str(self.source))
+        self.assertEqual((self.conf / "a.json").read_text(), "{}")
+
     def test_a_selected_config_that_was_deleted_by_hand(self):
         self.sh('ab_add a.json "$1" && ab_add b.json "$1"', str(self.source))
         (self.conf / "a.json").unlink()
