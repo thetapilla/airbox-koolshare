@@ -268,6 +268,7 @@ def scenario(model):
     expect("the log is cleared", (api("log_clear"), poll()["log"]["text"]), ({"ok": True}, ""))
 
     # The end
+    expect("files, settings and timers are different while it is on", [new != old for old, new in zip(before, left())], [True, True, True])
     expect("the software center does not remove it while it is on", "无法卸载" in remove() and lab.phase(), "running")
     expect("switched off", (job("off")["state"], poll()["phase"], poll()["enabled"]), ("ok", "stopped", False))
     lab.same_state(network, "off")

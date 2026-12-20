@@ -493,7 +493,9 @@ def stop():
     before = state()
     start()
     works("running")
-    expect("the state differs while the core runs", state() != before, True)
+    # Each part by name: one that always looks the same would never show what is left.
+    same = {name for name, value in state().items() if value == before[name]}
+    expect("all of this is different while the core runs", same & {"iptables nat", "iptables mangle", "iptables filter", "rules", "routes", "links", "parameters", "processes"}, set())
     service("stop")
     same_state(before, "stopped")
     expect("everything goes direct", (tcp(LISTED), tcp(DIRECT), web("www.example.org")), ("direct", "direct", "direct"))
