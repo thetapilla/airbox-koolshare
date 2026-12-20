@@ -51,6 +51,14 @@ ab_unlock() {
     AB_LOCKED=0
 }
 
+# Runs CODE in the background. It gets a shell of its own, because a subshell
+# would keep the caller's pipe open, and with it the page's request.
+ab_later() { sh -c "$@" </dev/null >/dev/null 2>&1 9>&- & }
+
+# Writes FILE through to the storage, so that a power cut right after it takes
+# the place of another file cannot leave it empty.
+ab_flush() { fsync "$1" 2>/dev/null || sync; }
+
 # The log: "time<TAB>kind<TAB>text" lines. Kind is c for the core's output and
 # i, w or e for the plugin's own. Every line opens the file anew, so it may be
 # replaced at any time; log.gen then tells the page to read it from the start.

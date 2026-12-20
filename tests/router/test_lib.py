@@ -98,6 +98,13 @@ class LibTests(Router):
         self.assertEqual(int(self.log_lines()[-1][2]), 59)
         self.assertGreater(int((self.run_dir / "log.gen").read_text()), 0)
 
+    def test_flush_works_without_the_fsync_command(self):
+        self.sh('ab_flush "$RUN/lock"')
+        self.assertEqual((self.calls("fsync"), self.calls("sync")), ([[str(self.run_dir / "lock")]], []))
+        (self.bin / "fsync").unlink()
+        self.sh('ab_flush "$RUN/lock"')
+        self.assertEqual(self.calls("sync"), [[]])
+
     def test_phase_round_trips(self):
         before = int(time.time())
         self.sh('ab_phase_set gaveup config "bad | value\nhere"')

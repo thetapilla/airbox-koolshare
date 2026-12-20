@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[2]
 BUSYBOX = Path("/opt/busybox")
 FAKE = Path(__file__).resolve().with_name("fakes.py")
 # The firmware's own commands, which are not part of BusyBox.
-FAKES = ("cru", "curl", "dbus", "logger", "modprobe", "nvram")
+FAKES = ("cru", "curl", "dbus", "fsync", "logger", "modprobe", "nvram", "sync")
 
 
 class Router(unittest.TestCase):
