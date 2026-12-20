@@ -20,7 +20,9 @@ fi
 rm -rf "${KSROOT:?}/airbox" "${KSROOT:?}/configs/airbox" "${KSROOT:?}/.airbox-install"
 rm -f "${KSROOT:?}"/scripts/airbox_* "${KSROOT:?}"/init.d/?98airbox.sh "${KSROOT:?}"/res/airbox.* "${KSROOT:?}/res/icon-airbox.png" \
     "${KSROOT:?}/webs/Module_airbox.asp" "${WEB:?}"/airbox-*
-{ dbus list airbox_; dbus list softcenter_module_airbox_; } | while IFS= read -r line; do dbus remove "${line%%=*}"; done
+# The whole list first: the database skips a setting when another goes away meanwhile.
+settings=$(dbus list airbox_; dbus list softcenter_module_airbox_)
+echo "$settings" | while IFS='=' read -r name value; do [ -z "$name" ] || dbus remove "$name"; done
 rm -rf "${RUN:?}"
 rm -f "${KSROOT:?}/scripts/uninstall_airbox.sh"
 echo "Airbox 已卸载，配置、核心和设置都已删除。"

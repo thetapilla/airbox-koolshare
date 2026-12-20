@@ -199,15 +199,16 @@ class InstallTests(CoreSource):
     # Failures
 
     def failing(self, command):
-        """Let the call of COMMAND whose number is in the file "fail" go wrong. Returns a function that counts the calls."""
+        """Let the call of COMMAND whose number or parameter is in the file "fail" go wrong. Returns a function that counts the calls."""
         program, count, real = self.bin / command, self.dir / f"count-{command}", Path("/opt/busybox") / command
         if program.exists():
             # A stand-in knows what it is by its name.
             real = self.dir / "real" / command
             real.parent.mkdir()
             program.rename(real)
-        program.write_text(f'#!/opt/busybox/ash\nread -r n <{count}; n=$((n + 1)); echo $n >{count}\nread -r fail <{self.dir}/fail\n'
-                           f'[ $n != "$fail" ] || exit 1\nexec {real} "$@"\n')
+        # Both ends of a pipe may call it at the same time.
+        program.write_text(f'#!/opt/busybox/ash\nexec 8>>{count}.lock; flock -x 8\nread -r n <{count}; n=$((n + 1)); echo $n >{count}\nexec 8>&-\n'
+                           f'read -r fail <{self.dir}/fail\ncase " $n $* " in *" $fail "*) exit 1;; esac\nexec {real} "$@"\n')
         program.chmod(0o755)
 
         def calls(reset=False):
@@ -253,6 +254,13 @@ class InstallTests(CoreSource):
         self.assertGreater(number, 1)
         if command == "dbus":
             self.assertEqual("softcenter_module_airbox_install" in self.load("dbus"), True)
+
+    def test_undo_finds_every_setting(self):
+        self.failing("dbus")
+        (self.dir / "fail").write_text("softcenter_module_airbox_install=1\n")
+        (self.dir / "dbus-slow").touch()
+        self.assertIn("登记不了", self.install(code=1))
+        self.assertEqual(self.load("dbus"), self.bare["dbus"])
 
     def test_failed_install_is_undone_mv(self):
         self.undone("mv", upgrade=False)
@@ -311,6 +319,7 @@ class InstallTests(CoreSource):
         self.sh('AIRBOX_LEND=600 "$AIRBOX_ROOT/scripts/airbox_api" 0 read aG9tZS5qc29u')
         self.sh("dbus set airbox_channel=alpha")
         self.assertEqual(self.phase(), "running")
+        (self.dir / "dbus-slow").touch()
         out = self.uninstall()
         self.assertIn("已卸载", out)
         state, bare = self.state("processes"), {name: value for name, value in self.bare.items() if name != "processes"}

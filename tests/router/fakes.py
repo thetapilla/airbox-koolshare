@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 DIR = os.environ.get("AIRBOX_FAKES", "/nonexistent")
 
@@ -58,6 +59,15 @@ def nvram(args):
 
 
 def dbus(args):
+    if args[0] == "list" and os.path.exists(f"{DIR}/dbus-slow"):
+        # The real one sends the settings one by one, and skips one when another goes away meanwhile.
+        for place in range(1 << 20):
+            with State("dbus") as values:
+                found = [f"{key}={values[key]}" for key in sorted(values) if key.startswith(args[1])]
+            if place >= len(found):
+                return
+            print(found[place], flush=True)
+            time.sleep(0.2)
     with State("dbus") as values:
         if args[0] == "get":
             print(values.get(args[1], ""))

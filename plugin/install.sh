@@ -137,7 +137,7 @@ register() {
 
 # Puts everything back.
 undo() {
-    local path line whole=1
+    local path line settings name value whole=1
     [ "$changed" = 1 ] || return 0
     [ "$was" = stopped ] || ab_stop
     while read -r path; do
@@ -146,7 +146,9 @@ undo() {
         fi
     done <"$STAGE/files"
     [ ! -f "$STAGE/folders" ] || sort -r "$STAGE/folders" | while read -r path; do rmdir "${KSROOT:?}/${path:?}" 2>/dev/null; done
-    { dbus list airbox_; dbus list "$KEYS"; } | while IFS= read -r line; do dbus remove "${line%%=*}"; done
+    # The whole list first: the database skips a setting when another goes away meanwhile.
+    settings=$(dbus list airbox_; dbus list "$KEYS")
+    echo "$settings" | while IFS='=' read -r name value; do [ -z "$name" ] || dbus remove "$name"; done
     while IFS= read -r line; do dbus set "$line"; done <"$STAGE/dbus"
     [ "$whole" = 1 ] || { echo "没能全部恢复，原来的文件在 $STAGE/old"; return 1; }
 }
