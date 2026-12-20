@@ -1,6 +1,9 @@
 """Installing, upgrading and removing: plugin/install.sh and plugin/uninstall.sh."""
+import fcntl
+import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -322,20 +325,46 @@ class InstallTests(CoreSource):
         self.assertIn("存储空间不够", self.install(code=1))
         self.assertEqual(self.state(), before)
 
+    def test_another_installation_keeps_its_files(self):
+        # The software center lets two of them run at the same time.
+        self.install()
+        old = self.root / ".airbox-install/old/scripts/airbox_lib.sh"
+        old.parent.mkdir(parents=True)
+        old.write_text("old")
+        with (self.run_dir / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for platform, reason in (("mtk", "不适合"), ("hnd64", "另一个操作")):
+                with self.subTest(reason):
+                    self.assertIn(reason, self.install(platform, code=2))
+                    self.assertEqual(old.read_text(), "old")
+
+    def test_another_first_installation_keeps_its_folder(self):
+        # It has made the folder and taken the lock just after this one looked for the folder.
+        date = self.bin / "date"
+        date.write_text('#!/opt/busybox/ash\nexec 9>"$RUN/lock"; flock 9\n/opt/busybox/sleep 1000 </dev/null >/dev/null 2>&1 &\n'
+                        'exec 9>&-\nexec /opt/busybox/date "$@"\n')
+        date.chmod(0o755)
+        self.assertIn("另一个操作", self.install(code=1))
+        self.assertTrue((self.run_dir / "lock").exists())
+
     # Removing
 
-    def test_uninstall_leaves_nothing(self):
+    def install_and_start(self):
+        """Install, and start the core with a config."""
         self.install()
         self.config("home.json")
         (self.root / "configs/airbox/.active").write_text("home.json\n")
         self.store("core", {})
         self.sh('exec "$AIRBOX_ROOT/scripts/airbox_api" 0 on')
+        self.assertEqual(self.phase(), "running")
+
+    def test_uninstall_leaves_nothing(self):
+        self.install_and_start()
         # The core replaced, files that the core wrote, and a config that the page is reading.
         self.have(STABLE, "full", "arm64")
         (self.root / "airbox/work/cache.db").write_text("x")
         self.sh('AIRBOX_LEND=600 "$AIRBOX_ROOT/scripts/airbox_api" 0 read aG9tZS5qc29u')
         self.sh("dbus set airbox_channel=alpha")
-        self.assertEqual(self.phase(), "running")
         (self.dir / "dbus-slow").touch()
         out = self.uninstall()
         self.assertIn("已卸载", out)
@@ -389,6 +418,48 @@ class InstallTests(CoreSource):
         (self.root / "scripts/airbox_lib.sh").unlink()
         self.uninstall()
         self.assertEqual(self.state(), self.bare)
+
+    def test_uninstall_of_a_damaged_plugin_that_runs(self):
+        # The guard needs its time to clear up, which the virtual clock would not give it.
+        (self.bin / "usleep").unlink()
+        (self.bin / "usleep").symlink_to(BUSYBOX / "usleep")
+        for what in ("as usual", "without an answer"):
+            with self.subTest(what):
+                self.install_and_start()
+                self.assertNotEqual(self.sysctl("ipv4/conf/br0/rp_filter"), "1")
+                if what != "as usual":
+                    os.kill(int((self.run_dir / "core").read_text()), signal.SIGSTOP)
+                (self.root / "scripts/airbox_net.sh").unlink()
+                self.uninstall()
+                self.assertEqual(self.state(), self.bare)
+
+    def test_uninstall_tells_what_is_left(self):
+        self.install()
+        self.config("home.json")
+        configs = self.root / "configs/airbox"
+        configs.chmod(0o500)
+        result = self.run_sh('exec "$AIRBOX_ROOT/scripts/uninstall_airbox.sh"')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(str(configs), result.stdout)
+        self.assertNotIn("已卸载", result.stdout)
+        # The software center stops after code 1, so the plugin is still on its list and can be removed there again.
+        self.assertEqual(self.load("dbus")["softcenter_module_airbox_install"], "1")
+        configs.chmod(0o700)
+        self.uninstall()
+        self.assertEqual(self.state(), self.bare)
+
+    def test_uninstall_tells_about_settings_that_are_left(self):
+        self.install()
+        self.failing("dbus")
+        (self.dir / "fail").write_text("remove airbox_enable\n")
+        result = self.run_sh('exec "$AIRBOX_ROOT/scripts/uninstall_airbox.sh"')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("设置", result.stdout)
+        self.assertNotIn("已卸载", result.stdout)
+        (self.dir / "fail").write_text("0\n")
+        self.uninstall()
+        self.assertEqual(self.load("dbus"), self.bare["dbus"])
+        self.assertFalse((self.root / "scripts/uninstall_airbox.sh").exists())
 
 
 if __name__ == "__main__":
