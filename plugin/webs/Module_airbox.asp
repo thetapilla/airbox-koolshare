@@ -23,8 +23,9 @@ function menu_hook() {
     tablink[tablink.length - 1] = new Array('', 'Module_airbox.asp');
 }
 function init() {
-    show_menu(menu_hook);
+    // First, so that an error in the firmware's scripts does not stop the page.
     Airbox.init();
+    show_menu(menu_hook);
 }
 </script>
 </head>

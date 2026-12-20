@@ -138,7 +138,7 @@ export class Router {
     if (path.startsWith('/_temp/')) return send(this.lent.get(path.slice(7)) ?? '');
     if (path === '/Module_airbox.asp') return send(readFileSync(new URL('webs/Module_airbox.asp', PLUGIN), 'utf8').replace('<% nvram_get("sc_skin"); %>', this.skin), 'text/html; charset=utf-8');
     if (/^\/res\/(airbox\.(js|css)|icon-airbox\.png)$/.test(path)) return send(readFileSync(new URL('.' + path, PLUGIN)), path.endsWith('js') ? 'text/javascript' : path.endsWith('css') ? 'text/css' : 'image/png');
-    if (path === '/state.js') return send('var tabtitle = [[]], tablink = [[]]; function show_menu(hook) { tabtitle.push([]); tablink.push([]); hook(); }', 'text/javascript');
+    if (path === '/state.js') return send('var tabtitle = [[]], tablink = [[]]; function show_menu(hook) { tabtitle.push([]); tablink.push([]); hook();' + (this.broken === 'menu' ? ' throw new Error("the menu is broken");' : '') + ' }', 'text/javascript');
     if (path === '/index_style.css') return send('body { background-color:#21333e; margin:10px auto; } .content { width:998px; }', 'text/css');
     send('', path.endsWith('css') ? 'text/css' : path.endsWith('js') ? 'text/javascript' : 'text/plain');
   }

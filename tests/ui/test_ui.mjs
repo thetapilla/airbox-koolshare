@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { browser } from './cdp.mjs';
+import { contrast } from './contrast.mjs';
 import { Router } from './fake_router.mjs';
 
 const args = process.argv.slice(2), shots = args[0] === '--shots' ? args.splice(0, 2)[1] : '', only = args[0] || '';
@@ -304,6 +305,11 @@ const tests = {
     ok('a config that changed on the router', await until(`document.querySelector('#ab-stx').textContent.startsWith('已运行')`));
     router.configs.set('ssh.json', { text: '{}', time: 1797740000 }); await b.go(router.url); ok('is listed', await until(`${row('ssh.json')}`), await names());
   },
+  async 'a firmware whose menu fails'() {
+    router.reset(three); router.run(); router.broken = 'menu'; await b.go(router.url);
+    ok('the page works without it', await until(runs), await state());
+    router.broken = ''; same('the error is the menu', b.errors.splice(0).map(x => x.split('\n')[0]), ['Error: the menu is broken']);
+  },
   async 'odd names and texts'() {
     const odd = '家里 <img src=x onerror=alert(1)> & "配置".json';
     await open({ 'home.json': EXAMPLE, [odd]: EXAMPLE });
@@ -314,16 +320,6 @@ const tests = {
     same('no element came of it', await js(`document.querySelectorAll('#ab img, #ab i:not(.ab-dot), #ab-notice code b').length`), 0);
   },
   async 'skins'() {
-    const contrast = `(() => {
-      const parse = c => { let m = /^rgba?\\(([^)]+)\\)/.exec(c); if (m) { const p = m[1].split(/[ ,/]+/).map(Number); return [p[0] / 255, p[1] / 255, p[2] / 255, p[3] ?? 1]; }
-        m = /^color\\(srgb ([^)]+)\\)/.exec(c); const p = m[1].split(/[ /]+/).map(Number); return [p[0], p[1], p[2], p[3] ?? 1]; };
-      const over = (a, b) => [0, 1, 2].map(i => a[i] * a[3] + b[i] * (1 - a[3])).concat(1);
-      const lum = c => { const [r, g, b] = c.map(x => x <= .03928 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b; };
-      const back = e => { const c = parse(getComputedStyle(e).backgroundColor); return c[3] === 1 ? c : over(c, e.parentElement ? back(e.parentElement) : [1, 1, 1, 1]); };
-      const low = [], walker = document.createTreeWalker(document.querySelector('#ab'), NodeFilter.SHOW_TEXT);
-      for (let n; (n = walker.nextNode());) { const e = n.parentElement; if (!n.data.trim() || !e.offsetParent || e.closest('textarea, [disabled], option')) continue;
-        const b = back(e), f = over(parse(getComputedStyle(e).color), b), [x, y] = [lum(f), lum(b)].sort((p, q) => q - p), r = (x + .05) / (y + .05); if (r < 4.5) low.push(e.className + ' ' + n.data.trim().slice(0, 20) + ' ' + r.toFixed(2)); }
-      return low; })()`;
     for (const skin of ['ASUSWRT', 'ROG', 'TUF', 'TS']) {
       router.reset({ ...three, 'home.json': EXAMPLE.replace('"include_interface": ["br0"],', '') }); Object.assign(router, { phase: 'gaveup', reason: 'config', text: 'decode config at home.json: x', enabled: true, skin });
       for (const kind of 'iwec') router.say('WARN line', kind); router.say('FATAL line');
