@@ -314,6 +314,14 @@ class CoreTests(Router):
         self.assertEqual(set(self.rules().values()), {1})
         self.assertNotIn("5", self.slept())
 
+    def test_so_it_is_after_a_firewall_event(self):
+        self.run_core({"hup": False})
+        self.lose("nat")
+        self.service("start_nat")
+        self.until(lambda: self.core_calls("run") == 2 and self.phase() == "running", "another core")
+        self.assertEqual((self.core_calls("SIGHUP"), set(self.rules().values())), (3, {1}))
+        self.assertIn("airbox", self.load("cru"))
+
     def reloads_slowly(self):
         """A core that takes 40 seconds for a reload gets a single signal, as often as it is needed."""
         self.run_core({"slow": [[0, 0], [40, 2], [40, 2]]})

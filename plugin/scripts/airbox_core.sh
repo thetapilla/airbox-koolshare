@@ -328,7 +328,8 @@ ab_stop() {
     cru d airbox
     # A core that the guard is just about to start sees this file and ends.
     : >"$RUN/stop"
-    ! ab_process recheck airbox_service || kill "$AB_PID"
+    # The recheck itself comes here when a reload was no help.
+    ! ab_process recheck airbox_service || [ "$AB_PID" = $$ ] || kill "$AB_PID"
     ! ab_guard || ab_end 2 "$AB_PID"
     # The core removes its rules itself and allows itself 10 seconds for it.
     ab_end 12 $(ab_cores)
