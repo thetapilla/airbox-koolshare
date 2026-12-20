@@ -159,6 +159,7 @@ undo() {
 finish() {
     local code=$?
     trap - EXIT HUP INT TERM
+    exec 8>&-
     if [ "$done" = 0 ]; then
         ! undo || rm -rf "${STAGE:?}"
         if [ -n "$old_version" ]; then
@@ -198,9 +199,10 @@ ab_phase
 was=$AB_PHASE
 case $was in stopped) ;; *) echo "正在停止核心…"; changed=1; ab_stop;; esac
 # The page's download of a new core holds no lock, and would go on with the old scripts.
-ab_download_end
+ab_jobs_end
 replace
 register
+exec 8>&-
 if [ "$was" != stopped ]; then
     echo "正在启动核心…"
     umask 077

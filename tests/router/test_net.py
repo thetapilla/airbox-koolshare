@@ -1,18 +1,21 @@
 """The network: plugin/scripts/airbox_net.sh."""
 import copy
 from pathlib import Path
+import time
 
 import network
 from network import JUMPS, REDIRECT_TABLE, TUN_TABLE
 from support import Router, main
 
+EXAMPLE = '{ "inbounds": [{ "type": "tun", "auto_route": true, "auto_redirect": true }] }'
+
 
 class NetTests(Router):
-    def config(self, text="{}"):
+    def config(self, text=EXAMPLE):
         self.sh(":")
         (self.run_dir / "config.json").write_text(text)
 
-    def before_start(self, text="{}"):
+    def before_start(self, text=EXAMPLE):
         self.config(text)
         self.sh("ab_net_plan; ab_net_save")
 
@@ -137,12 +140,74 @@ class NetTests(Router):
 
     def test_clear_uses_the_numbers_in_the_config(self):
         before = self.load("net")["rules4"]
-        self.before_start('{ "inbounds": [{ "type": "tun",\n"iproute2_rule_index" : 12000, "auto_redirect_iproute2_fallback_rule_index":40000,"auto_redirect_nfqueue": 7 }] }')
+        self.before_start('{ "inbounds": [{ "type": "tun", "auto_route": true, "auto_redirect": true,\n"iproute2_rule_index" : 12000, "auto_redirect_iproute2_fallback_rule_index":40000,"auto_redirect_nfqueue": 7 }] }')
         self.install_rules(start=12000, fallback=40000)
         self.sh("ab_rules_clear")
         self.assertEqual(self.load("net")["rules4"], before)
         self.queue(90, 10, number=7)
         self.assertEqual(self.sh('ab_queue; echo "$AB_BACKLOG"'), "90\n")
+
+    def plan(self, text):
+        self.config(text)
+        self.sh("ab_net_plan")
+        return sorted((self.run_dir / "plan").read_text().splitlines())
+
+    def test_the_config_is_read_as_the_core_reads_it(self):
+        tun = '"type": "tun", "auto_route": true, "auto_redirect": true'
+        usual = ["queue 100", "rule 1", "rule 32768", "rules 9000"]
+        self.assertEqual(self.plan(EXAMPLE), usual)
+        for text, wanted in {
+                # Without a tun that installs something there is nothing to look for.
+                '{}': [],
+                '{ "inbounds": [{ "type": "tun", "auto_route": false, "auto_redirect": false }] }': [],
+                '{ "inbounds": [{ "type": "tun", "auto_route": true }] }': ["rules 9000"],
+                # Comments hide, wherever they begin, and a string may look like one.
+                '{ "inbounds": [{ %s\n // , "auto_redirect_nfqueue": 7\n # , "iproute2_rule_index": 8\n }] }' % tun: usual,
+                '{ /* "log": { "level": "warn" }, */ "inbounds": [{ /* a\n "iproute2_rule_index": 8, /* b\n c */ %s }] }' % tun: usual,
+                '{ "u": "https://a.b/*c", "inbounds": [{ %s, "iproute2_rule_index": 12000 /* x */ }], "v": "*/ # //" }' % tun:
+                    ["queue 100", "rule 1", "rule 32768", "rules 12000"],
+                # So may the text of a string. A quote in it does not end it, and a backslash at its end does not hide the quote.
+                '{ "x": "\\"auto_redirect_nfqueue\\": 7", "y": "\\\\", "inbounds": [{ %s }] }' % tun: usual,
+                # A name and its value may be apart.
+                '{ "inbounds": [{ %s, "auto_redirect_nfqueue"\n\n // a\n :\n /* b */ 7\n, "auto_redirect_iproute2_fallback_rule_index":\n40000 }] }' % tun:
+                    ["queue 7", "rule 1", "rule 40000", "rules 9000"],
+                # Two of them, and only one has a number of its own.
+                '{ "inbounds": [{ %s }, { "type": "tun", "auto_route": true, "iproute2_rule_index": 12000 }] }' % tun: usual[:3] + ["rules 12000", "rules 9000"],
+                # Zero means the usual number.
+                '{ "inbounds": [{ %s, "auto_redirect_nfqueue": 0, "iproute2_rule_index": 0 }] }' % tun: usual}.items():
+            with self.subTest(text):
+                self.assertEqual(self.plan(text), wanted)
+                # The same on a single line, where no comment needs the line's end.
+                if "//" not in text and "#" not in text:
+                    self.assertEqual(self.plan(text.replace("\n", " ")), wanted)
+
+    def test_a_config_that_hides_the_start_is_known(self):
+        for text, quiet in {
+                '{}': False, '{ "log": {} }': False, '{ "log": { "level": "info" } }': False, '{ "log": { "level": "trace", "disabled": false } }': False,
+                '{ "log": { "level": "info", "output": "stderr" } }': False, '{ "log": { "level": "info", "output": "" } }': False,
+                '{ "log": { // "level": "info"\n "level":\n "warn" } }': True, '{ "log": { "level": "error" /* "info" */ } }': True,
+                '{ "log": { "level": "info", "disabled": true } }': True, '{ "log": { "output": "box.log" } }': True}.items():
+            with self.subTest(text):
+                self.assertEqual("quiet" in self.plan(text), quiet)
+
+    def test_a_large_config_is_read_quickly(self):
+        # A list of 20,000 names inside the config, as a tool writes it: all on one line.
+        names = ", ".join(f'"name-{number}.example.com"' for number in range(20000))
+        text = '{ "route": { "rules": [{ "domain_suffix": [%s] }] }, %s' % (names, EXAMPLE[1:])
+        began = time.monotonic()
+        self.assertEqual(self.plan(text), ["queue 100", "rule 1", "rule 32768", "rules 9000"])
+        self.assertLess(time.monotonic() - began, 3)
+
+    def test_clear_leaves_what_others_add_meanwhile(self):
+        # Without a tun the core installs nothing, so nothing that appears is its own.
+        self.before_start('{ "inbounds": [{ "type": "mixed" }] }')
+        self.change(lambda net: net["rules4"].extend([[1, "from 192.168.50.7 lookup 400"], [9005, "from all fwmark 0x1 lookup 401"]]))
+        before = self.load("net")
+        self.sh("ab_rules_clear")
+        self.assertEqual({name: self.load("net")[name] for name in ("iptables", "rules4", "routes")}, {name: before[name] for name in ("iptables", "rules4", "routes")})
+        # Nor is the packet queue of another program.
+        self.queue(90, 10)
+        self.assertEqual(self.sh('ab_queue; echo "$AB_BOUND/$AB_BACKLOG"'), "0/0\n")
 
     def test_clear_twice_is_harmless(self):
         self.before_start()
@@ -242,6 +307,8 @@ class NetTests(Router):
 
     def test_the_listener_of_the_queue_is_told_apart(self):
         """Its socket is another one after every reload. The same process has others, and other programs have theirs."""
+        self.config()
+        self.sh("ab_net_plan")
         self.queue(0, 5)
         listener = lambda: self.sh('ab_queue; echo "$AB_BOUND/$AB_LISTENER"').strip()
         self.assertEqual(listener(), "1/")

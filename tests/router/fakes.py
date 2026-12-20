@@ -183,6 +183,9 @@ def ip(args):
     if args[0] in ("-4", "-6"):
         family, args = args[0][1], args[1:]
     with State("net") as net:
+        # The exit codes that the next calls return without an answer
+        if net.get("ip_codes") and (code := net["ip_codes"].pop(0)):
+            return code
         rules, routes = net["rules" + family], net["routes"]
         what, action = args[0], args[1] if len(args) > 1 else "show"
         words = args[2:]

@@ -73,24 +73,79 @@ ab_ipt() {
     done
 }
 
-# Notes the numbers that a config can change: the packet queue and the
-# priorities of the policy rules.
+# Notes in RUN/plan what to expect from the core with its config: "queue N" for
+# its packet queue, "rules N" for the first of ten priorities of policy rules and
+# "rule N" for a single one, as far as a tun installs any, and "quiet" when the
+# log does not tell that the core has started.
+#
+# A config has comments, as //, # and /* */, and a value may be on another line
+# than its name. The names that matter here are used nowhere else in a config, so
+# it is enough to tell the texts in quotes from what is between them. Lines that
+# cannot matter are passed over, because a config may contain long lists.
 ab_net_plan() {
     awk '
+        BEGIN {
+            split("level disabled output auto_route auto_redirect auto_redirect_nfqueue iproute2_rule_index auto_redirect_iproute2_fallback_rule_index", part, " ")
+            for (i in part) wanted[part[i]] = 1
+            queue = 100; single = 32768
+        }
+        function note(name, value) {
+            if (name == "level") hidden = value != "" && value !~ /^(trace|debug|info)$/
+            else if (name == "disabled") disabled = value == "true"
+            else if (name == "output") elsewhere = value != "" && value != "stdout" && value != "stderr"
+            else if (name == "auto_route") routes += value == "true"
+            else if (name == "auto_redirect") redirects += value == "true"
+            else if (value + 0 == 0) return
+            else if (name == "auto_redirect_nfqueue") queue = value + 0
+            else if (name == "iproute2_rule_index") { if (!((value + 0) in first)) starts++; first[value + 0] = 1 }
+            else single = value + 0
+        }
+        # Adds what stands between two texts, without the comments, to GAP.
+        function outside(text,   at) {
+            while (text != "") {
+                if (comment) {
+                    if (!(at = index(text, "*/"))) return
+                    comment = 0
+                    text = substr(text, at + 2)
+                } else if (at = match(text, /#|\/[\/*]/)) {
+                    gap = gap substr(text, 1, at - 1)
+                    if (substr(text, at, 2) != "/*") { rest = 1; return }
+                    comment = 1
+                    text = substr(text, at + 2)
+                } else { gap = gap text; return }
+            }
+        }
+        # A value without quotes ends where the next text begins.
+        function bare() {
+            gsub(/[ \t\r]/, "", gap)
+            if (name != "" && match(gap, /^:[^][{},]+/)) note(name, substr(gap, 2, RLENGTH - 1))
+        }
+        !comment && name == "" && !/"(level|disabled|output|auto_route|auto_redirect|auto_redirect_nfqueue|iproute2_rule_index|auto_redirect_iproute2_fallback_rule_index)"|\/\*/ { next }
         {
-            while (match($0, /"(auto_redirect_nfqueue|iproute2_rule_index|auto_redirect_iproute2_fallback_rule_index)"[ \t]*:[ \t]*[0-9]+/)) {
-                key = substr($0, RSTART + 1, RLENGTH - 1)
-                $0 = substr($0, RSTART + RLENGTH)
-                value = key
-                sub(/".*/, "", key)
-                sub(/.*[^0-9]/, "", value)
-                if (value + 0) { print key, value; seen[key] = 1 }
+            rest = 0
+            count = split($0, part, "\"")
+            for (i = 1; i <= count; i++) {
+                outside(part[i])
+                if (rest) break
+                if (comment || i == count) continue
+                bare()
+                owner = gap == ":" ? name : ""
+                # After an odd number of backslashes a quote belongs to the text.
+                text = part[++i]
+                while (i < count && match(part[i], /\\+$/) && RLENGTH % 2) text = text "\"" part[++i]
+                if (owner != "") note(owner, text)
+                name = owner == "" && (text in wanted) ? text : ""
+                gap = ""
             }
         }
         END {
-            if (!seen["auto_redirect_nfqueue"]) print "auto_redirect_nfqueue 100"
-            if (!seen["iproute2_rule_index"]) print "iproute2_rule_index 9000"
-            if (!seen["auto_redirect_iproute2_fallback_rule_index"]) print "auto_redirect_iproute2_fallback_rule_index 32768"
+            bare()
+            if (routes) {
+                for (start in first) print "rules", start
+                if (routes > starts) print "rules", 9000
+            }
+            if (redirects) print "queue " queue "\nrule 1\nrule " single
+            if (hidden || disabled || elsewhere) print "quiet"
         }' "$RUN/config.json" >"$RUN/plan"
 }
 
@@ -102,7 +157,8 @@ ab_net_values() {
 }
 
 # Saves these parameters and the policy rules that are not the core's. It finds
-# nothing to do until ab_net_restore has run.
+# nothing to do until ab_net_restore has run. Without the rules, of which the
+# kernel always has one with the priority 0, the core's could not be told later.
 ab_net_save() {
     [ ! -f "$RUN/net" ] || return 0
     {
@@ -110,7 +166,8 @@ ab_net_save() {
         echo "ipv6_service $(nvram get ipv6_service)"
         ip -4 rule 2>/dev/null | sed 's/^/rule4 /; s/[[:space:]]*$//'
         ip -6 rule 2>/dev/null | sed 's/^/rule6 /; s/[[:space:]]*$//'
-    } >"$RUN/net.new" && mv -f "$RUN/net.new" "$RUN/net"
+    } >"$RUN/net.new"
+    grep -q '^rule4 0:' "$RUN/net.new" && { [ ! -e "$PROC/net/if_inet6" ] || grep -q '^rule6 0:' "$RUN/net.new"; } && mv -f "$RUN/net.new" "$RUN/net"
 }
 
 # Puts the saved parameters back where the core's value still stands. A value
@@ -154,10 +211,9 @@ ab_core_policy() {
         BEGIN {
             while ((getline line < plan) > 0) {
                 split(line, part, " ")
-                if (part[1] == "iproute2_rule_index") first[part[2]] = 1
-                if (part[1] == "auto_redirect_iproute2_fallback_rule_index") single[part[2]] = 1
+                if (part[1] == "rules") first[part[2]] = 1
+                if (part[1] == "rule") single[part[2]] = 1
             }
-            single[1] = 1
             while ((getline line < net) > 0) old[line] = 1
         }
         function ours(priority,   start) {
@@ -230,10 +286,10 @@ ab_hooks_lost() {
 # AB_BACKLOG counts the packets that wait, AB_HANDLED those that it has decided.
 # AB_LISTENER is the number of its socket, which is a new one after every reload.
 ab_queue() {
-    local key value number=100 queue port total dropped sequence protocol owner socket
+    local kind value number= queue port total dropped sequence protocol owner socket
     AB_BOUND=0 AB_BACKLOG=0 AB_HANDLED=0 AB_LISTENER=
-    [ ! -f "$RUN/plan" ] || while read -r key value; do [ "$key" != auto_redirect_nfqueue ] || number=$value; done <"$RUN/plan"
-    [ -r "$PROC/net/netfilter/nfnetlink_queue" ] || return 0
+    [ ! -f "$RUN/plan" ] || while read -r kind value; do [ "$kind" != queue ] || number=$value; done <"$RUN/plan"
+    [ -n "$number" ] && [ -r "$PROC/net/netfilter/nfnetlink_queue" ] || return 0
     while read -r queue port total _ _ _ dropped sequence _; do
         [ "$queue" = "$number" ] || continue
         AB_BOUND=1 AB_BACKLOG=$total AB_HANDLED=$((sequence - total - dropped))

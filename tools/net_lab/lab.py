@@ -355,7 +355,7 @@ def works(what):
 
 def loaded():
     """Whether the core is done with its rules, as far as its log level lets it say so. A flow that begins before that may lose a packet."""
-    return (RUN / "started").exists() or not (RUN / "talks").exists()
+    return (RUN / "started").exists() or "quiet" in (RUN / "plan").read_text().split()
 
 
 def recovers(what, timeout=40):

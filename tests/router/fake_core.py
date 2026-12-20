@@ -12,7 +12,7 @@ change one run each:
     quick: true               nobody gets to see it without its queue when it reloads
     hang: true                it installs its rules and never gets any further
     hup, term: false          it ignores the signal
-A config without a tun installs no rules. At the log level "info" the first words come only after the rule sets,
+A config without a tun installs no rules, and one with auto_route alone only policy rules. At the log level "info" the first words come only after the rule sets,
 which may take their time. Without a level there are more words, and with a higher one, or when the log is off or
 goes to a file, there are none.
 
@@ -89,7 +89,8 @@ def run(path, rejects, fails):
     plan = {**config.get("fake", {}), **({"fail": "start service: this core is broken"} if fails else {}), **plan}
     log = config.get("log", {})
     level = "none" if log.get("disabled") or log.get("output") else log.get("level", "trace")
-    tun = [inbound for inbound in config.get("inbounds", []) if inbound["type"] == "tun"]
+    tun = [inbound for inbound in config.get("inbounds", []) if inbound["type"] == "tun" and inbound.get("auto_route")]
+    redirects = any(inbound.get("auto_redirect") for inbound in tun)
 
     def say(text):
         if level in ("trace", "debug", "info"):
@@ -116,7 +117,10 @@ def run(path, rejects, fails):
         before, after = loads.pop(0) if loads else (0, 0)
         load(before)
         say("network: updated default interface ppp0, index 28")
-        if tun:
+        if tun and not redirects:
+            with State("net") as net:
+                network.install_routes(net)
+        if redirects:
             if os.environ.get("DISABLE_NFTABLES") != "1" or subprocess.run(["iptables", "-w", "-t", "nat", "-S"], stdout=subprocess.DEVNULL).returncode:
                 fatal("start service: start inbound/tun[tun-in]: iptables nat table is required")
             queue(pid=os.getpid())
@@ -143,6 +147,8 @@ def run(path, rejects, fails):
             with open(f"{PROC}/uptime.new", "w") as out:
                 out.write(f"{clock() + plan['after']:.2f} 0.00\n")
             os.replace(f"{PROC}/uptime.new", f"{PROC}/uptime")
+            # The kernel closes the queue of a process that has ended. Its rules stay.
+            queue()
             sys.exit(plan["exit"])
         while received:
             number = received.pop(0)

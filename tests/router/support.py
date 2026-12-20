@@ -19,6 +19,8 @@ import fakes
 
 REPO = Path(__file__).resolve().parents[2]
 BUSYBOX = Path("/opt/busybox")
+# The inbound that covers the LAN, as far as the plugin and the stand-in for the core look at it.
+TUN = {"type": "tun", "auto_route": True, "auto_redirect": True}
 # The firmware's own commands, which are not part of BusyBox.
 FAKES = ("cru", "curl", "dbus", "fsync", "ip", "ip6tables", "iptables", "logger", "modprobe", "nvram", "sync")
 
@@ -132,7 +134,7 @@ class Router(unittest.TestCase):
         """Write a config that makes the stand-in behave as FAKE says."""
         path = self.root / "configs/airbox" / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text if text is not None else json.dumps({"inbounds": [{"type": "tun"}], "fake": fake}))
+        path.write_text(text if text is not None else json.dumps({"inbounds": [TUN], "fake": fake}))
 
     def speed(self, factor):
         """Let a usleep take FACTOR times as long on the virtual clock, for waits of minutes."""

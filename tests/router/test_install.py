@@ -1,15 +1,17 @@
 """Installing, upgrading and removing: plugin/install.sh and plugin/uninstall.sh."""
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 from cores import BETA, STABLE, CoreSource
-from support import REPO, main
+from support import BUSYBOX, REPO, main
 
 sys.path.insert(0, str(REPO / "tools"))
 import package
 
 NEW = "1.15.0-beta.4-r1"
+LOAD = 'for lib in lib store net core; do . "$AIRBOX_ROOT/scripts/airbox_$lib.sh"; done; ab_init; '
 
 
 class InstallTests(CoreSource):
@@ -366,6 +368,21 @@ class InstallTests(CoreSource):
         self.assertEqual((self.core_info(), self.phase()), (f"{NEW} lite arm64", "stopped"))
         # Half a core would take up memory.
         self.assertEqual([path.name for path in self.run_dir.glob("new.*")], [])
+
+    def test_nothing_new_begins_while_the_files_change(self):
+        self.install()
+        check = '"$AIRBOX_ROOT/scripts/airbox_api" 0 core_check beta lite 2>/dev/null'
+        self.assertEqual(self.sh(f"{LOAD} ab_jobs_end; {check}; exec 8>&-", env={"AIRBOX_GITHUB": "http://127.0.0.1:9", "AIRBOX_MIRROR": "http://127.0.0.1:9"}),
+                         '{"ok":false,"error":"busy"}\n')
+        self.assertIn('"ok":true', self.sh(check, env={"AIRBOX_GITHUB": "http://127.0.0.1:9", "AIRBOX_MIRROR": "http://127.0.0.1:9"}))
+
+    def test_only_the_download_is_ended(self):
+        # Another request of the page is just an answer that is under way.
+        self.install()
+        with subprocess.Popen([BUSYBOX / "ash", "-c", "read -r line; :", self.root / "scripts/airbox_api", "5", "read", "aG9tZS5qc29u"], stdin=subprocess.PIPE) as other:
+            self.sh(LOAD + "ab_jobs_end; exec 8>&-")
+            self.assertIsNone(other.poll())
+            other.kill()
 
     def test_uninstall_of_a_damaged_plugin(self):
         self.install()

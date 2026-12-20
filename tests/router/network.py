@@ -1,4 +1,4 @@
-"""The rules that sing-box installs with auto_redirect for a tun that covers br0."""
+"""The rules that sing-box installs for a tun that covers br0: with auto_redirect, or with auto_route alone."""
 
 CHAINS = {"nat": ["prerouting", "cont-6", "local-7"], "mangle": ["prerouting-prematch", "prerouting-mark", "include-3", "cont-1", "local-2"],
           "filter": ["input", "reset"]}
@@ -13,6 +13,15 @@ def policy(start=9000, fallback=32768, redirect=REDIRECT_TABLE):
     return [[1, f"from all lookup {redirect}"], [start, f"from all fwmark 0x2024/0x2025 goto {start + 2}"],
             [start + 1, f"from all fwmark 0x2023 lookup {TUN_TABLE}"], [start + 2, "from all nop"],
             [fallback, f"not from all fwmark 0x2024/0x2025 lookup {TUN_TABLE}"]]
+
+
+ROUTE_ONLY = [[9000, f"from all to 172.19.0.0/30 lookup {TUN_TABLE}"], [9001, "from all lookup main suppress_prefixlength 0"],
+              [9002, f"not from all dport 53 lookup {TUN_TABLE}"], [9010, "from all nop"]]
+
+
+def install_routes(net):
+    for family in "46":
+        net["rules" + family] += ROUTE_ONLY
 
 
 def install(net, **numbers):
@@ -38,7 +47,7 @@ def remove(net, **numbers):
             for chain, rules in chains.items():
                 chains[chain] = [rule for rule in rules if " -j sing-box-" not in " " + rule]
     for family in "46":
-        net["rules" + family] = [rule for rule in net["rules" + family] if rule not in policy(**numbers)]
+        net["rules" + family] = [rule for rule in net["rules" + family] if rule not in policy(**numbers) + ROUTE_ONLY]
     net["routes"].pop(numbers.get("redirect", REDIRECT_TABLE), None)
 
 

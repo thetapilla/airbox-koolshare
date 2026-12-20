@@ -224,6 +224,19 @@ class ApiTests(CoreSource):
         self.until(lambda: self.poll()["task"]["state"] == "ok", "the switch")
         self.assertTrue(self.call("add", wire("a.json"), self.upload("{}"))["ok"])
 
+    def test_two_actions_at_the_same_moment(self):
+        # Both see that there is no action. A pipe in the place of the note holds whoever writes it.
+        self.sh(":")
+        os.mkfifo(self.run_dir / "job")
+        calls = [self.start('exec "$AIRBOX_ROOT/scripts/airbox_api" 0 core_check beta lite') for _ in range(2)]
+        self.until(lambda: any(call.poll() is not None for call in calls), "one of them to be refused", 10)
+        refused = next(call for call in calls if call.poll() is not None)
+        self.assertEqual(refused.stdout.read(), '{"ok":false,"error":"busy"}\n')
+        other = next(call for call in calls if call is not refused)
+        self.assertEqual((self.run_dir / "job").read_text(), f"{other.pid}\n")
+        (self.run_dir / "job").unlink()
+        self.assertEqual((other.communicate(timeout=60)[0], self.poll()["task"]["kind"]), ('{"ok":true,"task":"0"}\n', "core_check"))
+
     def test_an_action_whose_process_died(self):
         self.config("travel.json", delay=3)
         self.task("on")

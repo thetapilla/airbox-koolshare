@@ -104,8 +104,7 @@ ab_quick() { ! ab_job && ab_lock_wait 10 || ab_fail busy; }
 # They need no turn for that, and ab_update waits for its own afterwards.
 ab_begin() {
     AB_KIND=$1 AB_ABOUT=${2:-}
-    ! ab_job || ab_fail busy
-    echo $$ >"$RUN/job"
+    ab_claim || ab_fail busy
     ab_task "$AB_KIND" running "" "$AB_ABOUT"
     ab_reply "{\"ok\":true,\"task\":\"$AB_TASK\"}"
     case $1 in core_*) return 0;; esac

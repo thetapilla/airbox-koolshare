@@ -102,10 +102,8 @@ class LibTests(Router):
         self.assertGreater(int((self.run_dir / "log.gen").read_text()), time.time() - 60)
 
     def test_core_output_tells_how_the_start_went(self):
-        self.core_says("WARN[0000] old option")
-        self.assertEqual([name for name in ("talks", "started", "fatal") if (self.run_dir / name).exists()], [])
-        self.core_says("INFO[0000] network: up")
-        self.assertEqual([name for name in ("talks", "started", "fatal") if (self.run_dir / name).exists()], ["talks"])
+        self.core_says("WARN[0000] old option", "INFO[0000] network: up")
+        self.assertEqual([name for name in ("started", "fatal") if (self.run_dir / name).exists()], [])
         self.core_says("+0800 2026-12-20 12:00:01 INFO sing-box started (3.20s)")
         self.assertTrue((self.run_dir / "started").exists())
         # The core names the copy that it runs; the user knows the config by its name.
