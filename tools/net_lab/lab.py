@@ -337,8 +337,11 @@ def state():
     return {**found, "processes": "\n".join(processes())}
 
 
-def same_state(before, what):
+def same_state(before, what, retrying=False):
     after = state()
+    if retrying:
+        # The guard waits for the next attempt. Nothing else may be there.
+        before = {**before, "processes": "/bin/sh /koolshare/scripts/airbox_service run boot"}
     for name in before:
         old, new = before[name].splitlines(), after[name].splitlines()
         changes = [f"-{line}" for line in old if line not in new] + [f"+{line}" for line in new if line not in old]
@@ -434,7 +437,7 @@ def crash():
     until(lambda: tcp(DIRECT) == "direct", "direct traffic", 10)
     print(f"      direct traffic is back after {time.monotonic() - began:.1f} s", flush=True)
     until(lambda: phase() == "retrying", "the rules to go", 10)
-    same_state(before, "between the attempts")
+    same_state(before, "between the attempts", retrying=True)
     expect("listed sites go direct meanwhile", (tcp(LISTED), phase()), ("direct", "retrying"))
     recovers("after the crash")
 
@@ -557,7 +560,7 @@ def slow(level="info"):
         until(lambda: phase() not in ("waiting", "starting"), "the end of its patience", 60)
         expect("it counts as a failed start", (RUN / "phase").read_text().rstrip("\n").split("|")[::2], ["retrying", "start"])
         expect("and says why", (RUN / "phase").read_text().rstrip("\n").split("|")[3], "核心启动了 3 分钟还没完成")
-        same_state(before, "after a start without an end")
+        same_state(before, "after a start without an end", retrying=True)
 
 
 def quiet():
