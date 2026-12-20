@@ -103,7 +103,9 @@ ab_active() {
 
 ab_active_set() {
     ab_has "$1" || return 1
-    printf '%s\n' "$1" >"$CONF/.active.new" && mv -f "$CONF/.active.new" "$CONF/.active"
+    { printf '%s\n' "$1" >"$CONF/.active.new" && ab_flush "$CONF/.active.new" && mv -f "$CONF/.active.new" "$CONF/.active"; } 2>/dev/null && return 0
+    echo no_space
+    return 1
 }
 
 # Adds FILE as NAME, with a number when the name is taken, and prints the final
@@ -114,7 +116,7 @@ ab_add() {
     ab_free_name "$1"
     ab_put "$AB_NAME" "$2" || return 1
     ab_active
-    [ -n "$AB_ACTIVE" ] || ab_active_set "$AB_NAME"
+    [ -n "$AB_ACTIVE" ] || ab_active_set "$AB_NAME" || { rm -f "$CONF/$AB_NAME"; return 1; }
     printf '%s\n' "$AB_NAME"
 }
 
@@ -132,7 +134,7 @@ ab_rename() {
     [ ! -e "$CONF/$2" ] || { echo exists; return 1; }
     ab_active
     mv -f "$CONF/$1" "$CONF/$2" || return 1
-    [ "$AB_ACTIVE" != "$1" ] || ab_active_set "$2"
+    [ "$AB_ACTIVE" != "$1" ] || ab_active_set "$2" || { mv -f "$CONF/$2" "$CONF/$1"; return 1; }
 }
 
 ab_remove() {

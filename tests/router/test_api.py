@@ -267,6 +267,35 @@ class ApiTests(CoreSource):
         self.assertEqual((task["message"], "row" in task), ("missing server", False))
         self.assertEqual(self.task("check", wire("home.json"), "-")["state"], "ok")
 
+    def test_a_name_that_looks_like_a_position(self):
+        for name, place in (("row 3a, column 2.json", None), ("row 03, column 2.json", None), ("a.json", (12, 7))):
+            with self.subTest(name):
+                self.config(name, check=f"decode config at {name}: " + ("row 12, column 7" if place else "no such field"))
+                task = self.task("check", wire(name), "-")
+                self.assertEqual((task["row"], task["column"]) if "row" in task else None, place)
+
+    def test_the_longest_words_of_the_core(self):
+        # The answer has to fit, or the page never gets another one. call() looks at its length.
+        words = "decode config at home.json: " + 'field "x" ' * 4000
+        self.config("home.json", check=words)
+        task = self.task("check", wire("home.json"), "-")
+        self.assertEqual((task["state"], task["message"][:60]), ("failed", words[:60]))
+        self.config("home.json", fail=words)
+        self.task("on")
+        answer = self.poll()
+        self.assertEqual((answer["phase"], answer["reason"], answer["text"][:60], answer["task"]["message"][:60]), ("gaveup", "config", words[:60], words[:60]))
+
+    def test_a_storage_that_is_full(self):
+        self.config("travel.json")
+        self.task("on")
+        (self.conf / ".active.new").mkdir()
+        task = self.task("use", wire("travel.json"))
+        self.assertEqual((task["state"], task["error"], task["message"], self.poll(full="1")["active"]), ("failed", "no_space", "", "home.json"))
+        (self.conf / ".active.new").rmdir()
+        (self.conf / ".new").mkdir()
+        task = self.task("save", wire("home.json"), self.upload('{"inbounds": []}'))
+        self.assertEqual((task["state"], task["error"], task["message"], task["saved"], self.core_calls("run")), ("failed", "no_space", "", False, 1))
+
     def test_save(self):
         good, bad = json.dumps({"inbounds": [{"type": "tun"}], "new": 1}), json.dumps({"fake": {"check": "no outbound"}})
         # A config that is not in use is saved in any case, and the check is only told.

@@ -16,21 +16,25 @@
 AB_GITHUB=${AIRBOX_GITHUB:-https://github.com/thetapilla/airbox-koolshare/releases/download}
 AB_MIRROR=${AIRBOX_MIRROR:-https://sbcore.thetapilla.xyz}
 
-# Downloads PATH of SOURCE into FILE, which has at most SIZE bytes. GitHub has
-# to keep a pace that the mirror would surely better. IPv4 goes first: some
-# lines cut off HTTPS over IPv6, and curl would not try the other one then.
+# Downloads PATH of SOURCE into FILE, which has at most SIZE bytes, until END on
+# the clock of ab_uptime. GitHub has to keep a pace that the mirror would surely
+# better. IPv4 goes first: some lines cut off HTTPS over IPv6, and curl would not
+# try the other one then.
 # FILE lies in memory. Before version 8.4 curl stops at --max-filesize only when
 # the server has told the size, so the shell sets a limit as well. It is the one
 # that would report a curl that ran into it.
 ab_fetch() {
-    local way code pace="--speed-limit 1000 --speed-time 30"
+    local way code=28 left pace="--speed-limit 1000 --speed-time 30"
     [ "$1" != "$AB_GITHUB" ] || pace="--speed-limit 20000 --speed-time 15"
     for way in -4 -6; do
         rm -f "$3"
+        ab_uptime
+        left=$(($5 - AB_UPTIME))
+        [ "$left" -gt 0 ] || break
         {
             (
                 ulimit -S -f $(($4 / 512 + 1))
-                exec curl "$way" -fsSL --connect-timeout 10 --max-time 900 $pace --max-filesize "$4" -o "$3" "$1/$2" </dev/null 9>&-
+                exec curl "$way" -fsSL --connect-timeout 10 --max-time "$left" $pace --max-filesize "$4" -o "$3" "$1/$2" </dev/null 9>&-
             )
             code=$?
         } 2>/dev/null
@@ -57,9 +61,11 @@ ab_index_good() {
 
 # Gets the newest list into RUN/index.
 ab_index_fetch() {
-    local source error=offline
+    local source error=offline end
+    ab_uptime
+    end=$((AB_UPTIME + 300))
     for source in "$AB_GITHUB" "$AB_MIRROR"; do
-        ab_fetch "$source" core-feed/index.txt "$RUN/new.index" 65536 || continue
+        ab_fetch "$source" core-feed/index.txt "$RUN/new.index" 65536 "$end" || continue
         if ab_index_good "$RUN/new.index"; then
             mv -f "$RUN/new.index" "$RUN/index"
             return 0
@@ -72,10 +78,17 @@ ab_index_fetch() {
 }
 
 # Sets AB_ID, AB_EDITION, AB_ARCH, AB_SIZE and AB_SHA256 of the installed core.
-# When the core is gone, what is left about it does not count.
+# When the core is gone, what is left about it does not count, and neither does
+# a line that is not whole.
 ab_core_info() {
-    AB_ID= AB_EDITION= AB_ARCH= AB_SIZE=0 AB_SHA256=
+    AB_SHA256=
     [ ! -f "$DATA/core/sing-box" ] || [ ! -f "$DATA/core/info" ] || read -r _ AB_ID AB_EDITION AB_ARCH AB_SIZE AB_SHA256 <"$DATA/core/info"
+    [ ${#AB_SHA256} = 64 ] || AB_ID= AB_EDITION= AB_ARCH= AB_SIZE=0 AB_SHA256=
+}
+
+# Notes about the installed core the LINE that the list had for it.
+ab_core_note() {
+    { printf '%s\n' "$1" >"$DATA/core/info.new" && ab_flush "$DATA/core/info.new" && mv -f "$DATA/core/info.new" "$DATA/core/info"; } 2>/dev/null
 }
 
 # Prints what CHANNEL offers in EDITION for this router: how it relates to the
@@ -106,14 +119,17 @@ ab_core_intact() {
 }
 
 # Gets the core at PATH, with this SIZE and SHA256, into RUN/new.core. One that
-# waits for the user's decision is used, or makes room for another.
+# waits for the user's decision is used, or makes room for another. The page has
+# nothing else to do meanwhile, so it all ends after a quarter of an hour.
 ab_core_get() {
-    local source error=offline
+    local source error=offline end
     if ab_core_intact "$RUN/kept.core" "$2" "$3" && mv -f "$RUN/kept.core" "$RUN/new.core"; then return 0; fi
     rm -f "$RUN/kept.core"
     ab_stage download "$2"
+    ab_uptime
+    end=$((AB_UPTIME + 900))
     for source in "$AB_GITHUB" "$AB_MIRROR"; do
-        ab_fetch "$source" "$1" "$RUN/new.core" "$2" || continue
+        ab_fetch "$source" "$1" "$RUN/new.core" "$2" "$end" || continue
         ! ab_core_intact "$RUN/new.core" "$2" "$3" || return 0
         error=bad_signature
     done
@@ -122,8 +138,9 @@ ab_core_get() {
     return 1
 }
 
-# Sets AB_KEEP to where the old core waits while a new one of SIZE bytes is
-# tried: beside it on the storage, or in memory when both do not fit there.
+# Sets AB_KEEP to where the old core waits while a new one of SIZE bytes and this
+# EDITION is tried: beside it on the storage, or in memory when both do not fit
+# there.
 ab_core_room() {
     local need free old memory want
     need=$(($1 / 1024 + 1024))
@@ -133,8 +150,10 @@ ab_core_room() {
     memory=$(awk '/^Mem(Available|Free):/ { found[$1] = $2 } END { print ("MemAvailable:" in found ? found["MemAvailable:"] : found["MemFree:"]) + 0 }' "$PROC/meminfo")
     # The place of a core that waits for the user's decision is used again.
     [ ! -f "$RUN/kept.core" ] || memory=$((memory + $(wc -c <"$RUN/kept.core") / 1024))
-    # The new core waits in memory, and takes about 48 MiB there when it runs.
+    # The new core waits in memory, and takes about 48 MiB there when it runs, or
+    # 66 MiB as the full edition.
     want=$(($1 / 1024 + 49152))
+    [ "$2" != full ] || want=$((want + 18432))
     if [ "$free" -ge "$need" ]; then AB_KEEP=$DATA/core/sing-box.old
     elif [ $((free + old)) -ge "$need" ]; then AB_KEEP=$RUN/core.old want=$((want + old))
     else
@@ -163,13 +182,13 @@ ab_core_exchange() {
     case $AB_KEEP in
         "$DATA"/*)
             ab_core_write || return 1
-            [ ! -f "$core" ] || ln "$core" "$AB_KEEP" 2>/dev/null || mv -f "$core" "$AB_KEEP";;
+            [ ! -f "$core" ] || ln "$core" "$AB_KEEP" 2>/dev/null || mv -f "$core" "$AB_KEEP" || { rm -f "$DATA/core/sing-box.new"; return 1; };;
         *)
             [ ! -f "$core" ] || { cat "$core" >"$AB_KEEP"; } 2>/dev/null || { rm -f "$AB_KEEP"; return 1; }
             rm -f "$core"
             ab_core_write || return 1;;
     esac
-    mv -f "$DATA/core/sing-box.new" "$core" && printf '%s\n' "$1" >"$DATA/core/info"
+    mv -f "$DATA/core/sing-box.new" "$core" && ab_core_note "$1"
 }
 
 # Brings back the core that waits at AB_KEEP.
@@ -178,18 +197,19 @@ ab_core_back() {
     [ -f "$AB_KEEP" ] || return 0
     rm -f "$core"
     mv -f "$AB_KEEP" "$core" && chmod 755 "$core" && ab_flush "$core"
-    printf '%s\n' "$1" >"$DATA/core/info"
+    ab_core_note "$1"
 }
 
 # Replaces the core by the one that CHANNEL offers in EDITION. With "force" as
-# the third argument also when it objects to the config in use. The old core
+# the third argument also when it objects to the config in use, unless the list
+# has another one by now, about which the user knows nothing. The old core
 # comes back when the new one does not start, if it did run. The caller does not
 # hold the lock: a download may take long, and what looks after the running core
 # must not wait for it.
 ab_update() {
     local offer relation id size hash info text refreshed= code
-    # An update that a power cut ended may have left these.
-    rm -f "$DATA/core/sing-box.old" "$DATA/core/sing-box.new"
+    # An update that was cut off may have left these.
+    rm -f "$DATA/core/sing-box.old" "$DATA/core/sing-box.new" "$DATA/core/info.new" "$RUN/try.core" "$RUN/core.old"
     [ -f "$RUN/index" ] || ab_index_fetch || return 1
     while :; do
         offer=$(ab_index_pick "$1" "$2")
@@ -197,14 +217,15 @@ ab_update() {
         case $relation in none) echo none; return 1;; same) return 0;; esac
         [ "$refreshed" != "$offer" ] || { echo offline; return 1; }
         info="core $offer" id=${offer%% *} hash=${offer##* } size=${offer% *} size=${size##* }
-        ab_core_room "$size" || return 1
+        ab_core_room "$size" "$2" || return 1
         text=$(ab_core_get "core-v$id/airbox-core_${id}_$2_$(echo "$offer" | cut -d ' ' -f 3)" "$size" "$hash") && break
         # A newer core may have taken its place since the list was read.
         [ "$text" = offline ] && [ -z "$refreshed" ] && ab_index_fetch >/dev/null || { echo "$text"; return 1; }
         refreshed=$offer
     done
     ab_lock_wait 90 || { rm -f "$RUN/new.core"; echo busy; return 1; }
-    mv -f "$RUN/new.core" "$RUN/try.core"
+    mv -f "$RUN/new.core" "$RUN/try.core" 2>/dev/null || { echo offline; return 1; }
+    [ -z "$refreshed" ] || set -- "$1" "$2"
     ab_core_try "$id" "${3:-}" "$info"
     code=$?
     rm -f "$RUN/try.core"

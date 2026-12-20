@@ -419,6 +419,15 @@ class CoreTests(Router):
         self.assertEqual((result.returncode, result.stdout), (1, "initialize outbound[0]: missing server\n"))
         self.assertEqual((self.active(), self.phase(), self.pid()), ("home.json", "running", pid))
 
+    def test_switch_that_cannot_be_stored(self):
+        self.run_core()
+        pid = self.pid()
+        self.config("travel.json")
+        (self.root / "configs/airbox/.active.new").mkdir()
+        result = self.locked("ab_use travel.json")
+        self.assertEqual((result.returncode, result.stdout), (3, "no_space\n"))
+        self.assertEqual((self.active(), self.phase(), self.pid()), ("home.json", "running", pid))
+
     def test_switch_falls_back_when_the_new_one_cannot_start(self):
         self.run_core()
         self.config("travel.json", fail="start service: bind: address already in use")

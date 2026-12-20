@@ -76,8 +76,9 @@ ab_conflict() {
 }
 
 # Has the core, or AB_PROGRAM when that is set, check FILE. When it objects, its
-# words are printed, with NAME for the file. About an outdated option the last
-# line only names a variable that would permit it; the line before says which.
+# words are printed, with NAME for the file and as far as they fit into an answer
+# to the page. About an outdated option the last line only names a variable that
+# would permit it; the line before says which.
 ab_check() {
     local out code
     out=$("${AB_PROGRAM:-$DATA/core/sing-box}" check --disable-color -D "$DATA/work" -c "$1" 2>&1 </dev/null 9>&-)
@@ -92,7 +93,7 @@ ab_check() {
             sub(/^(FATAL|ERROR)(\[[0-9]+\])? */, "", text)
             if (at = index(text, ENVIRON["AB_FILE"]))
                 text = substr(text, 1, at - 1) ENVIRON["AB_NAME"] substr(text, at + length(ENVIRON["AB_FILE"]))
-            print text == "" ? "核心没有说明原因，退出代码 " code : text
+            print text == "" ? "核心没有说明原因，退出代码 " code : substr(text, 1, 2000)
         }'
     return 1
 }
@@ -406,8 +407,10 @@ ab_stop() {
     cru d airbox
 }
 
-# Stops and starts. When that fails it prints the core's words and returns 2, as
-# ab_use and ab_apply do after a check that the core had no objection to.
+# Stops and starts. When that fails it prints the core's words and returns 2.
+# ab_use and ab_apply do the same after a check that the core had no objection
+# to; after an objection they return 1 with its words, and 3 with an error of
+# airbox_store.sh.
 ab_restart() {
     ab_stop
     ab_start
@@ -435,11 +438,11 @@ ab_check_for() {
 # words when it fails.
 ab_use() {
     local old text
-    ab_has "$1" || return 1
+    ab_has "$1" || return 3
     ab_active
     old=$AB_ACTIVE
     ab_check_for "$CONF/$1" "$1" "$old" || return 1
-    ab_active_set "$1"
+    ab_active_set "$1" || return 3
     ab_enabled || { ab_log info "已选用 $1"; return 0; }
     ab_phase
     # Going back only helps when the old one worked.
@@ -451,7 +454,7 @@ ab_use() {
     text=$AB_TEXT
     if [ -n "$old" ]; then
         ab_stop
-        ab_active_set "$old"
+        ab_active_set "$old" >/dev/null
         ab_start
         ab_started
         ab_log warn "$1 启动失败，已换回 $old"
@@ -463,7 +466,9 @@ ab_use() {
 # Gives the config in use the content of FILE and restarts, unless the core
 # objects to it.
 ab_apply() {
-    ab_has "$1" && ab_fits "$2" && ab_check_for "$2" "$1" "原来的内容" && ab_save "$1" "$2" || return 1
+    ab_has "$1" && ab_fits "$2" || return 3
+    ab_check_for "$2" "$1" "原来的内容" || return 1
+    ab_save "$1" "$2" || return 3
     ab_log info "保存并应用 $1"
     ab_restart
 }
