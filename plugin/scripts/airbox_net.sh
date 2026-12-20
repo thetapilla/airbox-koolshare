@@ -189,6 +189,15 @@ ab_rules_clear() {
         BEGIN { while ((getline line < net) > 0) shared[table(line)] = 1 }
         { number = table($0); if (number + 0 > 255 && !(number in shared) && !seen[$1, number]++) print $1, number }' "$RUN/policy" |
         while read -r family table; do ip "-$family" route flush table "$table" 2>/dev/null; done
+    # When the firmware cleared the policy rules first, no rule names the table
+    # any more. Only the core picks numbers as large as that.
+    for family in 4 6; do
+        { ip "-$family" rule; ip "-$family" route show table all; } 2>/dev/null | awk '
+            /^[0-9]+:/ { if (match($0, /lookup [0-9]+/)) named[substr($0, RSTART + 7, RLENGTH - 7)] = 1; next }
+            /^local / { for (i = 2; i < NF; i++) if ($i == "table" && $(i + 1) + 0 > 65535) found[$(i + 1)] = 1 }
+            END { for (number in found) if (!(number in named)) print number }' |
+            while read -r table; do ip "-$family" route flush table "$table" 2>/dev/null; done
+    done
     rm -f "$RUN/rules" "$RUN/policy"
 }
 

@@ -89,6 +89,17 @@ class NetTests(Router):
         flushed = [call[-1] for call in self.calls("ip") if "flush" in call]
         self.assertEqual(set(flushed), {REDIRECT_TABLE, TUN_TABLE})
 
+    def test_clear_finds_a_table_that_has_lost_its_rule(self):
+        # The firmware has cleared the policy rules, and the core ended before it could add them again.
+        self.change(lambda net: (net["routes"].update({"70000": ["local default dev lo"]}),
+                                 [net[rules].append([5, "from all fwmark 0x9 lookup 70000"]) for rules in ("rules4", "rules6")]))
+        before = self.load("net")["routes"]
+        self.before_start()
+        self.install_rules()
+        self.change(lambda net: [net[rules].remove(rule) for rules in ("rules4", "rules6") for rule in network.policy()])
+        self.sh("ab_rules_clear")
+        self.assertEqual(self.load("net")["routes"], before)
+
     def test_a_table_that_others_use_is_never_flushed(self):
         self.before_start()
         self.install_rules()

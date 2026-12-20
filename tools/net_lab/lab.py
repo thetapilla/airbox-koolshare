@@ -329,6 +329,7 @@ def example():
     expect("a direct connection asks the core once", asked() - before[0], 1)
     expect("no packet of it goes through the tun", tunnelled() - before[1], 0)
     expect("the core does not see the connection", (RUN / "log").read_text().count(DIRECT) - before[2], 0)
+    expect("a device with a DNS server of its own gets the core's answers", sh(f"dig +short +time=2 +tries=1 @{DNS} www.example.org A", "lan", check=False).strip(), lambda found: found.startswith("198.18."))
     expect("the guest network goes direct", (web("www.example.org", "guest"), tcp(LISTED, "guest"), flow(LISTED, ns="guest")), ("direct", "direct", (1, "direct")))
     expect("the router itself goes direct", (tcp(LISTED, "rt"), flow(LISTED, ns="rt")), ("direct", (1, "direct")))
     expect("the router's page opens", tcp(ROUTER, port=8080), f"peer={LAN}")
@@ -411,11 +412,18 @@ def rebuild():
 def rule_flush():
     """The firmware clears the policy rules."""
     build()
+    before = state()
     start()
     flush_rules()
     expect("UDP to a listed address leaves the proxy", flow(LISTED)[1], lambda found: found != "proxy")
     service("watch")
     recovers("after the rules were cleared")
+    # Now the core ends before it can make up for it, so no rule names its routing table any more.
+    flush_rules()
+    os.kill(core(), signal.SIGKILL)
+    until(lambda: phase() == "retrying", "the crash to be noticed")
+    service("stop")
+    same_state(before, "cleared rules, a crash and a stop")
 
 
 def stop():
