@@ -23,6 +23,25 @@ ab_process() {
 }
 ab_guard() { ab_process guard airbox_service; }
 ab_core() { ab_process core "$DATA/core/sing-box"; }
+# The page's latest longer action, while it is at work.
+ab_job() { ab_process job airbox_api; }
+
+# Sets AB_ITEM to the latest action as the page gets it. The process writes the
+# result before it ends, so one that is gone without a result was cut off.
+ab_task_get() {
+    local part='"state":"running","message":""' before
+    AB_ITEM=null
+    [ ! -f "$RUN/task" ] || read -r AB_ITEM <"$RUN/task"
+    case $AB_ITEM in *"$part"*) ;; *) return 0;; esac
+    if ! ab_job; then
+        before=$AB_ITEM
+        read -r AB_ITEM <"$RUN/task"
+        [ "$AB_ITEM" = "$before" ] || return 0
+        AB_ITEM="${AB_ITEM%%"$part"*}\"state\":\"failed\",\"message\":\"操作意外中断\"${AB_ITEM#*"$part"}"
+        return 0
+    fi
+    case $AB_ITEM in *'"stage":"download"'*) [ ! -f "$RUN/new.core" ] || AB_ITEM="${AB_ITEM%\}},\"done\":$(($(wc -c <"$RUN/new.core")))}";; esac
+}
 
 # Prints the processes that have TEXT in their command line.
 ab_processes() {
@@ -452,6 +471,9 @@ ab_watch() {
     ab_phase
     case $AB_PHASE in stopped|gaveup) cru d airbox; return 0;; esac
     if ! ab_guard; then
+        # It writes its last state before it ends.
+        ab_phase
+        [ "$AB_PHASE" != gaveup ] || return 0
         ab_log warn "守护脚本不见了，正在重新启动"
         ab_stop
         ab_start

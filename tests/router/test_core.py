@@ -196,6 +196,12 @@ class CoreTests(Router):
         self.assertEqual(len([line for line in self.processes() if " run --disable-color" in line]), 1)
         self.assertEqual(set(self.rules().values()), {1})
 
+    def test_guard_that_gives_up_while_the_minute_task_looks(self):
+        # It writes its last state just before its process is gone.
+        self.sh("ab_phase_set retrying start no; ab_guard() { ab_phase_set gaveup start no; return 1; }; ab_watch")
+        self.assertEqual((self.phase(), self.core_calls("run")), ("gaveup", 0))
+        self.assertNotIn("守护脚本不见了", (self.run_dir / "log").read_text() if (self.run_dir / "log").exists() else "")
+
     # Waiting for the router
 
     def test_boot_waits_for_wan_and_clock(self):

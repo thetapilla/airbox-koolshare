@@ -233,6 +233,12 @@ class ApiTests(CoreSource):
         self.assertEqual((task["state"], task["message"]), ("failed", "操作意外中断"))
         self.assertTrue(self.call("rename", wire("travel.json"), wire("trip.json"))["ok"])
 
+    def test_an_action_that_ends_while_the_page_asks(self):
+        # It writes its result just before its process is gone.
+        end = '{"id":"7","kind":"use","state":"ok","message":"","name":"a.json"}'
+        self.sh('AB_TASK=7; ab_task use running "" a.json')
+        self.assertEqual(self.sh(f"ab_job() {{ echo '{end}' >\"$RUN/task\"; return 1; }}; ab_task_get; echo \"$AB_ITEM\"").strip(), end)
+
     def test_errors_have_positions(self):
         self.task("on")
         self.config("draft.json", '{\n  "log": {},\n  "inbounds": [ }\n}')

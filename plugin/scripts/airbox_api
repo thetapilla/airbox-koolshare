@@ -14,14 +14,11 @@ shift
 
 ab_fail() { ab_reply "{\"ok\":false,\"error\":\"$1\"}"; exit 0; }
 
-# The process of the latest longer action, while it is at work.
-ab_job() { ab_process job airbox_api; }
-
 # The answer stays below 24 KiB, as the software center receives it: with a
 # backslash before every quote and backslash. The log gets what the rest
 # leaves, from its newest line backwards.
 ab_poll() {
-    local generation at=${1#*:} reset=false full=${2:-0} item value enabled=false channel= dpi=false memory=0 task=null part='"state":"running","message":""'
+    local generation at=${1#*:} reset=false full=${2:-0} item value enabled=false channel= dpi=false memory=0
     read -r generation <"$RUN/log.gen"
     case $at in ''|0|*[!0-9]*|????????*) reset=true;; esac
     [ "${1%%:*}" = "$generation" ] || reset=true
@@ -34,27 +31,19 @@ ab_poll() {
     if [ "$AB_PHASE" = running ] && ab_core; then
         while read -r item value _; do [ "$item" != VmRSS: ] || { memory=$value; break; }; done <"/proc/$AB_PID/status"
     fi
-    if [ -f "$RUN/task" ]; then
-        read -r task <"$RUN/task"
-        case $task in
-            *"$part"*)
-                if ! ab_job; then task="${task%%"$part"*}\"state\":\"failed\",\"message\":\"操作意外中断\"${task#*"$part"}"
-                else case $task in *'"stage":"download"'*) [ ! -f "$RUN/new.core" ] || task="${task%\}},\"done\":$(($(wc -c <"$RUN/new.core")))}";; esac
-                fi;;
-        esac
-    fi
+    ab_task_get
     if [ "$full" = 1 ]; then
         ab_active
         ab_core_info
         ab_channel "$channel"
         ! grep -q '^tdts_udb ' "$PROC/modules" 2>/dev/null || dpi=true
     fi
-    export AB_PHASE AB_REASON AB_TEXT AB_ACTIVE AB_ID AB_EDITION AB_ARCH
+    export AB_ITEM AB_PHASE AB_REASON AB_TEXT AB_ACTIVE AB_ID AB_EDITION AB_ARCH
     ab_reply "$({
         [ "$full" != 1 ] || ab_list
         echo
         tail -c "+$((at + 1))" "$RUN/log" 2>/dev/null
-    } | AB_ITEM=$task awk -v full="$full" -v enabled="$enabled" -v since="$((AB_UPTIME - AB_SINCE))" -v memory="$memory" -v channel="$AB_CHANNEL" \
+    } | awk -v full="$full" -v enabled="$enabled" -v since="$((AB_UPTIME - AB_SINCE))" -v memory="$memory" -v channel="$AB_CHANNEL" \
             -v dpi="$dpi" -v size="$AB_SIZE" -v generation="$generation" -v at="$at" -v reset="$reset" '
         function quote(text) {
             gsub(/["\\]/, "\\\\&", text); gsub(/\t/, "\\t", text); gsub(/[[:cntrl:]]/, " ", text)
