@@ -45,8 +45,8 @@ class GitHub:
         return found and json.loads(found)
 
     def create(self, tag, title, notes, files, target, draft):
-        # Without another full release GitHub would show a core as the newest release of the plugin.
-        self.gh("release", "create", tag, *files, "--title", title, "--notes", notes, "--target", target, "--prerelease", "--latest=false",
+        # "Latest" is for the plugin's own packages.
+        self.gh("release", "create", tag, *files, "--title", title, "--notes", notes, "--target", target, "--latest=false",
                 *(["--draft"] if draft else []))
 
     def delete(self, tag):

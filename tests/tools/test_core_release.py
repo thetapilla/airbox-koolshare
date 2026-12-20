@@ -182,15 +182,20 @@ class ReleaseTests(unittest.TestCase):
         for core in cores:
             self.assertEqual(hashlib.sha256(self.github.fetch(core_index.path(core))).hexdigest(), core["sha256"])
 
-    def test_nothing_looks_like_a_release_of_the_plugin(self):
+    def test_a_core_carries_no_mark(self):
         calls = []
 
         class Recorder(core_release.GitHub):
             def gh(self, *args, missing=False):
                 calls.append(args)
-        Recorder().create("core-feed", "Core feed", "", [], "main", draft=False)
-        self.assertLessEqual({"--prerelease", "--latest=false"}, set(calls[0]))
-        self.assertNotIn("--draft", calls[0])
+        github = Recorder()
+        github.create("core-feed", "Core feed", "", [], "main", draft=False)
+        github.create(f"core-v{BETA}", f"core-{BETA}", "", [], "main", draft=True)
+        github.publish(f"core-v{BETA}")
+        for call in calls:
+            self.assertIn("--latest=false", call)
+            self.assertNotIn("--prerelease", call)
+        self.assertEqual(["--draft" in call for call in calls], [False, True, False])
 
     def test_a_channel_keeps_its_core_when_another_moves_on(self):
         self.built("1.15.0-beta.4")

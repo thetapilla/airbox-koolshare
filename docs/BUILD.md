@@ -89,7 +89,7 @@ SHA256SUMS
 | `R2_ACCOUNT_ID` | Cloudflare 账户 ID |
 | `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY` | 只能读写 `airbox-core` 桶的 R2 令牌 |
 
-每个核心 Release 有四个核心、`SHA256SUMS`、`build-metadata.json` 和一份只列出它们的签名索引 `index.txt`。核心 Release 和 `core-feed` 都标为预发布，「Latest」留给插件安装包。
+每个核心 Release 有四个核心、`SHA256SUMS`、`build-metadata.json` 和一份只列出它们的签名索引 `index.txt`。「Latest」留给插件安装包；仓库里还没有安装包的 Release 时，GitHub 会自动把它标在最新的核心上。
 
 ## 发布插件
 
