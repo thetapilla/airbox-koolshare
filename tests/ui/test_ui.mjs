@@ -271,12 +271,18 @@ const tests = {
     ok('offline', await shows('没能检查更新。下载失败，GitHub 和镜像都连不上。'), await offer());
   },
   async 'the rhythm of requests'() {
-    await open(three); await sleep(400); router.requests.length = 0;
+    // The times between polls, shortest first. A slow machine makes them longer, never shorter.
+    const polls = () => router.requests.filter(x => x.params[0] === 'poll');
+    const gaps = async () => {
+      const first = polls().length; while (polls().length < first + 7) await sleep(10);
+      const times = polls().slice(first).map(x => x.time); return times.slice(1).map((time, k) => time - times[k]).sort((a, b) => a - b);
+    };
+    const steady = (found, wait) => found[0] >= wait - 5 && found[3] < wait * 2;
+    await open(three); await until(runs);
     // In the page's own time: every 3 seconds, and every second while something is under way.
-    await sleep(1800); const idle = router.requests.length;
-    ok('idle', idle >= 4 && idle <= 7, idle);
-    router.pause = 1500; router.requests.length = 0; await click(`document.querySelector('#ab-restart')`); await sleep(1200);
-    const working = router.requests.length; ok('working', working >= 8 && working <= 13, working); router.pause = 50; await until(runs);
+    const idle = await gaps(); ok('idle', steady(idle, 300), idle);
+    router.pause = 4000; await click(`document.querySelector('#ab-restart')`); await until(`!(${runs})`);
+    const working = await gaps(); ok('working', steady(working, 100), working); router.pause = 50; await until(runs);
     await js(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange'))`);
     await sleep(200); router.requests.length = 0; await sleep(1000);
     same('hidden', router.requests.length, 0);

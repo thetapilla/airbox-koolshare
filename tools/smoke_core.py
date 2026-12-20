@@ -26,7 +26,8 @@ ONLY_FULL = {"naive": {"outbounds": [{"type": "naive", "server": "192.0.2.1", "s
 
 def smoke(folder, edition, arch):
     def core(*args, text=None):
-        return subprocess.run(["docker", "run", "--rm", "--interactive", f"--platform={PLATFORM[arch]}", "--network=none", "--read-only",
+        # Quiet, because the words of a download would mix with the core's.
+        return subprocess.run(["docker", "run", "--quiet", "--rm", "--interactive", f"--platform={PLATFORM[arch]}", "--network=none", "--read-only",
                                "--tmpfs", "/tmp:exec", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                                "--mount", f"type=bind,src={folder},dst=/core,readonly",
                                IMAGE, "/core/sing-box", *args, "--disable-color", "-D", "/tmp"],
