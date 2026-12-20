@@ -157,11 +157,13 @@ ab_remove() {
 
 # Puts a copy of NAME where the page can read it for AB_LEND seconds, and
 # prints the copy's name in WEB.
-ab_lend() {
+ab_lend() { ab_has "$1" && ab_lend_file "$CONF/$1"; }
+
+# The same for FILE.
+ab_lend_file() {
     local copy
-    ab_has "$1" || return 1
     copy=airbox-$$-$(date +%s).txt
-    ab_copy_file "$CONF/$1" "$WEB/$copy" || return 1
+    ab_copy_file "$1" "$WEB/$copy" || return 1
     ab_later 'sleep "$1"; rm -f "$2"' sh "$AB_LEND" "$WEB/$copy"
     echo "$copy"
 }

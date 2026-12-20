@@ -101,7 +101,7 @@ ab_check() {
             sub(/^(FATAL|ERROR)(\[[0-9]+\])? */, "", text)
             if (at = index(text, ENVIRON["AB_FILE"]))
                 text = substr(text, 1, at - 1) ENVIRON["AB_NAME"] substr(text, at + length(ENVIRON["AB_FILE"]))
-            print text == "" ? "核心没有说明原因，退出代码 " code : substr(text, 1, 2000)
+            print text == "" ? "核心没有说明原因，退出代码 " code : substr(text, 1, 1000)
         }'
     return 1
 }

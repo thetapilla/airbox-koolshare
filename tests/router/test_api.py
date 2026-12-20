@@ -274,7 +274,8 @@ class ApiTests(CoreSource):
         self.assertEqual(self.task("check", wire("home.json"), "-")["state"], "ok")
 
     def test_a_name_that_looks_like_a_position(self):
-        for name, place in (("row 3a, column 2.json", None), ("row 03, column 2.json", None), ("a.json", (12, 7))):
+        for name, place in (("row 3a, column 2.json", None), ("row 03, column 2.json", None), ("a.json", (12, 7)),
+                            ("row 3, column 2, column x.json", None), ("row 3, column 2, column x-2.json", (12, 7))):
             with self.subTest(name):
                 self.config(name, check=f"decode config at {name}: " + ("row 12, column 7" if place else "no such field"))
                 task = self.task("check", wire(name), "-")
@@ -290,6 +291,26 @@ class ApiTests(CoreSource):
         self.task("on")
         answer = self.poll()
         self.assertEqual((answer["phase"], answer["reason"], answer["text"][:60], answer["task"]["message"][:60]), ("gaveup", "config", words[:60], words[:60]))
+
+    def test_the_longest_answer_fits(self):
+        # Thirty-two names of four-byte characters, and words of the core that are all backslashes, twice.
+        for number in range(31):
+            (self.conf / ("😀" * 57 + f"{number:02}.json")).write_text("{}")
+        words = "decode config at home.json: " + "\\" * 3000
+        self.config("home.json", fail=words)
+        self.task("on")
+        answer = self.poll(full="1")
+        self.assertEqual((answer["phase"], len(answer["configs"]), answer["task"]["message"][:30]), ("gaveup", 32, words[:30]))
+        # Files that were copied by hand may have longer names, and there may be more of them.
+        for number in range(40):
+            (self.conf / ("😀" * 60 + f"{number:02}.json")).write_text("{}")
+        self.assertIn("home.json", [config["name"] for config in self.poll(full="1")["configs"]])
+
+    def test_the_whole_log(self):
+        self.sh('ab_log info "第一行"; ab_log warn "第二行"')
+        answer = self.call("log_read")
+        self.assertEqual((self.web / answer["file"]).read_bytes(), (self.run_dir / "log").read_bytes())
+        self.assertEqual((self.web / answer["file"]).stat().st_mode & 0o777, 0o600)
 
     def test_a_storage_that_is_full(self):
         self.config("travel.json")
@@ -323,6 +344,7 @@ class ApiTests(CoreSource):
         self.assertEqual((task["state"], task["saved"], task["error"], task["message"]), ("failed", True, "start_failed", "start service: port taken"))
         self.assertEqual(self.call("save", wire("none.json"), self.upload(good)), {"ok": False, "error": "not_found"})
         self.assertEqual(self.call("save", wire("home.json"), self.upload(" " * ((1 << 20) + 1))), {"ok": False, "error": "too_big"})
+        self.assertEqual(self.call("check", wire("home.json"), self.upload(" " * ((1 << 20) + 1), "82")), {"ok": False, "error": "too_big"})
         self.until(lambda: not [path for path in self.run_dir.iterdir() if path.name.startswith(("upload", "words"))], "the uploaded files to go")
 
     # The core

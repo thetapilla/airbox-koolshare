@@ -107,7 +107,7 @@ ab_logger() {
             gsub(/\t/, " ")
             if (/^INFO sing-box started \(/) mark("started", "")
             if (/^ERROR /) error = substr($0, 7)
-            if (/^FATAL /) mark("fatal", substr(/this feature, set environment variable/ && error != "" ? error : substr($0, 7), 1, 2000))
+            if (/^FATAL /) mark("fatal", substr(/this feature, set environment variable/ && error != "" ? error : substr($0, 7), 1, 1000))
             line = systime() "\tc\t" $0
             print line >> log_file
             close(log_file)
