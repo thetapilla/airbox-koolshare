@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""One scenario on a router made of network namespaces: the real core, the plugin's own scripts, real packets.
+
+    lan 192.168.50.100 --br0--\\
+                               rt --eth0-- wan (the internet)
+    guest 192.168.60.100 -br1-/
+
+It runs inside the lab image; tools/smoke_net.py starts one container for each
+scenario. The router has the firmware's versions of BusyBox and iptables, and
+rules of the same shape as the firmware's.
+"""
+import contextlib
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/router"))
+import fakes
+
+LAN, GUEST, ROUTER, ROUTER_GUEST = "192.168.50.100", "192.168.60.100", "192.168.50.1", "192.168.60.1"
+WAN_IP, WAN_GATEWAY, PROXY = "192.0.2.2", "192.0.2.1", "198.51.100.10"
+# www.example.net and its address are in no list of the example config; www.example.org and 203.0.113.50 are.
+DIRECT, LISTED, LISTED_SITE, DNS = "93.184.216.34", "203.0.113.50", "142.250.1.1", "114.114.114.114"
+WORK, RUN, ROOT = Path("/tmp/lab"), Path("/var/run/airbox"), Path("/koolshare")
+IPTABLES = "/opt/iptables/sbin"
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "AIRBOX_PATH": "/opt/firmware:/opt/busybox", "AIRBOX_FAKES": str(WORK)}
+failures = []
+
+
+def sh(command, ns="rt", check=True, text=None, timeout=60):
+    result = subprocess.run(["ip", "netns", "exec", ns, "/bin/bash", "-c", command], env=ENV, input=text,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+    if check and result.returncode:
+        raise RuntimeError(f"[{ns}] {command}\n{result.stdout}")
+    return result.stdout
+
+
+def spawn(ns, *command):
+    return subprocess.Popen(["ip", "netns", "exec", ns, *command], env=ENV, stdin=subprocess.DEVNULL,
+                            stdout=open(WORK / f"{ns}-{Path(command[0]).name}.out", "a"), stderr=subprocess.STDOUT)
+
+
+def until(condition, what, timeout=30):
+    end = time.monotonic() + timeout
+    while not (value := condition()):
+        if time.monotonic() > end:
+            raise RuntimeError(f"timed out waiting for {what}")
+        time.sleep(0.1)
+    return value
+
+
+def expect(what, found, wanted):
+    good = wanted(found) if callable(wanted) else found == wanted
+    print(("ok    " if good else "FAIL  ") + what + ("" if good else f": {found!r}"), flush=True)
+    if not good:
+        failures.append(what)
+
+
+# The peers, started in their namespaces as "lab.py serve ..." and "lab.py udp ..."
+
+class Who(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = f"peer={self.client_address[0]}".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+def serve(port, *addresses):
+    """Tell every HTTP and UDP client which address it comes from."""
+    def udp(address):
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind((address, int(port)))
+        while True:
+            _, peer = server.recvfrom(2048)
+            server.sendto(f"peer={peer[0]}".encode(), peer)
+    for address in addresses:
+        threading.Thread(target=udp, args=(address,), daemon=True).start()
+    # http.server's own class looks its name up first, which takes long without a DNS server.
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    socketserver.ThreadingTCPServer(("0.0.0.0", int(port)), Who).serve_forever()
+
+
+def udp(address, port, count):
+    """Send COUNT packets over one flow, each after the answer to the one before, and print the answers."""
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.settimeout(1)
+    answers = []
+    for _ in range(int(count)):
+        client.sendto(b"x", (address, int(port)))
+        with contextlib.suppress(OSError):
+            answers.append(client.recv(2048).decode())
+    print(len(answers), *sorted(set(answers)))
+
+
+def burst(address, port, count):
+    """Open COUNT flows with one packet each."""
+    for _ in range(int(count)):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.sendto(b"x", (address, int(port)))
+
+
+# The router
+
+def restore(table, rules):
+    chains = {"nat": ["PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"], "filter": ["INPUT", "FORWARD", "OUTPUT"],
+              "mangle": ["PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"]}[table]
+    text = "\n".join([f"*{table}", *(f":{chain} ACCEPT [0:0]" for chain in chains), *rules, "COMMIT", ""])
+    sh(f"{IPTABLES}/iptables-restore", text=text)
+
+
+def firewall(dpi=False, hook=False):
+    """Rebuild the firewall as the firmware does: all of a table at once, and the plugins' hook before the last two."""
+    sh("for d in /proc/sys/net/ipv4/conf/*; do case ${d##*/} in all) echo -1;; *) echo 1;; esac >$d/rp_filter; done")
+    restore("nat", [":VSERVER - [0:0]", f"-A PREROUTING -d {WAN_IP}/32 -j VSERVER",
+                    f"-A VSERVER -p udp -m udp --dport 5000 -j DNAT --to-destination {LAN}:5000",
+                    f"-A POSTROUTING ! -s {WAN_IP}/32 -o eth0 -j MASQUERADE"])
+    if hook:
+        began = time.monotonic()
+        sh("/koolshare/init.d/N98airbox.sh start_nat")
+        expect("the firewall hook returns at once", time.monotonic() - began, lambda seconds: seconds < 1)
+        time.sleep(1)
+    # AiProtection's engine keeps an index in all but three bits of the connection mark of forwarded traffic.
+    restore("mangle", ["-A FORWARD -j CONNMARK --set-xmark 0x1658/0xfffffff8"] if dpi else [])
+    restore("filter", ["-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A INPUT -i br0 -j ACCEPT", "-A INPUT -i lo -j ACCEPT",
+                       "-A INPUT -i br1 -p udp -m udp --dport 53 -j ACCEPT", "-A INPUT -j DROP",
+                       "-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A FORWARD -i br0 -j ACCEPT",
+                       "-A FORWARD -i br1 -o eth0 -j ACCEPT", "-A FORWARD -m conntrack --ctstate DNAT -j ACCEPT", "-A FORWARD -j DROP"])
+
+
+def flush_rules():
+    """What the firmware does to the policy rules when it sets up its routes."""
+    sh("ip rule flush; ip rule add from all lookup main pref 32766; ip rule add from all lookup default pref 32767")
+
+
+def config(marks=True, **extra):
+    """The example config, with a proxy and a DNS server that exist in the lab."""
+    value = json.loads(re.sub(r"(?m)(^|\s)//.*$", "", (REPO / "tests/example.jsonc").read_text()))
+    value["outbounds"][1] = {"type": "socks", "tag": "proxy", "server": PROXY, "server_port": 1080}
+    value["dns"]["servers"][0] = {"type": "udp", "tag": "cn", "server": DNS}
+    if not marks:
+        for name in ("input", "output", "reset"):
+            del value["inbounds"][0][f"auto_redirect_{name}_mark"]
+    value["inbounds"] += extra.get("inbounds", [])
+    folder = ROOT / "configs/airbox"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "example.jsonc").write_text(json.dumps(value, indent=1))
+    (folder / ".active").write_text("example.jsonc\n")
+
+
+def build(dpi=False):
+    WORK.mkdir()
+    for path in ("/proc/sys",):
+        subprocess.run(["mount", "-o", "remount,rw", path], check=True)
+    for ns in ("lan", "guest", "rt", "wan"):
+        subprocess.run(["ip", "netns", "add", ns], check=True)
+        sh("ip link set lo up", ns)
+    for near, far in (("br0", "lan"), ("br1", "guest"), ("eth0", "wan")):
+        subprocess.run(["ip", "link", "add", near, "netns", "rt", "type", "veth", "peer", "name", "eth0", "netns", far], check=True)
+    sh(f"ip addr add {LAN}/24 dev eth0; ip link set eth0 up; ip route add default via {ROUTER}", "lan")
+    sh(f"ip addr add {GUEST}/24 dev eth0; ip link set eth0 up; ip route add default via {ROUTER_GUEST}", "guest")
+    sh(f"ip addr add {ROUTER}/24 dev br0; ip addr add {ROUTER_GUEST}/24 dev br1; ip addr add {WAN_IP}/24 dev eth0; "
+       f"for i in br0 br1 eth0; do ip link set $i up; done; ip route add default via {WAN_GATEWAY}; echo 1 >/proc/sys/net/ipv4/ip_forward; "
+       "echo 0 >/proc/sys/net/ipv6/conf/all/forwarding")
+    sh(f"ip addr add {WAN_GATEWAY}/24 dev eth0; ip link set eth0 up; " + "".join(f"ip addr add {a}/32 dev lo; " for a in (DIRECT, LISTED, LISTED_SITE, DNS, PROXY)), "wan")
+
+    firmware = Path("/opt/firmware")
+    for name in ("cru", "dbus", "logger", "modprobe", "nvram"):
+        fakes.install(firmware / name)
+    for name, target in (("iptables", f"{IPTABLES}/iptables"), ("ip6tables", f"{IPTABLES}/ip6tables"), ("ip", "/usr/sbin/ip"), ("curl", "/usr/bin/curl")):
+        (firmware / name).symlink_to(target)
+    (WORK / "nvram.json").write_text(json.dumps({"wan0_state_t": "2", "ntp_ready": "1", "ipv6_service": "disabled"}))
+    (WORK / "dbus.json").write_text(json.dumps({"airbox_enable": "1"}))
+    for folder in ("scripts", "init.d"):
+        (ROOT / folder).parent.mkdir(exist_ok=True)
+        (ROOT / folder).symlink_to(REPO / "plugin" / folder)
+    (ROOT / "airbox/core").mkdir(parents=True)
+    (ROOT / "airbox/core/sing-box").symlink_to("/core/sing-box")
+    RUN.parent.mkdir(parents=True, exist_ok=True)
+
+    me = [sys.executable, __file__]
+    spawn("wan", *me, "serve", "80", DIRECT, LISTED)
+    spawn("lan", *me, "serve", "5000", LAN)
+    spawn("guest", *me, "serve", "80", GUEST)
+    spawn("rt", *me, "serve", "8080", ROUTER)
+    spawn("wan", "dnsmasq", "-k", "--no-resolv", "--no-hosts", f"--listen-address={DNS}", "--bind-interfaces", "--user=root", "--pid-file=",
+          f"--address=/www.example.net/{DIRECT}", f"--address=/www.example.org/{LISTED_SITE}")
+    spawn("rt", "dnsmasq", "-k", "--no-resolv", "--no-hosts", "--interface=br0", "--interface=br1", "--cache-size=0", "--user=root", "--pid-file=", f"--server={DNS}")
+    (WORK / "proxy.json").write_text(json.dumps({
+        "log": {"level": "error"}, "dns": {"servers": [{"type": "hosts", "tag": "hosts", "predefined": {"www.example.org": LISTED_SITE}}]},
+        "inbounds": [{"type": "mixed", "listen": PROXY, "listen_port": 1080}], "outbounds": [{"type": "direct", "inet4_bind_address": PROXY}],
+        "route": {"default_domain_resolver": "hosts"}}))
+    spawn("wan", "/core/sing-box", "run", "-D", str(WORK), "-c", str(WORK / "proxy.json"))
+    firewall(dpi)
+    config()
+    until(lambda: not sh("ip -6 addr show tentative"), "the IPv6 addresses")
+    # All of it has to work before the core starts, so that a later failure is the plugin's.
+    for what, probe in (("the internet", lambda: web("www.example.net") == "direct" and web("www.example.org", "guest") == "direct"),
+                        ("UDP", lambda: flow(DIRECT) == (1, "direct") and flow(LISTED) == (1, "direct")),
+                        ("the forwarded port", lambda: flow(WAN_IP, 1, "wan", 5000) == (1, f"peer={WAN_GATEWAY}")),
+                        ("the router's page", lambda: tcp(ROUTER, port=8080) == f"peer={LAN}"),
+                        ("the guest network", lambda: tcp(GUEST) == f"peer={LAN}"),
+                        ("the proxy", lambda: "peer=" in sh(f"curl -s --max-time 1 -x socks5h://{PROXY}:1080 http://www.example.org/", "wan", check=False))):
+        until(probe, what)
+
+
+# What the devices see
+
+def way(answer):
+    return {f"peer={PROXY}": "proxy", f"peer={WAN_IP}": "direct"}.get(answer.strip(), answer.strip() or "nothing")
+
+
+def web(name, ns="lan"):
+    """Look a name up at the router and open the site, as a browser does."""
+    server = {"lan": ROUTER, "guest": ROUTER_GUEST}[ns]
+    address = sh(f"dig +short +time=1 +tries=1 @{server} {name} A | head -n 1", ns, check=False).strip()
+    return way(sh(f"curl -s --max-time 3 --resolve {name}:80:{address} http://{name}/", ns, check=False)) if re.fullmatch(r"[\d.]+", address) else "no address"
+
+
+def tcp(address, ns="lan", port=80):
+    return way(sh(f"curl -s --max-time 3 http://{address}:{port}/", ns, check=False))
+
+
+def flow(address, count=1, ns="lan", port=80):
+    """The number of answers to COUNT packets of one UDP flow, and the way that they took."""
+    number, _, peers = sh(f"{sys.executable} {__file__} udp {address} {port} {count}", ns).strip().partition(" ")
+    return int(number), way(peers)
+
+
+def asked():
+    """How many packets the kernel has handed to the core for a decision."""
+    rows = [line.split() for line in sh("cat /proc/net/netfilter/nfnetlink_queue").splitlines()]
+    return next((int(row[7]) for row in rows if row[0] == "100"), 0)
+
+
+def tunnelled():
+    return sum(map(int, sh("cat /sys/class/net/tun0/statistics/rx_packets /sys/class/net/tun0/statistics/tx_packets").split()))
+
+
+# The plugin
+
+def service(*args):
+    return sh("/koolshare/scripts/airbox_service " + " ".join(args))
+
+
+def phase():
+    path = RUN / "phase"
+    return path.read_text().split("|")[0] if path.exists() else "stopped"
+
+
+def core():
+    return int((RUN / "core").read_text())
+
+
+def start():
+    service("start")
+    until(lambda: phase() in ("running", "gaveup"), "the start")
+    expect("the core runs", phase(), "running")
+
+
+def jumps():
+    lines = [line for tool in ("iptables", "ip6tables") for table in ("nat", "mangle", "filter")
+             for line in sh(f"{IPTABLES}/{tool} -t {table} -S", check=False).splitlines() if re.match(r"-A (?!sing-box).* -j sing-box-", line)]
+    return lines
+
+
+def state():
+    """Everything in the network that a stopped plugin must leave as it was."""
+    found = {f"{tool} {table}": sh(f"{IPTABLES}/{tool} -t {table} -S", check=False) for tool in ("iptables", "ip6tables") for table in ("nat", "mangle", "filter", "raw")}
+    for name, command in (("rules", "ip rule"), ("rules6", "ip -6 rule"), ("routes", "ip route show table all | sort"), ("routes6", "ip -6 route show table all | sort"),
+                          ("links", "ls /sys/class/net"), ("processes", "ps axo args | grep '[s]ing-box run' | grep -c koolshare"),
+                          ("parameters", "grep -H . /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv4/conf/*/rp_filter /proc/sys/net/ipv6/conf/*/{forwarding,accept_ra}")):
+        found[name] = sh(command, check=False)
+    return found
+
+
+def same_state(before, what):
+    after = state()
+    for name in before:
+        old, new = before[name].splitlines(), after[name].splitlines()
+        changes = [f"-{line}" for line in old if line not in new] + [f"+{line}" for line in new if line not in old]
+        expect(f"{what}: {name} as before", changes or old == new, True)
+
+
+def works(what):
+    expect(f"{what}: listed sites take the proxy", (web("www.example.org"), tcp(LISTED), flow(LISTED)), ("proxy", "proxy", (1, "proxy")))
+    expect(f"{what}: others go direct", (web("www.example.net"), tcp(DIRECT), flow(DIRECT)), ("direct", "direct", (1, "direct")))
+
+
+def recovers(what, timeout=40):
+    began = time.monotonic()
+    until(lambda: phase() == "running" and web("www.example.org") == "proxy" and flow(LISTED) == (1, "proxy"), f"{what}: the proxy to come back", timeout)
+    print(f"      {what}: back after {time.monotonic() - began:.1f} s", flush=True)
+    works(what)
+
+
+# Scenarios
+
+def example():
+    """The example config does what it says, and only for the LAN."""
+    build()
+    start()
+    works("example")
+    before = asked(), tunnelled(), (RUN / "log").read_text().count(DIRECT)
+    expect("a direct site opens", tcp(DIRECT), "direct")
+    expect("a direct connection asks the core once", asked() - before[0], 1)
+    expect("no packet of it goes through the tun", tunnelled() - before[1], 0)
+    expect("the core does not see the connection", (RUN / "log").read_text().count(DIRECT) - before[2], 0)
+    expect("the guest network goes direct", (web("www.example.org", "guest"), tcp(LISTED, "guest"), flow(LISTED, ns="guest")), ("direct", "direct", (1, "direct")))
+    expect("the router itself goes direct", (tcp(LISTED, "rt"), flow(LISTED, ns="rt")), ("direct", (1, "direct")))
+    expect("the router's page opens", tcp(ROUTER, port=8080), f"peer={LAN}")
+    expect("devices reach the other networks", tcp(GUEST), f"peer={LAN}")
+
+
+def udp_flows(what):
+    before = asked()
+    expect(f"{what}: 20 packets of a direct flow are answered", flow(DIRECT, 20), (20, "direct"))
+    expect(f"{what}: the core is asked once for them", asked() - before, 1)
+    expect(f"{what}: port forwarding answers 10 of 10", flow(WAN_IP, 10, "wan", 5000), (10, f"peer={WAN_GATEWAY}"))
+
+
+def udp_direct():
+    """Direct UDP stays in the kernel, and forwarded ports keep working."""
+    build()
+    start()
+    udp_flows("udp")
+
+
+def dpi():
+    """The same with AiProtection's engine, which takes over most bits of the connection marks."""
+    build(dpi=True)
+    config(marks=False)
+    start()
+    before = asked()
+    answered, lost = flow(DIRECT, 20)[0], 10 - flow(WAN_IP, 10, "wan", 5000)[0]
+    expect("the lab shows the conflict without the three marks", (answered, asked() - before > 2 or lost > 0), (20, True))
+    service("stop")
+    config()
+    start()
+    udp_flows("with the three marks")
+    works("with the three marks")
+
+
+def crash():
+    """A core that crashes cuts nobody off, and comes back."""
+    build()
+    before = state()
+    start()
+    works("before")
+    os.kill(core(), signal.SIGKILL)
+    began = time.monotonic()
+    until(lambda: tcp(DIRECT) == "direct", "direct traffic", 10)
+    print(f"      direct traffic is back after {time.monotonic() - began:.1f} s", flush=True)
+    until(lambda: phase() == "retrying", "the rules to go", 10)
+    same_state(before, "between the attempts")
+    expect("listed sites go direct meanwhile", (tcp(LISTED), phase()), ("direct", "retrying"))
+    recovers("after the crash")
+
+
+def hang():
+    """A core that hangs is replaced by the minute task."""
+    build()
+    start()
+    os.kill(core(), signal.SIGSTOP)
+    sh(f"{sys.executable} {__file__} burst {DIRECT} 80 200", "lan")
+    expect("the device is cut off", tcp(DIRECT), "nothing")
+    stopped = core()
+    service("watch")
+    recovers("after the hang")
+    expect("another core runs", core() != stopped, True)
+
+
+def rebuild():
+    """The firmware rebuilds its firewall, once and three times in a row."""
+    build()
+    start()
+    whole = sorted(jumps())
+    firewall(hook=True)
+    recovers("after a rebuild")
+    for _ in range(3):
+        firewall(hook=True)
+    time.sleep(11)
+    until(lambda: sorted(jumps()) == whole, "every rule, once", 60)
+    recovers("after three rebuilds")
+    expect("each rule is there once", sorted(jumps()), whole)
+
+
+def rule_flush():
+    """The firmware clears the policy rules."""
+    build()
+    start()
+    flush_rules()
+    expect("UDP to a listed address leaves the proxy", flow(LISTED)[1], lambda found: found != "proxy")
+    service("watch")
+    recovers("after the rules were cleared")
+
+
+def stop():
+    """Stopping leaves the network as it was."""
+    build()
+    before = state()
+    start()
+    works("running")
+    expect("the state differs while the core runs", state() != before, True)
+    service("stop")
+    same_state(before, "stopped")
+    expect("everything goes direct", (tcp(LISTED), tcp(DIRECT), web("www.example.org")), ("direct", "direct", "direct"))
+
+
+def giveup():
+    """So does giving up."""
+    build()
+    # The waits between the attempts are tested elsewhere.
+    (Path("/opt/firmware") / "sleep").write_text('#!/opt/busybox/ash\n[ "$1" -le 1 ] || set -- 1\nexec /opt/busybox/sleep "$1"\n')
+    (Path("/opt/firmware") / "sleep").chmod(0o755)
+    before = state()
+    config(inbounds=[{"type": "mixed", "listen": "0.0.0.0", "listen_port": 8080}])
+    service("start")
+    until(lambda: phase() == "gaveup", "the plugin to give up", 120)
+    expect("the reason is the core's", (RUN / "phase").read_text(), lambda text: "|start|start service: " in text and "address already in use" in text)
+    expect("after five attempts", (RUN / "log").read_text().count("FATAL start service"), 5)
+    same_state(before, "given up")
+    expect("everything goes direct", (tcp(LISTED), tcp(DIRECT)), ("direct", "direct"))
+
+
+SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "crash": crash, "hang": hang, "rebuild": rebuild,
+             "rule_flush": rule_flush, "stop": stop, "giveup": giveup}
+
+
+def main():
+    if len(sys.argv) > 2:
+        return {"serve": serve, "udp": udp, "burst": burst}[sys.argv[1]](*sys.argv[2:])
+    try:
+        SCENARIOS[sys.argv[1]]()
+    except Exception as error:
+        failures.append(str(error))
+        print(f"FAIL  {error}", flush=True)
+    if failures:
+        with contextlib.suppress(OSError):
+            print("--- log\n" + "\n".join((RUN / "log").read_text().splitlines()[-40:]), flush=True)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

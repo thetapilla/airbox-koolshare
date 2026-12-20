@@ -6,9 +6,18 @@ directory that AIRBOX_FAKES names.
 import fcntl
 import json
 import os
+from pathlib import Path
 import sys
 
-DIR = os.environ["AIRBOX_FAKES"]
+DIR = os.environ.get("AIRBOX_FAKES", "/nonexistent")
+
+
+def install(path, module="fakes"):
+    """Write a program that runs main() of MODULE, a file beside this one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable} -IS\nimport sys\nsys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+                    f"sys.dont_write_bytecode = True\nimport {module}\n{module}.main()\n")
+    path.chmod(0o755)
 
 
 def record(*call):

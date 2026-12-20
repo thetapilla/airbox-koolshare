@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 
 import images
 
@@ -109,11 +110,19 @@ def builder():
 
 def resolve(version):
     """Everything that a build of VERSION depends on, so that several machines can build the same."""
-    core_id(version)
+    saved = CORES / core_id(version) / "plan.json"
+    if saved.exists():
+        return json.loads(saved.read_text())
     commit = commit_of(version)
     tree = source(commit)
     report(tag_changes((tree / "release/DEFAULT_BUILD_TAGS").read_text()))
-    return {"version": version, "commit": commit, "go": go_version((tree / ".github/workflows/build.yml").read_text())}
+    plan = {"version": version, "commit": commit, "go": go_version((tree / ".github/workflows/build.yml").read_text())}
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text(json.dumps(plan) + "\n")
+    return plan
+
+
+_fetching = threading.Lock()
 
 
 def build(plan, edition, arch):
@@ -130,13 +139,15 @@ def build(plan, edition, arch):
     target.mkdir(parents=True)
     (CACHE / "go-mod").mkdir(parents=True, exist_ok=True)
     (CACHE / "go-build").mkdir(parents=True, exist_ok=True)
+    with _fetching:
+        image, tree = builder(), source(plan["commit"])
     result = subprocess.run(
         ["docker", "run", "--rm", "--platform=linux/arm64", "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop=ALL",
          "--security-opt=no-new-privileges", "--env", f"VERSION={plan['version']}", "--env", f"GO={plan['go']}", "--env", f"GOARCH={arch}",
-         "--env", "TAGS=" + ",".join(tags(edition)), "--mount", f"type=bind,src={source(plan['commit'])},dst=/src,readonly",
+         "--env", "TAGS=" + ",".join(tags(edition)), "--mount", f"type=bind,src={tree},dst=/src,readonly",
          "--mount", f"type=bind,src={CACHE / 'go-mod'},dst=/cache/go-mod", "--mount", f"type=bind,src={CACHE / 'go-build'},dst=/cache/go-build",
          "--mount", f"type=bind,src={target},dst=/out", "--mount", f"type=bind,src={ROOT / 'tools/core_build.sh'},dst=/core_build.sh,readonly",
-         builder(), "sh", "/core_build.sh"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+         image, "sh", "/core_build.sh"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if result.returncode:
         raise SystemExit(f"{name} {edition} {arch}: the build failed\n" + "\n".join(result.stdout.splitlines()[-40:]))
     file, raw = target / "sing-box", target / "sing-box.raw"
@@ -165,8 +176,6 @@ def main():
         return
     wanted = [(edition, arch) for edition in EDITIONS for arch in ARCHES
               if args.edition in (None, edition) and args.arch in (None, arch)]
-    builder()
-    source(plan["commit"])
     with concurrent.futures.ThreadPoolExecutor(len(wanted)) as pool:
         for info in pool.map(lambda core: build(plan, *core), wanted):
             print(f"{info['id']} {info['edition']} {info['arch']}: {info['size'] / 2**20:.1f} MiB "

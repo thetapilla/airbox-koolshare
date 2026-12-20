@@ -12,14 +12,14 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
 
+import fakes
+
 REPO = Path(__file__).resolve().parents[2]
 BUSYBOX = Path("/opt/busybox")
-FAKE = Path(__file__).resolve().with_name("fakes.py")
 # The firmware's own commands, which are not part of BusyBox.
 FAKES = ("cru", "curl", "dbus", "fsync", "ip", "ip6tables", "iptables", "logger", "modprobe", "nvram", "sync")
 
@@ -91,10 +91,7 @@ class Router(unittest.TestCase):
         path.write_text(value + "\n")
 
     def fake(self, name):
-        target = self.bin / name
-        target.write_text(f"#!{sys.executable} -IS\nimport sys\nsys.path.insert(0, {str(FAKE.parent)!r})\n"
-                          "sys.dont_write_bytecode = True\nimport fakes\nfakes.main()\n")
-        target.chmod(0o755)
+        fakes.install(self.bin / name)
 
     def real(self, name):
         """Let the scripts use a command of the test image."""
@@ -111,11 +108,7 @@ class Router(unittest.TestCase):
 
     def core(self, *plans, **state):
         """Install the stand-in for the core, with a home.json that covers the LAN."""
-        target = self.root / "airbox/core/sing-box"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(f"#!{sys.executable} -IS\nimport sys\nsys.path.insert(0, {str(FAKE.parent)!r})\n"
-                          "sys.dont_write_bytecode = True\nimport fake_core\nfake_core.main()\n")
-        target.chmod(0o755)
+        fakes.install(self.root / "airbox/core/sing-box", "fake_core")
         self.store("core", {"plans": list(plans), **state})
         self.config("home.json")
         (self.root / "configs/airbox/.active").write_text("home.json\n")

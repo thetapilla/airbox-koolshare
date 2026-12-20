@@ -18,7 +18,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = "ghcr.io/thetapilla"
 # image: (directory below tools/images, build target)
-IMAGES = {"router": ("test", "router"), "builder": ("builder", "builder")}
+IMAGES = {"router": ("test", "router"), "lab": ("test", "lab"), "builder": ("builder", "builder")}
 
 
 def name(image):
