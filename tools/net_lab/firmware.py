@@ -255,7 +255,7 @@ def scenario(model):
     expect("and it runs again", (lab.phase(), poll()["active"], len(poll()["configs"])), ("running", "旅行.json", 3))
     lab.works("upgraded")
     expect("a channel", (api("channel", "alpha"), poll()["channel"]), ({"ok": True}, "alpha"))
-    for params in (("core_check", "alpha", "full"), ("core_update", "alpha", "full")):
+    for params in (("core_check", "alpha", "full"), ("core_update", "alpha", "full", "1.15.0-r1")):
         expect(f"{params[0]} without the internet", job(*params)["error"], "offline")
 
     # A long log

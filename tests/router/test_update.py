@@ -160,14 +160,14 @@ class UpdateTests(CoreSource):
         self.offer("1.15.1-r1")
         self.publish(release="1.15.1-r1")
         self.source.asked.clear()
-        self.assertEqual(self.update("release", "lite"), "")
+        self.assertEqual(self.update("release", "lite", core=STABLE), "")
         self.assertEqual(self.current(), "1.15.1-r1 lite arm64")
         self.assertEqual(len([path for path in self.source.asked if path.endswith("index.txt")]), 1)
         # Without a newer one there is no second round.
         self.have(BETA, "lite", "arm64")
         self.source.files = {path: data for path, data in self.source.files.items() if path.endswith("index.txt")}
         self.source.asked.clear()
-        self.assertEqual(self.update("release", "lite", code=1), "offline")
+        self.assertEqual(self.update("release", "lite", core=STABLE, code=1), "offline")
         self.assertEqual(len([path for path in self.source.asked if path.endswith("index.txt")]), 1)
 
     def test_a_channel_without_a_core(self):
@@ -233,7 +233,7 @@ class UpdateTests(CoreSource):
         self.fetch()
         self.env["AIRBOX_GITHUB"] = "http://127.0.0.1:9"
         arrived = self.halfway()
-        update = self.start("ab_update release lite")
+        update = self.start("ab_update release lite 1.15.1-r1")
         arrived()
         (self.dir / "over").touch()
         self.until(lambda: not [line for line in self.commands() if "rm -f" in line], "the end of its time")
@@ -392,8 +392,100 @@ class UpdateTests(CoreSource):
         self.source.files, self.offers = {}, {}
         self.offer("1.15.1-r1", rejects=True)
         self.publish(release="1.15.1-r1")
-        self.assertEqual(self.update("release", "lite", "force", code=1).splitlines()[0], "rejected")
+        self.assertEqual(self.update("release", "lite", "force", core=STABLE, code=1).splitlines()[0], "rejected")
         self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_a_confirmation_is_for_the_core_that_was_offered(self):
+        # Another page has read a list with another core meanwhile.
+        self.offer(STABLE, rejects=True)
+        self.publish(release=STABLE)
+        self.fetch()
+        self.assertEqual(self.update("release", "lite", code=1).splitlines()[0], "rejected")
+        self.offers = {}
+        self.offer("1.15.1-r1", rejects=True)
+        self.publish(release="1.15.1-r1")
+        self.fetch()
+        self.assertEqual(self.update("release", "lite", "force", core=STABLE, code=1).splitlines()[0], "rejected")
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_a_core_that_became_older_is_offered_again(self):
+        # The one that the user agreed to has gone, and the list offers one that is older than what runs.
+        self.have(ALPHA, "lite", "arm64")
+        self.offer("1.16.0-alpha.2-r1")
+        self.publish(alpha="1.16.0-alpha.2-r1")
+        self.fetch()
+        self.source.files, self.offers = {}, {}
+        self.offer(STABLE)
+        self.publish(alpha=STABLE)
+        self.assertEqual(self.update("alpha", "lite", core="1.16.0-alpha.2-r1", code=1), "changed")
+        self.assertEqual(self.current(), f"{ALPHA} lite arm64")
+        # Asked again, it is replaced.
+        self.assertEqual(self.update("alpha", "lite", core=STABLE), "")
+        self.assertEqual(self.current(), f"{STABLE} lite arm64")
+
+    def test_the_core_that_is_tried_is_the_one_that_was_checked(self):
+        # A download that was cut off has left a process behind, which writes another file meanwhile.
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.fetch()
+        other = self.dir / "other"
+        other.write_bytes(self.program(STABLE, "full", "arm64"))
+        result = self.run_sh(f'ab_lock_wait() {{ cat "{other}" >"$RUN/new.core"; ab_lock; }}; ab_update release lite {STABLE}')
+        self.assertEqual((result.returncode, result.stdout), (1, "bad_signature\n"))
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_the_note_is_ready_before_the_core_takes_its_place(self):
+        # A power cut between the two must not leave a new core with the old note.
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.fetch()
+        stub = 'mv() { [ "$3" != "$DATA/core/sing-box" ] || cp "$DATA/core/info.new" "$AIRBOX_FAKES/note"; /opt/busybox/mv "$@"; }; '
+        self.sh(stub + f"ab_update release lite {STABLE}")
+        self.assertEqual((self.dir / "note").read_text().split()[1], STABLE)
+
+    def test_an_old_core_that_cannot_be_put_back_is_kept(self):
+        # Something else filled the storage while the new core was tried.
+        self.big(fails=True)
+        self.storage(4000)
+        self.memory(400000)
+        self.running()
+        stubs = ('mv() { case $2 in *core.old) return 1;; esac; /opt/busybox/mv "$@"; }; '
+                 'cat() { case $1 in *core.old) return 1;; esac; /opt/busybox/cat "$@"; }; ')
+        result = self.run_sh(stubs + f"ab_update release lite {STABLE}")
+        self.assertEqual((result.returncode, result.stdout.splitlines()[:1]), (1, ["lost"]))
+        self.assertTrue((self.run_dir / "core.old").exists())
+        self.assertNotIn("已换回原来的核心", (self.run_dir / "log").read_text())
+        # Once it can be written, it is back before anything else happens.
+        self.source.files = {}
+        self.assertEqual(self.update("release", "lite", code=1), "offline")
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_a_core_that_was_starting_comes_back(self):
+        # It had not failed yet: the new one that does not start is no better.
+        self.offer(STABLE, fails=True)
+        self.publish(release=STABLE)
+        self.fetch()
+        self.store("core", {"plans": [{"slow": [[100000, 0]]}]})
+        self.service("start")
+        self.until(lambda: self.core_calls("run") == 1, "the start")
+        self.assertEqual(self.phase(), "starting")
+        self.assertEqual(self.update("release", "lite", code=1), "start_failed\nstart service: this core is broken")
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_a_refreshed_list_shares_the_time_of_the_download(self):
+        self.virtual_time()
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.fetch()
+        # Every attempt takes 400 seconds and comes to nothing. The limit for the size of the file applies to the note, too.
+        (self.bin / "curl").write_text("""#!/opt/busybox/ash
+for word; do [ -z "$next" ] || echo "$word" >>"$AIRBOX_FAKES/attempts"; next=; [ "$word" != --max-time ] || next=1; done
+IFS=. read -r seconds _ <"$AIRBOX_PROC/uptime"
+echo "$((seconds + 400)).00 0.00" >"$AIRBOX_PROC/uptime"
+exit 28
+""")
+        self.assertEqual(self.update("release", "lite", code=1), "offline")
+        self.assertEqual((self.dir / "attempts").read_text().split(), ["900", "500", "100"])
 
     def test_all_attempts_share_a_quarter_of_an_hour(self):
         self.virtual_time()
