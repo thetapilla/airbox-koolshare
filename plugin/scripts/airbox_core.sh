@@ -41,11 +41,11 @@ ab_conflict() {
     [ -n "$AB_OTHER" ]
 }
 
-# Has the core check FILE. When it objects, its words are printed, with NAME
-# for the file.
+# Has the core, or AB_PROGRAM when that is set, check FILE. When it objects, its
+# words are printed, with NAME for the file.
 ab_check() {
     local out code
-    out=$("$DATA/core/sing-box" check --disable-color -D "$DATA/work" -c "$1" 2>&1 </dev/null 9>&-)
+    out=$("${AB_PROGRAM:-$DATA/core/sing-box}" check --disable-color -D "$DATA/work" -c "$1" 2>&1 </dev/null 9>&-)
     code=$?
     [ "$code" != 0 ] || return 0
     printf '%s\n' "$out" | AB_FILE=$1 AB_NAME=${2:-${1##*/}} awk -v code="$code" '

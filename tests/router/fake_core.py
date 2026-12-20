@@ -9,6 +9,9 @@ change one run each:
     delay: SECONDS            the start takes that long, in real time
     hup, term: false          it ignores the signal
 A config without a tun installs no rules; the log level "warn" hides the messages about the start.
+
+main() takes what is true of the program itself: its VERSION, whether it REJECTS every config, and
+whether it FAILS to start.
 """
 import json
 import os
@@ -51,14 +54,16 @@ def phase():
         return ""
 
 
-def run(path):
+def run(path, rejects, fails):
     with State("core") as core:
         plan = core["plans"].pop(0) if core.get("plans") else {}
     with State("net") as net:
         leftovers = bool(network.jumps(net))
     record("core", "run", leftovers)
     config = decode(path)
-    plan = {**config.get("fake", {}), **plan}
+    if rejects:
+        fatal(f"decode config at {path}: outbounds[0].old: json: unknown field")
+    plan = {**config.get("fake", {}), **({"fail": "start service: this core is broken"} if fails else {}), **plan}
     quiet = config.get("log", {}).get("level") == "warn"
     tun = [inbound for inbound in config.get("inbounds", []) if inbound["type"] == "tun"]
 
@@ -113,16 +118,18 @@ def run(path):
         time.sleep(0.01)
 
 
-def main():
+def main(version="1.15.0-beta.4", rejects=False, fails=False):
     command, args = sys.argv[1], sys.argv[2:]
     if command == "run":
-        run(args[args.index("-c") + 1])
+        run(args[args.index("-c") + 1], rejects, fails)
     elif command == "check":
         record("core", "check")
         path = args[args.index("-c") + 1]
-        if error := decode(path).get("fake", {}).get("check"):
+        error = decode(path).get("fake", {}).get("check")
+        if rejects:
+            error = f"decode config at {path}: outbounds[0].old: json: unknown field"
+        if error:
             fatal(error)
     elif command == "version":
         record("core", "version")
-        with State("core") as core:
-            print(f"sing-box version {core.get('version', '1.15.0-beta.4')}\n\nTags: with_quic\nRevision: unknown")
+        print(f"sing-box version {version}\n\nEnvironment: go1.27.5 linux/arm64\nTags: with_quic\nCGO: disabled")

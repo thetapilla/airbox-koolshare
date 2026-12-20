@@ -69,6 +69,7 @@ class Router(unittest.TestCase):
                            "rules4": rules + other, "rules6": rules + other[1:], "codes": [], "missing": [], "wait": False,
                            "routes": {"52": ["100.64.0.0/10 dev tailscale0"], "100": ["default dev wgc1"], "111": ["default dev tun11"]}})
         (self.proc / "uptime").write_text("1000.00 9000.00\n")
+        (self.proc / "meminfo").write_text("MemTotal:        1021196 kB\nMemFree:          200000 kB\nMemAvailable:     400000 kB\n")
         for name in ("all", "default", "br0", "ppp0"):
             self.sysctl(f"ipv4/conf/{name}/rp_filter", "-1" if name == "all" else "1")
             self.sysctl(f"ipv6/conf/{name}/accept_ra", "1")
@@ -128,7 +129,11 @@ exec 8>>"$AIRBOX_FAKES/clock"
 flock 8
 IFS='. ' read -r seconds hundredths rest <"$AIRBOX_PROC/uptime"
 case ${0##*/} in
-    sleep) add=$(($1 * 100)); echo "$1" >>"$AIRBOX_FAKES/slept";;
+    sleep)
+        # Longer than any wait that a test looks at: this is a file's time to live.
+        [ "$1" -lt 600 ] || exec /opt/busybox/sleep "$1" 8>&-
+        add=$(($1 * 100))
+        echo "$1" >>"$AIRBOX_FAKES/slept";;
     *) add=$(($1 / 10000));;
 esac
 total=$((seconds * 100 + ${hundredths#0} + add))
