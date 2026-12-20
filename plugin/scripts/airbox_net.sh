@@ -228,15 +228,22 @@ ab_hooks_lost() {
 
 # Reads the core's packet queue: AB_BOUND is 1 while the core listens,
 # AB_BACKLOG counts the packets that wait, AB_HANDLED those that it has decided.
+# AB_LISTENER is the number of its socket, which is a new one after every reload.
 ab_queue() {
-    local key value number=100 queue total dropped sequence
-    AB_BOUND=0 AB_BACKLOG=0 AB_HANDLED=0
+    local key value number=100 queue port total dropped sequence protocol owner socket
+    AB_BOUND=0 AB_BACKLOG=0 AB_HANDLED=0 AB_LISTENER=
     [ ! -f "$RUN/plan" ] || while read -r key value; do [ "$key" != auto_redirect_nfqueue ] || number=$value; done <"$RUN/plan"
     [ -r "$PROC/net/netfilter/nfnetlink_queue" ] || return 0
-    while read -r queue _ total _ _ _ dropped sequence _; do
+    while read -r queue port total _ _ _ dropped sequence _; do
         [ "$queue" = "$number" ] || continue
         AB_BOUND=1 AB_BACKLOG=$total AB_HANDLED=$((sequence - total - dropped))
+        break
     done <"$PROC/net/netfilter/nfnetlink_queue"
+    [ "$AB_BOUND" = 1 ] && [ -r "$PROC/net/netlink" ] || return 0
+    # The sockets of the packet filter have the protocol 12.
+    while read -r _ protocol owner _ _ _ _ _ _ socket; do
+        [ "$protocol $owner" != "12 $port" ] || AB_LISTENER=$socket
+    done <"$PROC/net/netlink"
 }
 
 # True when packets pile up and the core has not decided one for 3 seconds. A

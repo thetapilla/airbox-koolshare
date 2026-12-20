@@ -538,7 +538,16 @@ def slow(level="info"):
     recovers("after a slow reload", 90)
     expect("every rule is there, once", sorted(jumps()), whole)
     expect("it is the same core", core(), first)
-    expect("it got one signal", (RUN / "log").read_text().count("固件重建了防火墙"), 1)
+    signals = lambda: (RUN / "log").read_text().count("固件重建了防火墙")
+    expect("it got one signal", signals(), 1)
+    # Without anything to wait for, its queue is back within a blink. One signal does here, too.
+    (WORK / "delay").write_text("0")
+    firewall(hook=True)
+    recovers("after a quick reload", 90)
+    until(lambda: not any("recheck" in line for line in processes()), "the end of the second look", 120)
+    expect("every rule is there, once, again", sorted(jumps()), whole)
+    expect("it is still the same core", core(), first)
+    expect("it got one more signal", signals(), 2)
     service("stop")
     same_state(before, "stopped")
     if level == "info":

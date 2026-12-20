@@ -240,6 +240,18 @@ class NetTests(Router):
         (self.proc / "net/netfilter/nfnetlink_queue").write_text(f"    9   4242     0 2 65531     0     0        7  1\n"
                                                                  f"{number:5}  31337 {total:5} 2 65531     0     0 {sequence:8}  1\n")
 
+    def test_the_listener_of_the_queue_is_told_apart(self):
+        """Its socket is another one after every reload. The same process has others, and other programs have theirs."""
+        self.queue(0, 5)
+        listener = lambda: self.sh('ab_queue; echo "$AB_BOUND/$AB_LISTENER"').strip()
+        self.assertEqual(listener(), "1/")
+        sockets = [(0, 31337, 11), (12, 4242, 22), (12, 31337, 33), (16, 31337, 44), (12, 0, 55)]
+        (self.proc / "net/netlink").write_text("sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n" + "".join(
+            f"000000002dca0dc5 {protocol:<3} {port:<10} 00000000 0        0        0     2        0        {inode:<8}\n" for protocol, port, inode in sockets))
+        self.assertEqual(listener(), "1/33")
+        (self.proc / "net/netfilter/nfnetlink_queue").write_text("")
+        self.assertEqual(listener(), "0/")
+
     def stuck(self, *samples):
         """Whether the queue counts as stuck when it looks like SAMPLES, 3 seconds apart."""
         self.queue(*samples[0])

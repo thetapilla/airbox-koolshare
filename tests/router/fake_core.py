@@ -9,6 +9,7 @@ change one run each:
     delay: SECONDS            the start takes that long, in real time
     slow: [[A, B], ...]       the start, and then each reload, takes A seconds until the queue is there and B
                               more until the end, on the router's clock; a signal meanwhile ends the core
+    quick: true               nobody gets to see it without its queue when it reloads
     hang: true                it installs its rules and never gets any further
     hup, term: false          it ignores the signal
 A config without a tun installs no rules. At the log level "info" the first words come only after the rule sets,
@@ -48,10 +49,19 @@ def decode(path):
         fatal(f"decode config at {path}: {error.msg}: row {error.lineno}, column {error.colno}")
 
 
+def kernel(name, text):
+    with open(f"{PROC}/net/{name}.new", "w") as out:
+        out.write(text)
+    os.replace(f"{PROC}/net/{name}.new", f"{PROC}/net/{name}")
+
+
 def queue(total=0, handled=0, pid=None):
-    with open(f"{PROC}/net/netfilter/nfnetlink_queue", "w") as out:
-        if pid:
-            out.write(f"  100 {pid:6} {total:5} 2 65531     0     0 {total + handled:8}  1\n")
+    """The packet queue, and the sockets that listen to the kernel: the core's own for its routes stays the same."""
+    inode = time.monotonic_ns() // 1000
+    sockets = [(0, pid, 4711), (12, pid, inode), (12, 0, 279)] if pid else [(12, 0, 279)]
+    kernel("netlink", "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n" +
+           "".join(f"000000002dca0dc5 {protocol:<3} {port:<10} 00000000 0        0        0     2        0        {number:<8}\n" for protocol, port, number in sockets))
+    kernel("netfilter/nfnetlink_queue", f"  100 {pid:6} {total:5} 2 65531     0     0 {total + handled:8}  1\n" if pid else "")
 
 
 def clock():
@@ -119,10 +129,11 @@ def run(path, rejects, fails):
         if not plan.get("hang"):
             say("sing-box started (0.10s)")
 
-    def end():
+    def end(quick=False):
         with State("net") as net:
             network.remove(net, **numbers)
-        queue()
+        if not quick:
+            queue()
 
     for number in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(number, lambda number, _: received.append(number))
@@ -137,7 +148,7 @@ def run(path, rejects, fails):
             number = received.pop(0)
             record("core", signal.Signals(number).name)
             if number == signal.SIGHUP and plan.get("hup", True):
-                end()
+                end(plan.get("quick"))
                 begin()
             elif number == signal.SIGTERM and plan.get("term", True):
                 end()

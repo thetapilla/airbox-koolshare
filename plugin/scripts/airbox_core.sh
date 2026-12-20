@@ -127,16 +127,17 @@ ab_core_ready() {
 
 # Waits up to LIMIT seconds until the core has started, and fails when it has
 # ended or the time is over. After the signal to reload QUEUED tells whether the
-# core had its packet queue then. Once the queue is missing AB_LOADING is 1: the
-# core has reacted, but another signal would end it now, so it gets 2 minutes.
+# core had its packet queue then, and LISTENER with which socket. Once the queue
+# is missing or has another one, AB_LOADING is 1: the core has reacted, but
+# another signal would end it now, so it gets 2 minutes.
 ab_settle() {
-    local limit=$1
+    local limit=$1 listener=${3:-}
     AB_QUEUED=${2:-0} AB_LOADING=0 AB_LOOKED= AB_SEEN=
     ab_uptime
     AB_BEGAN=$AB_UPTIME AB_SEEN_AT=$AB_UPTIME
     while :; do
         ab_queue
-        if [ "$AB_BOUND" = 0 ] && [ "$AB_LOADING" = 0 ]; then
+        if [ "$AB_LOADING" = 0 ] && { [ "$AB_BOUND" = 0 ] || [ "$AB_LISTENER" != "$listener" ]; }; then
             AB_LOADING=1
             [ -z "${2:-}" ] || limit=120
         fi
@@ -449,7 +450,7 @@ ab_repair() {
         ab_queue
         rm -f "$RUN/started"
         kill -HUP "$AB_PID"
-        if ab_settle 20 "$AB_BOUND"; then
+        if ab_settle 20 "$AB_BOUND" "$AB_LISTENER"; then
             # What was noted after an undisturbed start stays the measure.
             ! grep -qx disturbed "$RUN/hooks" || ab_hooks_note "$events"
             ab_hooks_lost || return 0

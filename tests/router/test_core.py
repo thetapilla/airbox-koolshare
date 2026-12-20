@@ -357,6 +357,16 @@ class CoreTests(Router):
         self.level("warn")
         self.reloads_slowly()
 
+    def test_a_quick_reload_that_says_nothing_is_noticed(self):
+        # Its queue is back before anybody has looked. Another signal would only cut the connections again.
+        self.level("warn", quick=True)
+        self.run_core()
+        pid = self.pid()
+        for times in (1, 2):
+            self.lose("nat")
+            self.service("watch")
+            self.assertEqual((self.core_calls("SIGHUP"), self.core_calls("run"), self.pid(), set(self.rules().values())), (times, 1, pid, {1}))
+
     def test_a_reload_that_never_ends_is_followed_by_a_restart(self):
         self.run_core({"slow": [[0, 0], [100000, 0]]})
         self.lose("nat")
