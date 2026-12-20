@@ -8,6 +8,7 @@
 #   bad_signature         what they delivered is not what was published
 #   none                  the channel has no core
 #   no_space, no_memory   and how many KiB are missing
+#   busy                  another operation did not come to its end
 #   cannot_run            the file does not run on this router
 #   rejected              the core objects to the config in use; its words follow
 #   start_failed          it did not start, the old one is back; its words follow
@@ -18,13 +19,21 @@ AB_MIRROR=${AIRBOX_MIRROR:-https://sbcore.thetapilla.xyz}
 # Downloads PATH of SOURCE into FILE, which has at most SIZE bytes. GitHub has
 # to keep a pace that the mirror would surely better. IPv4 goes first: some
 # lines cut off HTTPS over IPv6, and curl would not try the other one then.
+# FILE lies in memory. Before version 8.4 curl stops at --max-filesize only when
+# the server has told the size, so the shell sets a limit as well. It is the one
+# that would report a curl that ran into it.
 ab_fetch() {
     local way code pace="--speed-limit 1000 --speed-time 30"
     [ "$1" != "$AB_GITHUB" ] || pace="--speed-limit 20000 --speed-time 15"
     for way in -4 -6; do
         rm -f "$3"
-        curl "$way" -fsSL --connect-timeout 10 $pace --max-filesize "$4" -o "$3" "$1/$2" 2>/dev/null </dev/null 9>&-
-        code=$?
+        {
+            (
+                ulimit -S -f $(($4 / 512 + 1))
+                exec curl "$way" -fsSL --connect-timeout 10 --max-time 900 $pace --max-filesize "$4" -o "$3" "$1/$2" </dev/null 9>&-
+            )
+            code=$?
+        } 2>/dev/null
         # After an error page (22) or a file that is too large (63) the other way would bring the same.
         case $code in 0|22|63) break;; esac
     done
@@ -63,9 +72,10 @@ ab_index_fetch() {
 }
 
 # Sets AB_ID, AB_EDITION, AB_ARCH, AB_SIZE and AB_SHA256 of the installed core.
+# When the core is gone, what is left about it does not count.
 ab_core_info() {
     AB_ID= AB_EDITION= AB_ARCH= AB_SIZE=0 AB_SHA256=
-    [ ! -f "$DATA/core/info" ] || read -r _ AB_ID AB_EDITION AB_ARCH AB_SIZE AB_SHA256 <"$DATA/core/info"
+    [ ! -f "$DATA/core/sing-box" ] || [ ! -f "$DATA/core/info" ] || read -r _ AB_ID AB_EDITION AB_ARCH AB_SIZE AB_SHA256 <"$DATA/core/info"
 }
 
 # Prints what CHANNEL offers in EDITION for this router: how it relates to the
@@ -96,10 +106,11 @@ ab_core_intact() {
 }
 
 # Gets the core at PATH, with this SIZE and SHA256, into RUN/new.core. One that
-# is there from before a question to the user is used again.
+# waits for the user's decision is used, or makes room for another.
 ab_core_get() {
     local source error=offline
-    ! ab_core_intact "$RUN/new.core" "$2" "$3" || return 0
+    if ab_core_intact "$RUN/kept.core" "$2" "$3" && mv -f "$RUN/kept.core" "$RUN/new.core"; then return 0; fi
+    rm -f "$RUN/kept.core"
     ab_stage download "$2"
     for source in "$AB_GITHUB" "$AB_MIRROR"; do
         ab_fetch "$source" "$1" "$RUN/new.core" "$2" || continue
@@ -120,6 +131,8 @@ ab_core_room() {
     old=0
     [ ! -f "$DATA/core/sing-box" ] || old=$(($(wc -c <"$DATA/core/sing-box") / 1024))
     memory=$(awk '/^Mem(Available|Free):/ { found[$1] = $2 } END { print ("MemAvailable:" in found ? found["MemAvailable:"] : found["MemFree:"]) + 0 }' "$PROC/meminfo")
+    # The place of a core that waits for the user's decision is used again.
+    [ ! -f "$RUN/kept.core" ] || memory=$((memory + $(wc -c <"$RUN/kept.core") / 1024))
     # The new core waits in memory, and takes about 48 MiB there when it runs.
     want=$(($1 / 1024 + 49152))
     if [ "$free" -ge "$need" ]; then AB_KEEP=$DATA/core/sing-box.old
@@ -141,8 +154,10 @@ ab_core_write() {
 }
 
 # Puts RUN/try.core, which INFO describes, in the place of the installed core
-# and keeps that at AB_KEEP. On the storage the name changes hands in a single
-# step, so a power cut leaves one of the two there.
+# and keeps that at AB_KEEP. When the storage holds both, the name changes hands
+# in a single step, and a power cut leaves one of the two there. When it does
+# not, there is no core on it for some seconds. After a power cut then, the page
+# offers the download again, and a new installation brings one along.
 ab_core_exchange() {
     local core=$DATA/core/sing-box
     case $AB_KEEP in
@@ -168,7 +183,9 @@ ab_core_back() {
 
 # Replaces the core by the one that CHANNEL offers in EDITION. With "force" as
 # the third argument also when it objects to the config in use. The old core
-# comes back when the new one does not start, if it did run.
+# comes back when the new one does not start, if it did run. The caller does not
+# hold the lock: a download may take long, and what looks after the running core
+# must not wait for it.
 ab_update() {
     local offer relation id size hash info text refreshed= code
     # An update that a power cut ended may have left these.
@@ -186,6 +203,7 @@ ab_update() {
         [ "$text" = offline ] && [ -z "$refreshed" ] && ab_index_fetch >/dev/null || { echo "$text"; return 1; }
         refreshed=$offer
     done
+    ab_lock_wait 90 || { rm -f "$RUN/new.core"; echo busy; return 1; }
     mv -f "$RUN/new.core" "$RUN/try.core"
     ab_core_try "$id" "${3:-}" "$info"
     code=$?
@@ -202,8 +220,8 @@ ab_core_try() {
     ab_active
     if [ "$2" != force ] && [ -n "$AB_ACTIVE" ] && ! text=$(AB_PROGRAM=$RUN/try.core ab_check "$CONF/$AB_ACTIVE"); then
         # It stays for a while, in case the user wants it all the same.
-        mv -f "$RUN/try.core" "$RUN/new.core"
-        ab_later 'sleep 600; rm -f "$1"' sh "$RUN/new.core"
+        mv -f "$RUN/try.core" "$RUN/kept.core"
+        ab_later 'sleep 600; rm -f "$1"' sh "$RUN/kept.core"
         printf 'rejected\n%s\n' "$text"
         return 1
     fi

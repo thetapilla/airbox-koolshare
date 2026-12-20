@@ -5,6 +5,9 @@
 # takes every end for a failure, so whoever stops the core on purpose ends the
 # guard first. Everybody but the guard holds the lock.
 
+# The seconds that a start may take
+AB_START_LIMIT=${AIRBOX_START_LIMIT:-180}
+
 ab_enabled() { [ "$(dbus get airbox_enable)" = 1 ]; }
 
 # Sets AB_PID to the process noted in RUN/NAME while its command line has TEXT.
@@ -20,16 +23,38 @@ ab_process() {
 }
 ab_guard() { ab_process guard airbox_service; }
 ab_core() { ab_process core "$DATA/core/sing-box"; }
+# The page's latest longer action, while it is at work.
+ab_job() { ab_process job airbox_api; }
 
-# Prints every process of the core, noted or not.
-ab_cores() {
+# Sets AB_ITEM to the latest action as the page gets it. The process writes the
+# result before it ends, so one that is gone without a result was cut off.
+ab_task_get() {
+    local part='"state":"running","message":""' before
+    AB_ITEM=null
+    [ ! -f "$RUN/task" ] || read -r AB_ITEM <"$RUN/task"
+    case $AB_ITEM in *"$part"*) ;; *) return 0;; esac
+    if ! ab_job; then
+        before=$AB_ITEM
+        read -r AB_ITEM <"$RUN/task"
+        [ "$AB_ITEM" = "$before" ] || return 0
+        AB_ITEM="${AB_ITEM%%"$part"*}\"state\":\"failed\",\"message\":\"操作意外中断\"${AB_ITEM#*"$part"}"
+        return 0
+    fi
+    case $AB_ITEM in *'"stage":"download"'*) [ ! -f "$RUN/new.core" ] || AB_ITEM="${AB_ITEM%\}},\"done\":$(($(wc -c <"$RUN/new.core")))}";; esac
+}
+
+# Prints the processes that have TEXT in their command line.
+ab_processes() {
     local path line
     for path in /proc/[0-9]*; do
         line=
         { read -r line <"$path/cmdline"; } 2>/dev/null
-        case $line in *"$DATA/core/sing-box"*) echo "${path#/proc/}";; esac
+        case $line in *"$1"*) echo "${path#/proc/}";; esac
     done
 }
+
+# Prints every process of the core, noted or not.
+ab_cores() { ab_processes "$DATA/core/sing-box"; }
 
 # Sets AB_OTHER to another plugin that handles the LAN's traffic now.
 ab_conflict() {
@@ -42,17 +67,20 @@ ab_conflict() {
 }
 
 # Has the core, or AB_PROGRAM when that is set, check FILE. When it objects, its
-# words are printed, with NAME for the file.
+# words are printed, with NAME for the file. About an outdated option the last
+# line only names a variable that would permit it; the line before says which.
 ab_check() {
     local out code
     out=$("${AB_PROGRAM:-$DATA/core/sing-box}" check --disable-color -D "$DATA/work" -c "$1" 2>&1 </dev/null 9>&-)
     code=$?
     [ "$code" != 0 ] || return 0
     printf '%s\n' "$out" | AB_FILE=$1 AB_NAME=${2:-${1##*/}} awk -v code="$code" '
+        /^ERROR/ { error = $0 }
         /^FATAL/ { fatal = 1; text = $0; next }
         !fatal && $0 != "" { text = $0 }
         END {
-            sub(/^FATAL(\[[0-9]+\])? */, "", text)
+            if (text ~ /this feature, set environment variable/ && error != "") text = error
+            sub(/^(FATAL|ERROR)(\[[0-9]+\])? */, "", text)
             if (at = index(text, ENVIRON["AB_FILE"]))
                 text = substr(text, 1, at - 1) ENVIRON["AB_NAME"] substr(text, at + length(ENVIRON["AB_FILE"]))
             print text == "" ? "核心没有说明原因，退出代码 " code : text
@@ -66,52 +94,69 @@ ab_events() {
     [ ! -f "$RUN/events" ] || read -r AB_EVENTS <"$RUN/events"
 }
 
+# True when the config surely lets the core say that it has started. At the level
+# "info" its first words come only after all rule sets have been downloaded.
+ab_config_talks() {
+    grep -q '"level"[[:space:]]*:[[:space:]]*"info"' "$RUN/config.json" &&
+        ! grep -qE '"level"[[:space:]]*:[[:space:]]*"[^i]|"(disabled|output)"[[:space:]]*:' "$RUN/config.json"
+}
+
 # True once the core has started. It says so itself, unless the config's log
-# level hides that. Then a packet queue together with rules that have not
-# changed for 5 seconds tell, or at the latest 20 seconds of life.
+# level hides that. Then its packet queue together with rules that have not
+# changed for 5 seconds tell. Without a queue 20 seconds of life have to do, but
+# not for a core that had one before its reload: it is still loading.
 ab_core_ready() {
     local hooks
     [ ! -f "$RUN/started" ] || return 0
     [ ! -f "$RUN/talks" ] || return 1
-    [ $((AB_UPTIME - AB_BEGAN)) -lt 20 ] || return 0
+    if [ "$AB_QUEUED" = 1 ]; then [ "$AB_LOADING" = 1 ] && [ "$AB_BOUND" = 1 ] || return 1
+    elif [ "$AB_BOUND" = 0 ]; then
+        [ $((AB_UPTIME - AB_BEGAN)) -ge 20 ]
+        return
+    fi
     # Listing the rules takes several programs: once a second is enough.
-    [ "$AB_BOUND" = 1 ] && [ "$AB_UPTIME" != "$AB_LOOKED" ] || return 1
+    [ "$AB_UPTIME" != "$AB_LOOKED" ] || return 1
     AB_LOOKED=$AB_UPTIME
     hooks=$(ab_hooks)
     if [ "$hooks" != "$AB_SEEN" ]; then
         AB_SEEN=$hooks AB_SEEN_AT=$AB_UPTIME
         return 1
     fi
-    [ -n "$hooks" ] && [ $((AB_UPTIME - AB_SEEN_AT)) -ge 5 ]
+    [ $((AB_UPTIME - AB_SEEN_AT)) -ge 5 ] && { [ -n "$hooks" ] || [ $((AB_UPTIME - AB_BEGAN)) -ge 20 ]; }
 }
 
-# Waits until the core has started and notes its rules in RUN/hooks. Fails when
-# it ended instead, or when it has not reacted to a reload within LIMIT seconds.
+# Waits up to LIMIT seconds until the core has started, and fails when it has
+# ended or the time is over. After the signal to reload QUEUED tells whether the
+# core had its packet queue then, and LISTENER with which socket. Once the queue
+# is missing or has another one, AB_LOADING is 1: the core has reacted, but
+# another signal would end it now, so it gets 2 minutes.
 ab_settle() {
-    local limit events
-    AB_SEEN= AB_LOOKED=
+    local limit=$1 listener=${3:-}
+    AB_QUEUED=${2:-0} AB_LOADING=0 AB_LOOKED= AB_SEEN=
     ab_uptime
-    AB_BEGAN=$AB_UPTIME
-    ab_events
-    events=$AB_EVENTS
-    until ab_queue; ab_core_ready; do
-        [ ! -f "$RUN/core.exit" ] || return 1
-        if [ -n "${1:-}" ]; then
-            # Without its queue the core is in the middle of the reload, where
-            # another signal would end it.
-            limit=$1
-            [ "$AB_BOUND" = 1 ] || limit=120
-            [ $((AB_UPTIME - AB_BEGAN)) -lt "$limit" ] || return 1
+    AB_BEGAN=$AB_UPTIME AB_SEEN_AT=$AB_UPTIME
+    while :; do
+        ab_queue
+        if [ "$AB_LOADING" = 0 ] && { [ "$AB_BOUND" = 0 ] || [ "$AB_LISTENER" != "$listener" ]; }; then
+            AB_LOADING=1
+            [ -z "${2:-}" ] || limit=120
         fi
+        ! ab_core_ready || return 0
+        [ ! -f "$RUN/core.exit" ] && [ $((AB_UPTIME - AB_BEGAN)) -lt "$limit" ] || return 1
         usleep 200000
         ab_uptime
     done
+}
+
+# Notes in RUN/hooks which rules the core has installed. EVENTS is the number of
+# firewall events before it began. One that came later may have taken rules
+# along. The line for that is never found among the rules, so the next check
+# reloads the core.
+ab_hooks_note() {
     ab_hooks >"$RUN/hooks"
-    # A firewall that was rebuilt meanwhile may have taken rules along. This
-    # line is never found among the rules, so the next check reloads the core.
     ab_events
     AB_DISTURBED=0
-    [ "$AB_EVENTS" = "$events" ] || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
+    [ "$AB_EVENTS" = "$1" ] || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
 }
 
 # The guard
@@ -158,10 +203,14 @@ ab_prepare() {
     ab_net_save
 }
 
-# Runs the core until it ends and sets AB_TEXT to the reason.
+# Runs the core until it ends and sets AB_TEXT to the reason. One that does not
+# get its start done is ended.
 ab_core_run() {
-    local job code=
+    local job events code= late=
     rm -f "$RUN/core.exit" "$RUN/started" "$RUN/talks" "$RUN/fatal"
+    ! ab_config_talks || : >"$RUN/talks"
+    ab_events
+    events=$AB_EVENTS
     {
         PATH="$RUN/bin:$PATH" DISABLE_NFTABLES=1 sh -c '
             echo $$ >"$RUN/core"
@@ -169,14 +218,20 @@ ab_core_run() {
         echo $? >"$RUN/core.exit"
     } 2>&1 | ab_logger "$AB_ACTIVE" &
     job=$!
-    if ab_settle; then
+    if ab_settle "$AB_START_LIMIT"; then
+        ab_hooks_note "$events"
         ab_phase_set running
         AB_TRY=0
         [ "$AB_DISTURBED" = 0 ] || ab_recheck_later
+    elif [ ! -f "$RUN/core.exit" ]; then
+        late="核心启动了 3 分钟还没完成"
+        ab_log warn "$late，正在结束它"
+        ab_end 12 $(ab_cores)
     fi
     wait "$job"
     ab_uptime
-    if [ -s "$RUN/fatal" ]; then read -r AB_TEXT <"$RUN/fatal"
+    if [ -n "$late" ]; then AB_TEXT=$late
+    elif [ -s "$RUN/fatal" ]; then read -r AB_TEXT <"$RUN/fatal"
     else
         read -r code <"$RUN/core.exit"
         AB_TEXT="核心退出，代码 $code"
@@ -217,7 +272,7 @@ ab_guard_run() {
         ab_core_run
         ab_rules_clear
         ab_net_restore
-        case $AB_TEXT in "read config"*|"decode config"*|"create service"*) ab_give_up config "$AB_TEXT"; return;; esac
+        case $AB_TEXT in "read config"*|"decode config"*|"create service"*|*" is deprecated in sing-box "*) ab_give_up config "$AB_TEXT"; return;; esac
         [ "$AB_TRY" = 0 ] || { ab_give_up try "$AB_TEXT"; return; }
         [ $((AB_UPTIME - AB_BEGAN)) -lt 600 ] || failures=0
         failures=$((failures + 1))
@@ -250,11 +305,12 @@ ab_start() {
     done
 }
 
-# True once the core runs. Fails, with AB_REASON and AB_TEXT, when the first
-# attempt failed.
+# Waits for the guard's word about the first attempt: true when the core runs,
+# otherwise AB_REASON and AB_TEXT tell why not. The guard's patience is limited,
+# so the number of tries here only has to be larger than that.
 ab_started() {
     local tries=0
-    while [ "$tries" -lt 600 ]; do
+    while [ "$tries" -lt 2000 ]; do
         usleep 200000
         ab_phase
         case $AB_PHASE in running) return 0;; starting|waiting) ;; *) return 1;; esac
@@ -292,13 +348,20 @@ ab_end() {
     kill -KILL "$@" 2>/dev/null
 }
 
+# Ends the page's download of a new core, which holds no lock.
+ab_download_end() {
+    ab_end 2 $(ab_processes "$KSROOT/scripts/airbox_api") $(ab_processes "$RUN/new.")
+    rm -f "${RUN:?}"/new.*
+}
+
 # Stops the core and puts the network back. It works in every state, and twice.
 ab_stop() {
     ab_phase_set stopping
     cru d airbox
     # A core that the guard is just about to start sees this file and ends.
     : >"$RUN/stop"
-    ! ab_process recheck airbox_service || kill "$AB_PID"
+    # The recheck itself comes here when a reload was no help.
+    ! ab_process recheck airbox_service || [ "$AB_PID" = $$ ] || kill "$AB_PID"
     ! ab_guard || ab_end 2 "$AB_PID"
     # The core removes its rules itself and allows itself 10 seconds for it.
     ab_end 12 $(ab_cores)
@@ -372,17 +435,31 @@ ab_apply() {
 
 # Has a running core install its rules anew when some are missing.
 ab_repair() {
-    local tries=0
+    local tries=0 events
     ab_phase
-    [ "$AB_PHASE" = running ] && ab_core && ab_hooks_lost || return 0
+    [ "$AB_PHASE" = running ] && ab_core || return 0
+    # A core that hides its messages may have counted as started before it had
+    # installed anything.
+    [ -s "$RUN/hooks" ] || { ab_hooks >"$RUN/hooks"; return 0; }
+    ab_hooks_lost || return 0
     while [ "$tries" -lt 3 ]; do
         tries=$((tries + 1))
         ab_log warn "固件重建了防火墙，正在补回规则"
+        ab_events
+        events=$AB_EVENTS
+        ab_queue
         rm -f "$RUN/started"
         kill -HUP "$AB_PID"
-        if ab_settle 20; then ab_hooks_lost || return 0; fi
+        if ab_settle 20 "$AB_BOUND" "$AB_LISTENER"; then
+            # What was noted after an undisturbed start stays the measure.
+            ! grep -qx disturbed "$RUN/hooks" || ab_hooks_note "$events"
+            ab_hooks_lost || return 0
+            AB_LOADING=0
+        fi
         # The guard takes care of a core that has ended.
         ab_core || return 0
+        # Another signal would end a core that is still loading.
+        [ "$AB_LOADING" = 0 ] || break
     done
     ab_log warn "规则补不回来，正在重启核心"
     ab_stop
@@ -395,12 +472,15 @@ ab_watch() {
     ab_phase
     case $AB_PHASE in stopped|gaveup) cru d airbox; return 0;; esac
     if ! ab_guard; then
+        # It writes its last state before it ends.
+        ab_phase
+        [ "$AB_PHASE" != gaveup ] || return 0
         ab_log warn "守护脚本不见了，正在重新启动"
         ab_stop
         ab_start
         return 0
     fi
-    [ "$AB_PHASE" = running ] && ab_core || return 0
+    case $AB_PHASE in starting|running) ab_core || return 0;; *) return 0;; esac
     if ab_queue_stuck; then
         ab_log warn "核心没有响应，正在重启"
         echo "核心没有响应" >"$RUN/fatal"

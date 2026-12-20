@@ -6,7 +6,9 @@
 The mirror is a Cloudflare R2 bucket for routers that cannot reach GitHub. It
 has the cores that the list names and nothing else: new cores first, then the
 list, and only then older cores go. Routers check the signature and the hashes
-themselves, so the mirror does not need their trust.
+themselves, so they take nothing from a mirror that was not published here. An
+older list is published too: with one, a mirror could hide a newer core, or
+offer an older one, which the page marks as such.
 
 The credentials come from R2_ACCOUNT_ID, R2_ACCESS_KEY_ID and
 R2_SECRET_ACCESS_KEY.

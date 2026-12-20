@@ -41,21 +41,23 @@ dbus 里只有两项设置：`airbox_enable`（`1` 为启用）和 `airbox_chann
 
 | 文件 | 内容 |
 | --- | --- |
-| `lock` | 操作锁，用 `flock` 锁描述符 9。会比操作活得久的子进程必须关掉这个描述符 |
+| `lock` | 操作锁，用 `flock` 锁描述符 9。会比操作活得久的子进程必须关掉这个描述符。检查更新和下载核心不占锁，换核心时才占；安装和卸载会结束正在进行的下载 |
 | `phase` | 一行 `状态\|开机后的秒数\|原因\|说明` |
 | `task`、`job` | 页面最近一次操作的结果（一行 JSON）和它的进程号 |
 | `log`、`log.gen` | 日志，每行 `时间戳<TAB>种类<TAB>文本`；超过 256 KiB 时留下最后 128 KiB，并把 `log.gen` 加 1 |
 | `guard`、`core`、`core.exit` | 守护脚本和核心的进程号，核心的退出代码 |
 | `config.json`、`plan` | 核心正在用的配置副本，以及从里面读出的包队列号和策略路由优先级 |
-| `net`、`hooks` | 启动前的内核参数和策略路由；启动后应当一直存在的规则 |
+| `net`、`hooks` | 启动前的内核参数和策略路由；启动后应当一直存在的规则，重新加载以后仍以它为准 |
 | `bin/` | 只给核心用的 `iptables` 和 `ip6tables` 包装 |
-| `index`、`new.core` | 验过签名的核心索引；下载好、等用户确认的核心 |
+| `index`、`new.core`、`kept.core` | 验过签名的核心索引；正在下载的核心；下载好、等用户确认的核心，留 10 分钟 |
 
 ## 运行
 
 状态有 `stopped`、`waiting`、`starting`、`running`、`retrying`、`gaveup` 和 `stopping`。`waiting` 的原因是 `wan` 或 `clock`；`gaveup` 的原因是 `config`、`start`、`try`、`conflict`、`kernel`、`no_core` 或 `no_config`。
 
-守护脚本 `airbox_service run` 启动核心并等它退出。它把每次退出都当成故障：先撤掉规则、恢复内核参数，再隔 5、15、60、300 秒重试，连续 5 次失败就停手；运行满 10 分钟后次数清零；配置错误不重试。主动停止核心的一方先结束守护脚本，再结束核心。
+守护脚本 `airbox_service run` 启动核心并等它退出。它把每次退出都当成故障：先撤掉规则、恢复内核参数，再隔 5、15、60、300 秒重试，连续 5 次失败就停手；运行满 10 分钟后次数清零；配置错误不重试。启动了 3 分钟还没完成的核心由它结束，同样算一次失败；等启动结果的操作都以它的判断为准。主动停止核心的一方先结束守护脚本，再结束核心。
+
+核心自己会说启动完成。配置的日志级别藏起这句话时，包队列有了监听者、规则 5 秒没有变化就算完成；没有包队列的，活过 20 秒算完成。
 
 | 入口 | 谁来调用 | 做什么 |
 | --- | --- | --- |
@@ -64,7 +66,9 @@ dbus 里只有两项设置：`airbox_enable`（`1` 为启用）和 `airbox_chann
 | `watch` | 每分钟的 `cru` 任务 `airbox` | 重新拉起消失的守护脚本，替换不响应的核心，补回缺失的规则 |
 | `stop`、`restart` | 安装器和命令行 | 停止；重新启动 |
 
-规则不全时向核心发 `SIGHUP`，让它重新加载。核心在重新加载途中再收到一次信号会直接退出，所以要等它加载完才会发下一次；三次补不上就重启核心。
+规则不全时向核心发 `SIGHUP`，让它重新加载。核心在重新加载途中再收到一次信号会直接退出，所以它一有反应就不再发，等它加载完。有反应是指包队列消失了，或者监听队列的套接字换了一个：加载得快时，队列只消失几十毫秒，不一定看得到。三次补不上，或者 2 分钟还没加载完，就重启核心。
+
+核心在 mangle 表里的跳转排在最后一条恢复连接标记的规则后面，由 iptables 包装负责。Tailscale 会把连接标记的第 16 到 23 位恢复到包上，而 AiProtection 的流编号也写在连接标记里，编号过了 8192 就用到这几位。核心的规则排在前面时，它给包做的标记会被改掉，走代理的 UDP 从第二个包起就直接发往外网。
 
 清理只动 `sing-box-` 开头的链、指向它们的跳转，以及优先级属于核心、启动前还不存在的策略路由和它们指向的路由表。有名字的路由表和其他规则也在用的路由表不清空。固件先清掉策略路由、核心随后才退出时，核心那张随机编号的路由表已经没有规则指着，所以编号大于 65535、没有规则指向的 `local` 路由表也一并清掉。
 
@@ -93,6 +97,8 @@ dbus 里只有两项设置：`airbox_enable`（`1` 为启用）和 `airbox_chann
 
 成功时回复 `{"ok":true,…}`，失败时回复 `{"ok":false,"error":"<代码>"}`。代码有 `bad_request`、`bad_name`、`exists`、`not_found`、`in_use`、`too_big`、`too_many`、`no_space`、`no_upload` 和 `busy`；`busy` 表示页面的另一个操作还没结束。
 
+`poll` 和别的动作可以同时进行，它读到的可能是动作开始之前的状态。页面在等 `poll` 的答案时，如果收到了某个动作的答案，就不采用这份 `poll`，马上再查一次。
+
 耗时的操作先回复 `{"ok":true,"task":"<号>"}`，结果从 `poll` 的 `task` 里取：
 
 | 字段 | 含义 |
@@ -103,7 +109,7 @@ dbus 里只有两项设置：`airbox_enable`（`1` 为启用）和 `airbox_chann
 | `row`、`column` | 原话里给出的位置 |
 | `saved` | `save` 是否写进了文件。不在使用的配置即使没通过检查也会保存，这时 `state` 是 `ok`，`message` 是检查的结果 |
 | `relation` | `same`、`newer`、`older`、`different` 或 `none` |
-| `error` | 失败在哪一步：`check_failed` 是检查没通过，`start_failed` 是没能启动。更换核心时还有：`offline`、`bad_signature`、`none`、`no_space`、`no_memory`、`cannot_run`、`rejected`。`no_space` 和 `no_memory` 的 `message` 是还差多少 KiB |
+| `error` | 失败在哪一步：`check_failed` 是检查没通过，`start_failed` 是没能启动。`busy` 是等了 90 秒还没轮到。更换核心时还有：`offline`、`bad_signature`、`none`、`no_space`、`no_memory`、`cannot_run`、`rejected`。`no_space` 和 `no_memory` 的 `message` 是还差多少 KiB |
 
 `poll` 的回复：
 
@@ -131,6 +137,7 @@ signature <base64>
 ```
 
 - 签名是 ECDSA P-256 加 SHA-256，公钥是 [plugin/release.pem](plugin/release.pem)，由固件自带的 `openssl` 校验。
-- 索引在 `core-feed/index.txt`，核心在 `core-v<编号>/airbox-core_<编号>_<版本>_<架构>`。先从 GitHub Release 下载，失败再用镜像 `https://sbcore.thetapilla.xyz/`，两边路径相同。每个来源先走 IPv4，连不上再走 IPv6：有的线路会掐断 IPv6 上的 HTTPS，而 curl 不会自己换。
+- 索引没有有效期，以前发布过的索引签名仍然有效。所以镜像出问题时，最多是看不到新版本，或者拿到一个旧版本，页面会标明它比现在的旧；没有发布过的核心不会被采用。
+- 索引在 `core-feed/index.txt`，核心在 `core-v<编号>/airbox-core_<编号>_<版本>_<架构>`。先从 GitHub Release 下载，失败再用镜像 `https://sbcore.thetapilla.xyz/`，两边路径相同。每个来源先走 IPv4，连不上再走 IPv6：有的线路会掐断 IPv6 上的 HTTPS，而 curl 不会自己换。下载太慢或者超过 15 分钟就放弃。
 - 每个核心 Release 里也有一份 `index.txt`，只列出它自己的核心，通道全部留空。打包时用它核对下载的预装核心。
-- 新核心先下载到内存，核对大小和哈希，确认能运行，再用它检查现在的配置，然后才替换。存储放得下两份时，旧核心留在原处直到新核心启动成功；放不下时留在内存里。
+- 新核心先下载到内存，核对大小和哈希，确认能运行，再用它检查现在的配置，然后才替换。存储放得下两份时，旧核心留在原处直到新核心启动成功；放不下时留在内存里，换的几秒里断电会丢失核心。核心文件不在时，`core/info` 不算数，页面显示没有安装，可以重新下载。

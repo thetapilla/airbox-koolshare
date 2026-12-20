@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import resource
 import sys
 import time
 
@@ -26,9 +27,13 @@ def install(path, *args, **kwargs):
 
 
 def record(*call):
+    # A limit for the files that a command writes is not meant for this one.
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limits[1], limits[1]))
     with open(f"{DIR}/calls.jsonl", "a") as log:
         fcntl.flock(log, fcntl.LOCK_EX)
         log.write(json.dumps(call) + "\n")
+    resource.setrlimit(resource.RLIMIT_FSIZE, limits)
 
 
 class State:
@@ -93,6 +98,10 @@ def cru(args):
 def curl(args):
     # The reply to the software center. Anything else is a download.
     if "/_resp/" not in args[-1]:
+        if "AIRBOX_OLD_CURL" in os.environ:
+            # Before version 8.4 it does not look at the size of what arrives.
+            at = args.index("--max-filesize")
+            args = args[:at] + args[at + 2:]
         os.execv("/usr/bin/curl", ["curl", *args])
     body = sys.stdin.buffer.read().decode()
     with State("replies") as replies:
@@ -148,7 +157,12 @@ def iptables(args):
         elif command == "-A":
             chains[chain].append(rule)
         elif command == "-I":
-            chains[chain].insert(0, rule)
+            place = 1
+            if args[2].isdigit():
+                place, rule = int(args[2]), " ".join(args[3:])
+                if place > len(chains[chain]) + 1:
+                    return fail(1, "Index of insertion too big.")
+            chains[chain].insert(place - 1, rule)
         elif command == "-D":
             if rule not in chains[chain]:
                 return fail(1, "Bad rule (does a matching rule exist in that chain?).")

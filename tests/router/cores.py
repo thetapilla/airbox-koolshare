@@ -18,7 +18,9 @@ class Source:
     """GitHub and its mirror: one server with two folders of files."""
 
     def __init__(self, test):
-        self.files, self.asked, self.broken = {}, [], {}
+        # HELD is an event that a core waits for halfway through its download, WAITING counts those that do,
+        # and SENT the bytes of an answer without an end.
+        self.files, self.asked, self.broken, self.held, self.waiting, self.sent = {}, [], {}, None, 0, 0
         source = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -29,12 +31,22 @@ class Source:
                 if source.broken.get(place) == "missing" or data is None:
                     return self.send_error(404)
                 self.send_response(200)
+                if source.broken.get(place) == "endless":
+                    self.end_headers()
+                    with contextlib.suppress(OSError):
+                        while source.sent < 64 << 20:
+                            source.sent += self.wfile.write(b"#" * 65536)
+                    return None
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                if source.broken.get(place) == "half" and "airbox-core_" in self.path:
-                    data = data[:len(data) // 2]
+                half = len(data) // 2 if "airbox-core_" in self.path else len(data)
                 with contextlib.suppress(OSError):
-                    self.wfile.write(data)
+                    self.wfile.write(data[:half])
+                    if source.held and half < len(data):
+                        source.waiting += 1
+                        source.held.wait(60)
+                    if source.broken.get(place) != "half":
+                        self.wfile.write(data[half:])
                 self.close_connection = True
 
             def log_message(self, *_):
@@ -81,11 +93,15 @@ class CoreSource(Router):
         self.env.update(AIRBOX_GITHUB=self.source.url("github"), AIRBOX_MIRROR=self.source.url("mirror"))
         self.key = self.dir / "key"
         subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", self.key], check=True)
-        subprocess.run(["openssl", "ec", "-in", self.key, "-pubout", "-out", self.root / "airbox/release.pem"], check=True, stderr=subprocess.DEVNULL)
+        self.trust()
         self.installed = self.root / "airbox/core/sing-box"
         self.offers = {}
         self.machine("aarch64")
         self.have(BETA, "lite", "arm64")
+
+    def trust(self):
+        """Let the plugin accept what this test signs."""
+        subprocess.run(["openssl", "ec", "-in", self.key, "-pubout", "-out", self.root / "airbox/release.pem"], check=True, stderr=subprocess.DEVNULL)
 
     def machine(self, name):
         (self.bin / "uname").write_text(f"#!/opt/busybox/ash\necho {name}\n")
@@ -135,7 +151,7 @@ class CoreSource(Router):
 
     def update(self, *args, code=0):
         """Replace the core, and return what was printed."""
-        result = self.run_sh('ab_lock_wait 60 && ab_update "$@"', *args)
+        result = self.run_sh('ab_update "$@"', *args)
         self.assertEqual((result.returncode, result.stderr), (code, ""), result.stdout)
         return result.stdout.rstrip("\n")
 
@@ -146,6 +162,12 @@ class CoreSource(Router):
         # Nothing of the old or an unfinished core takes up storage.
         self.assertEqual({path.name for path in self.installed.parent.iterdir()}, {"sing-box", "info"})
         return " ".join(words[1:4])
+
+    def halfway(self):
+        """Hold the next downloads of a core halfway. Returns a function that waits until one is there."""
+        self.source.held, self.source.waiting = threading.Event(), 0
+        self.addCleanup(self.source.held.set)
+        return lambda: self.until(lambda: self.source.waiting and (self.run_dir / "new.core").exists(), "half of a core")
 
     def running(self, *plans):
         self.store("core", {"plans": list(plans)})

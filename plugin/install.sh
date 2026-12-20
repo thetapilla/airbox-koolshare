@@ -103,10 +103,12 @@ prepare() {
         chmod 755 "$STAGE/new/airbox/core/sing-box" || fail "写不进 $KSROOT"
     fi
     # What an older version had and this one has not.
+    : >"$STAGE/retired"
     for path in "$KSROOT"/scripts/airbox_* "$KSROOT"/init.d/?98airbox.sh "$KSROOT"/res/airbox.*; do
         path=${path#"$KSROOT/"}
-        [ ! -f "$KSROOT/$path" ] || grep -qxF "$path" "$STAGE/files" || echo "$path" >>"$STAGE/files"
+        [ ! -f "$KSROOT/$path" ] || grep -qxF "$path" "$STAGE/files" || echo "$path" >>"$STAGE/retired"
     done
+    cat "$STAGE/retired" >>"$STAGE/files" || fail "写不进 $KSROOT"
     { dbus list airbox_ && dbus list "$KEYS"; } >"$STAGE/dbus" || fail "读不到软件中心的设置"
 }
 
@@ -135,14 +137,15 @@ register() {
     done
 }
 
-# Puts everything back.
+# Puts everything back. A file that is neither in STAGE/old nor in STAGE/new came
+# with the package, or it is an old one whose turn had not come.
 undo() {
     local path line settings name value whole=1
     [ "$changed" = 1 ] || return 0
     [ "$was" = stopped ] || ab_stop
     while read -r path; do
         if [ -e "$STAGE/old/$path" ]; then mv -f "$STAGE/old/$path" "${KSROOT:?}/${path:?}" || whole=0
-        elif [ ! -e "$STAGE/new/$path" ]; then rm -f "${KSROOT:?}/${path:?}"
+        elif [ ! -e "$STAGE/new/$path" ] && ! grep -qxF "$path" "$STAGE/retired"; then rm -f "${KSROOT:?}/${path:?}"
         fi
     done <"$STAGE/files"
     [ ! -f "$STAGE/folders" ] || sort -r "$STAGE/folders" | while read -r path; do rmdir "${KSROOT:?}/${path:?}" 2>/dev/null; done
@@ -194,6 +197,8 @@ prepare
 ab_phase
 was=$AB_PHASE
 case $was in stopped) ;; *) echo "正在停止核心…"; changed=1; ab_stop;; esac
+# The page's download of a new core holds no lock, and would go on with the old scripts.
+ab_download_end
 replace
 register
 if [ "$was" != stopped ]; then

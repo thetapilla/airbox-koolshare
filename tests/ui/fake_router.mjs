@@ -11,7 +11,8 @@ const now = () => Math.floor(Date.now() / 1000);
 
 export class Router {
   constructor() {
-    this.requests = []; this.uploads = new Map(); this.lent = new Map(); this.skin = 'ASUSWRT'; this.pause = 120;
+    // LATE milliseconds lie between what a poll reads and its answer.
+    this.requests = []; this.uploads = new Map(); this.lent = new Map(); this.skin = 'ASUSWRT'; this.pause = 120; this.late = 0;
     this.reset();
     this.server = createServer((request, response) => this.serve(request, response));
   }
@@ -128,8 +129,9 @@ export class Router {
     if (path === '/_api/') {
       const { id, method, params } = JSON.parse(body); this.id = String(id);
       this.requests.push({ time: Date.now(), method, params });
-      const result = await this.answer(params);
-      return send(JSON.stringify({ result: JSON.stringify(typeof result === 'string' ? { ok: false, error: result } : { ok: true, ...result }) }), 'application/json');
+      const result = await this.answer(params), text = JSON.stringify(typeof result === 'string' ? { ok: false, error: result } : { ok: true, ...result });
+      if (params[0] === 'poll' && this.late) await sleep(this.late);
+      return send(JSON.stringify({ result: text }), 'application/json');
     }
     if (path === '/_upload') {
       const text = body.toString(), name = /filename="([^"]+)"/.exec(text)[1], start = text.indexOf('\r\n\r\n') + 4;

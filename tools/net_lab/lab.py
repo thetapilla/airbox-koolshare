@@ -71,8 +71,11 @@ def expect(what, found, wanted):
 # What runs in the peers' namespaces, as "lab.py serve ..." and so on. See HELPERS.
 
 class Who(http.server.BaseHTTPRequestHandler):
+    def body(self):
+        return f"peer={self.client_address[0]}".encode()
+
     def do_GET(self):
-        body = f"peer={self.client_address[0]}".encode()
+        body = self.body()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -82,6 +85,17 @@ class Who(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Rules(Who):
+    """A rule set with the listed sites. It comes as many seconds after the request as the file "delay" says."""
+    def body(self):
+        time.sleep(float((WORK / "delay").read_text()))
+        return json.dumps({"version": 3, "rules": [{"domain_suffix": ["example.org"]}]}).encode()
+
+
+def rules(port):
+    socketserver.ThreadingTCPServer((PROXY, int(port)), Rules).serve_forever()
+
+
 def serve(port, *addresses):
     """Tell every HTTP and UDP client which address it comes from."""
     def udp(address):
@@ -89,7 +103,9 @@ def serve(port, *addresses):
         server.bind((address, int(port)))
         while True:
             _, peer = server.recvfrom(2048)
-            server.sendto(f"peer={peer[0]}".encode(), peer)
+            # A packet that left the router with an address of the LAN cannot be answered.
+            with contextlib.suppress(OSError):
+                server.sendto(f"peer={peer[0]}".encode(), peer)
     for address in addresses:
         threading.Thread(target=udp, args=(address,), daemon=True).start()
     # http.server's own class looks its name up first, which takes long without a DNS server.
@@ -125,7 +141,13 @@ def restore(table, rules):
     sh(f"{IPTABLES}/iptables-restore", text=text)
 
 
-def firewall(dpi=False, hook=False):
+def tailscale():
+    """The rule that tailscaled puts first whenever it starts: the bits of a connection's mark that it takes for its own go to the packet."""
+    rule = "PREROUTING {} -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
+    sh(f"{IPTABLES}/iptables -t mangle -D {rule.format('')} 2>/dev/null; {IPTABLES}/iptables -t mangle -I {rule.format(1)}")
+
+
+def firewall(dpi=0, hook=False):
     """Rebuild the firewall as the firmware does: all of a table at once, and the plugins' hook before the last two."""
     sh("for d in /proc/sys/net/ipv4/conf/*; do case ${d##*/} in all) echo -1;; *) echo 1;; esac >$d/rp_filter; done")
     restore("nat", [":VSERVER - [0:0]", f"-A PREROUTING -d {WAN_IP}/32 -j VSERVER",
@@ -136,8 +158,8 @@ def firewall(dpi=False, hook=False):
         sh("/koolshare/init.d/N98airbox.sh start_nat")
         expect("the firewall hook returns at once", time.monotonic() - began, lambda seconds: seconds < 1)
         time.sleep(1)
-    # AiProtection's engine keeps an index in all but three bits of the connection mark of forwarded traffic.
-    restore("mangle", ["-A FORWARD -j CONNMARK --set-xmark 0x1658/0xfffffff8"] if dpi else [])
+    # AiProtection's engine keeps a number for the flow in all but three bits of the connection mark of forwarded traffic.
+    restore("mangle", [f"-A FORWARD -j CONNMARK --set-xmark {dpi << 3:#x}/0xfffffff8"] if dpi else [])
     restore("filter", ["-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A INPUT -i br0 -j ACCEPT", "-A INPUT -i lo -j ACCEPT",
                        "-A INPUT -i br1 -p udp -m udp --dport 53 -j ACCEPT", "-A INPUT -j DROP",
                        "-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A FORWARD -i br0 -j ACCEPT",
@@ -158,6 +180,13 @@ def config(marks=True, install=True, **extra):
         for name in ("input", "output", "reset"):
             del value["inbounds"][0][f"auto_redirect_{name}_mark"]
     value["inbounds"] += extra.get("inbounds", [])
+    value["route"]["rule_set"] += extra.get("rule_sets", [])
+    if "remote" in extra:
+        value["route"]["rule_set"][0] = {"type": "remote", "tag": "proxy-domains", "format": "source", "url": extra["remote"]}
+        value["http_clients"], value["route"]["default_http_client"] = [{"tag": "http"}], "http"
+        # Without the cache file it is fetched again with every start.
+        del value["experimental"]
+        value["log"]["level"] = extra["level"]
     if not install:
         return json.dumps(value, indent=1)
     folder = ROOT / "configs/airbox"
@@ -166,7 +195,7 @@ def config(marks=True, install=True, **extra):
     (folder / ".active").write_text("example.jsonc\n")
 
 
-def build(dpi=False, plugin=True):
+def build(dpi=0, plugin=True):
     WORK.mkdir()
     for path in ("/proc/sys",):
         subprocess.run(["mount", "-o", "remount,rw", path], check=True)
@@ -287,18 +316,32 @@ def jumps():
     return lines
 
 
+def processes():
+    """What runs of the plugin, its core and its scripts. There is no ps in the lab."""
+    lines = []
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        with contextlib.suppress(OSError):
+            lines.append(path.read_bytes().replace(b"\0", b" ").decode(errors="replace").strip())
+    return sorted(line for line in lines if re.search(r"/koolshare/(scripts/airbox_|airbox/core/)", line))
+
+
 def state():
     """Everything in the network that a stopped plugin must leave as it was."""
     found = {f"{tool} {table}": sh(f"{IPTABLES}/{tool} -t {table} -S", check=False) for tool in ("iptables", "ip6tables") for table in ("nat", "mangle", "filter", "raw")}
     for name, command in (("rules", "ip rule"), ("rules6", "ip -6 rule"), ("routes", "ip route show table all | sort"), ("routes6", "ip -6 route show table all | sort"),
-                          ("links", "ls /sys/class/net"), ("processes", "ps axo args | grep '[s]ing-box run' | grep -c koolshare"),
+                          ("links", "ls /sys/class/net"),
                           ("parameters", "grep -H . /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv4/conf/*/rp_filter /proc/sys/net/ipv6/conf/*/{forwarding,accept_ra}")):
-        found[name] = sh(command, check=False)
-    return found
+        found[name] = sh(command)
+    if empty := [name for name, listing in found.items() if "tables" in name and "-P " not in listing]:
+        raise RuntimeError(f"cannot list {empty}")
+    return {**found, "processes": "\n".join(processes())}
 
 
-def same_state(before, what):
+def same_state(before, what, retrying=False):
     after = state()
+    if retrying:
+        # The guard waits for the next attempt. Nothing else may be there.
+        before = {**before, "processes": "/bin/sh /koolshare/scripts/airbox_service run boot"}
     for name in before:
         old, new = before[name].splitlines(), after[name].splitlines()
         changes = [f"-{line}" for line in old if line not in new] + [f"+{line}" for line in new if line not in old]
@@ -306,13 +349,18 @@ def same_state(before, what):
 
 
 def works(what):
-    expect(f"{what}: listed sites take the proxy", (web("www.example.org"), tcp(LISTED), flow(LISTED)), ("proxy", "proxy", (1, "proxy")))
-    expect(f"{what}: others go direct", (web("www.example.net"), tcp(DIRECT), flow(DIRECT)), ("direct", "direct", (1, "direct")))
+    expect(f"{what}: listed sites take the proxy", (web("www.example.org"), tcp(LISTED), flow(LISTED, 5)), ("proxy", "proxy", (5, "proxy")))
+    expect(f"{what}: others go direct", (web("www.example.net"), tcp(DIRECT), flow(DIRECT, 5)), ("direct", "direct", (5, "direct")))
+
+
+def loaded():
+    """Whether the core is done with its rules, as far as its log level lets it say so. A flow that begins before that may lose a packet."""
+    return (RUN / "started").exists() or not (RUN / "talks").exists()
 
 
 def recovers(what, timeout=40):
     began = time.monotonic()
-    until(lambda: phase() == "running" and web("www.example.org") == "proxy" and flow(LISTED) == (1, "proxy"), f"{what}: the proxy to come back", timeout)
+    until(lambda: phase() == "running" and loaded() and web("www.example.org") == "proxy" and flow(LISTED) == (1, "proxy"), f"{what}: the proxy to come back", timeout)
     print(f"      {what}: back after {time.monotonic() - began:.1f} s", flush=True)
     works(what)
 
@@ -352,7 +400,7 @@ def udp_direct():
 
 def dpi():
     """The same with AiProtection's engine, which takes over most bits of the connection marks."""
-    build(dpi=True)
+    build(dpi=715)
     config(marks=False)
     start()
     before = asked()
@@ -363,6 +411,19 @@ def dpi():
     start()
     udp_flows("with the three marks")
     works("with the three marks")
+
+
+def marks():
+    """After some thousand flows AiProtection's numbers reach the bits that Tailscale uses."""
+    build(dpi=11000)
+    tailscale()
+    start()
+    works("started after Tailscale")
+    tailscale()
+    works("Tailscale started again")
+    firewall(dpi=11000, hook=True)
+    tailscale()
+    recovers("a rebuilt firewall")
 
 
 def crash():
@@ -376,7 +437,7 @@ def crash():
     until(lambda: tcp(DIRECT) == "direct", "direct traffic", 10)
     print(f"      direct traffic is back after {time.monotonic() - began:.1f} s", flush=True)
     until(lambda: phase() == "retrying", "the rules to go", 10)
-    same_state(before, "between the attempts")
+    same_state(before, "between the attempts", retrying=True)
     expect("listed sites go direct meanwhile", (tcp(LISTED), phase()), ("direct", "retrying"))
     recovers("after the crash")
 
@@ -432,7 +493,9 @@ def stop():
     before = state()
     start()
     works("running")
-    expect("the state differs while the core runs", state() != before, True)
+    # Each part by name: one that always looks the same would never show what is left.
+    same = {name for name, value in state().items() if value == before[name]}
+    expect("all of this is different while the core runs", same & {"iptables nat", "iptables mangle", "iptables filter", "rules", "routes", "links", "parameters", "processes"}, set())
     service("stop")
     same_state(before, "stopped")
     expect("everything goes direct", (tcp(LISTED), tcp(DIRECT), web("www.example.org")), ("direct", "direct", "direct"))
@@ -452,6 +515,59 @@ def giveup():
     expect("after five attempts", (RUN / "log").read_text().count("FATAL start service"), 5)
     same_state(before, "given up")
     expect("everything goes direct", (tcp(LISTED), tcp(DIRECT)), ("direct", "direct"))
+    # An option from older versions, which only shows at the start.
+    config(rule_sets=[{"type": "remote", "tag": "old", "format": "source", "url": f"http://{PROXY}:8081/rules.json", "download_detour": "direct"}])
+    service("start")
+    until(lambda: "|config|" in (RUN / "phase").read_text(), "the plugin to give up", 60)
+    expect("an outdated option is named", (RUN / "phase").read_text(), lambda text: "`download_detour`" in text and "deprecated" in text)
+    expect("and not tried again", (RUN / "log").read_text().count("this feature, set environment variable"), 1)
+
+
+def slow(level="info"):
+    """A core that waits for a rule set is left alone, at the start and when it reloads. One that waits forever is ended."""
+    build()
+    (WORK / "delay").write_text("22")
+    spawn("wan", sys.executable, __file__, "rules", "8081")
+    config(remote=f"http://{PROXY}:8081/rules.json", level=level)
+    before = state()
+    service("start")
+    until(lambda: phase() == "running", "the first start", 60)
+    if level == "info":
+        expect("it does not count as running before it works", web("www.example.org"), "proxy")
+    until(lambda: web("www.example.org") == "proxy", "the proxy", 30)
+    works("after a slow start")
+    service("watch")
+    whole, first = sorted(jumps()), core()
+    firewall(hook=True)
+    expect("the rebuild took rules along", len(jumps()) < len(whole), True)
+    recovers("after a slow reload", 90)
+    expect("every rule is there, once", sorted(jumps()), whole)
+    expect("it is the same core", core(), first)
+    signals = lambda: (RUN / "log").read_text().count("固件重建了防火墙")
+    expect("it got one signal", signals(), 1)
+    # Without anything to wait for, its queue is back within a blink. One signal does here, too.
+    (WORK / "delay").write_text("0")
+    firewall(hook=True)
+    recovers("after a quick reload", 90)
+    until(lambda: not any("recheck" in line for line in processes()), "the end of the second look", 120)
+    expect("every rule is there, once, again", sorted(jumps()), whole)
+    expect("it is still the same core", core(), first)
+    expect("it got one more signal", signals(), 2)
+    service("stop")
+    same_state(before, "stopped")
+    if level == "info":
+        (WORK / "delay").write_text("1000")
+        ENV["AIRBOX_START_LIMIT"] = "25"
+        service("start")
+        until(lambda: phase() not in ("waiting", "starting"), "the end of its patience", 60)
+        expect("it counts as a failed start", (RUN / "phase").read_text().rstrip("\n").split("|")[::2], ["retrying", "start"])
+        expect("and says why", (RUN / "phase").read_text().rstrip("\n").split("|")[3], "核心启动了 3 分钟还没完成")
+        same_state(before, "after a start without an end", retrying=True)
+
+
+def quiet():
+    """The same when the log level hides what the core says about its start."""
+    slow("warn")
 
 
 # A real package. tools/smoke_install.py runs this one.
@@ -515,9 +631,9 @@ def package(file, model, machine):
     expect("removed: settings as before", json.loads((WORK / "dbus.json").read_text()), dbus_before)
 
 
-HELPERS = {"serve": serve, "packets": packets, "burst": burst}
-SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "crash": crash, "hang": hang, "rebuild": rebuild,
-             "rule_flush": rule_flush, "stop": stop, "giveup": giveup}
+HELPERS = {"serve": serve, "packets": packets, "burst": burst, "rules": rules}
+SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "crash": crash, "hang": hang, "rebuild": rebuild,
+             "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
 
 
 def main():

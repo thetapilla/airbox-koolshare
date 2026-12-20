@@ -262,6 +262,18 @@ class InstallTests(CoreSource):
         self.assertIn("登记不了", self.install(code=1))
         self.assertEqual(self.load("dbus"), self.bare["dbus"])
 
+    def test_undo_keeps_what_was_not_touched_yet(self):
+        # A file that only the old version has is the last one to go.
+        self.install()
+        (self.root / "scripts/airbox_retired.sh").write_text("#!/bin/sh\n")
+        self.failing("mv")
+        before = self.state()
+        for name in ("airbox_api", "airbox_retired.sh"):
+            with self.subTest(f"stopped at {name}"):
+                (self.dir / "fail").write_text(f"{self.root}/scripts/{name}\n")
+                self.assertIn("换不掉", self.install(code=2))
+                self.assertEqual(self.state(), before)
+
     def test_failed_install_is_undone_mv(self):
         self.undone("mv", upgrade=False)
 
@@ -329,6 +341,31 @@ class InstallTests(CoreSource):
         self.assertEqual(state, bare)
         # Only the timer of the lent copy is left, which has nothing to remove any more.
         self.assertEqual([line for line in self.processes() if "sleep" not in line], [])
+
+    def downloading(self):
+        """Install, and stop halfway through the download of another core."""
+        self.install()
+        self.trust()
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        arrived = self.halfway()
+        self.start('exec "$AIRBOX_ROOT/scripts/airbox_api" 5 core_update release lite')
+        arrived()
+        self.assertEqual(len([line for line in self.commands() if line.startswith("curl ")]), 1)
+
+    def test_uninstall_ends_a_download(self):
+        self.downloading()
+        self.uninstall()
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.state(), self.bare)
+
+    def test_upgrade_ends_a_download(self):
+        self.downloading()
+        self.install()
+        self.assertEqual(self.commands(), [])
+        self.assertEqual((self.core_info(), self.phase()), (f"{NEW} lite arm64", "stopped"))
+        # Half a core would take up memory.
+        self.assertEqual([path.name for path in self.run_dir.glob("new.*")], [])
 
     def test_uninstall_of_a_damaged_plugin(self):
         self.install()

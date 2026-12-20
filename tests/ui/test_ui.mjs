@@ -34,7 +34,7 @@ const message = name => inRow(name, '.ab-msg');
 const choose = (id, value) => js(`(() => { const e = document.querySelector('#ab-${id}'); e.value = ${JSON.stringify(value)}; e.onchange(); })()`);
 const actions = () => router.requests.map(x => x.params[0]).filter(x => x !== 'poll');
 async function open(configs = {}, running = true) {
-  router.reset(configs); if (running) router.run(); router.requests.length = 0; router.skin = 'ASUSWRT'; router.pause = 120;
+  router.reset(configs); if (running) router.run(); router.requests.length = 0; router.skin = 'ASUSWRT'; router.pause = 120; router.late = 0;
   await b.go(router.url); await until(`!document.querySelector('#ab-st').textContent.includes('读取')`);
 }
 const three = { 'home.json': EXAMPLE, 'travel.json': EXAMPLE.replaceAll('example.com', 'travel.example.com'), 'draft.json': BROKEN };
@@ -130,6 +130,28 @@ const tests = {
     await click(inRow('travel.json', '.ab-slot button'));
     ok('says so with the reason', await until(`${inRow('travel.json', '.ab-sub')}.innerText === '启动失败，已换回 home.json：start service: listen tcp 127.0.0.1:2080: bind: address already in use'`), await text(inRow('travel.json', '.ab-sub')));
     ok('the old one runs', await until(runs) && await using() === 'home.json', await using());
+  },
+  async 'an answer from before the action'() {
+    // A poll reads the state, the action begins, and only then the answer arrives. The action goes on for longer.
+    const during = async (pause, act) => {
+      Object.assign(router, { late: 500, pause }); const polls = () => router.requests.filter(x => x.params[0] === 'poll').length, before = polls();
+      while (polls() === before) await sleep(5);
+      await act();
+    };
+    await open({ 'home.json': EXAMPLE, 'travel.json': EXAMPLE + '// check: initialize outbound[1]: missing server\n' }); await until(runs);
+    await during(1500, () => click(inRow('travel.json', '.ab-slot button')));
+    await sleep(800); same('the switch is still under way', await text(inRow('travel.json', '.ab-slot')), '检查中…');
+    router.late = 0; ok('and its result is shown', await until(`${row('travel.json')}.innerText.includes('missing server')`), await text(row('travel.json')));
+    // A list from before a new name must not cost the text that is being written.
+    await open(three); await until(runs); await click(inRow('travel.json', '[data-a=edit]')); await until(`${inRow('travel.json', 'textarea')}.value.length > 100`);
+    await js(`(() => { const t = ${inRow('travel.json', 'textarea')}; t.value = 'half done'; t.oninput(); })()`);
+    await click(inRow('travel.json', '.ab-name button')); await js(`document.activeElement.select()`); await type('trip');
+    Object.assign(router, { late: 500 }); const before = router.requests.length; await js(`document.dispatchEvent(new Event('visibilitychange'))`);
+    while (!router.requests.slice(before).some(x => x.params[0] === 'poll' && x.params[2] === '1')) await sleep(5);
+    await key('Enter', 13); ok('renamed', await until(`${row('trip.json')}`), await names());
+    await sleep(800); router.late = 0; await until(`document.querySelector('#ab-stx').textContent.startsWith('已运行')`);
+    same('the text is still there', await js(`${inRow('trip.json', 'textarea')}?.value`), 'half done');
+    same('every config once', await names(), 'home.json,trip.json,draft.json');
   },
   async 'renaming'() {
     await open(three);
@@ -336,7 +358,10 @@ const tests = {
 for (const [name, run] of Object.entries(tests)) {
   if (!name.includes(only)) continue;
   current = name; const before = failed, began = Date.now();
+  // A wait without an end has a name, too.
+  const stuck = setTimeout(async () => { console.log(`FAIL ${name}: no end after a minute`); await b.close(); process.exit(1); }, 60000);
   try { await run(); } catch (error) { failed++; console.log(`FAIL ${name}: ${error.message}`); }
+  clearTimeout(stuck);
   // Leaving a page with unsaved text asks, and nothing else does.
   if (b.errors.length) { failed++; console.log(`FAIL ${name}: script errors\n` + b.errors.splice(0).join('\n')); }
   console.log(`${failed === before ? 'ok  ' : 'FAIL'} ${name} (${((Date.now() - began) / 1000).toFixed(1)} s)`);

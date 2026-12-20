@@ -10,36 +10,46 @@ AB_XT=${AIRBOX_XT:-/tmp/.xt}
 [ ! -d "$AB_XT" ] || export XTABLES_LIBDIR=$AB_XT
 
 # Writes the iptables and ip6tables that the core finds first in its PATH. They
-# make up for three differences to the iptables that the core expects:
+# make up for what the core does not expect on these routers:
 # 1. Version 1.4.15 does not know -w.
 # 2. It exits with 4 when another program changed the rules meanwhile.
 # 3. Its listing ends with an error at a target that it has no library for. The
 #    chains come first in a listing, and they are what the core looks for.
+# 4. The core puts its own rules first. A later one that restores the mark of
+#    the connection, as Tailscale's does, adds bits to the mark that the core has
+#    given a packet, and the core's policy rule does not know it any more. With
+#    AiProtection, which numbers its flows in these bits, this is most traffic.
+#    So the core's rules go behind the last one of that kind.
 ab_wrapper() {
     local tool real wait
     mkdir -p "$RUN/bin"
     for tool in iptables ip6tables; do
         real=$(which "$tool") || continue
         "$real" -w -S INPUT >/dev/null 2>&1
-        [ $? = 2 ] && wait='[ "$1" != -w ] || shift' || wait=:
+        [ $? = 2 ] && wait= || wait=-w
         cat >"$RUN/bin/$tool" <<EOT
 #!/bin/sh
 # The core's way to $real. Airbox writes this file at every start.
 [ -d $AB_XT ] && export XTABLES_LIBDIR=$AB_XT || unset XTABLES_LIBDIR
-$wait
+[ "\$1" != -w ] || shift
+if [ "\$1 \$2 \$3 \$4" = '-t mangle -I PREROUTING' ]; then
+    place=\$("\$0" -t mangle -S PREROUTING | awk '/^-A/ { rules++; if (/ -j CONNMARK --restore-mark/) last = rules } END { print last + 1 }')
+    shift 4
+    set -- -t mangle -I PREROUTING "\$place" "\$@"
+fi
 tries=0
 while :; do
     case " \$* " in
         *' -S '*)
             exec 3>&1
-            error=\$($real "\$@" 2>&1 >&3 3>&-)
+            error=\$($real $wait "\$@" 2>&1 >&3 3>&-)
             code=\$?
             case \$error in
                 '') ;;
                 *"Can't find library for "*) exit 0;;
                 *) printf '%s\n' "\$error" >&2;;
             esac;;
-        *) $real "\$@"; code=\$?;;
+        *) $real $wait "\$@"; code=\$?;;
     esac
     [ "\$code" = 4 ] && [ "\$tries" -lt 30 ] || exit "\$code"
     tries=\$((tries + 1))
@@ -218,15 +228,22 @@ ab_hooks_lost() {
 
 # Reads the core's packet queue: AB_BOUND is 1 while the core listens,
 # AB_BACKLOG counts the packets that wait, AB_HANDLED those that it has decided.
+# AB_LISTENER is the number of its socket, which is a new one after every reload.
 ab_queue() {
-    local key value number=100 queue total dropped sequence
-    AB_BOUND=0 AB_BACKLOG=0 AB_HANDLED=0
+    local key value number=100 queue port total dropped sequence protocol owner socket
+    AB_BOUND=0 AB_BACKLOG=0 AB_HANDLED=0 AB_LISTENER=
     [ ! -f "$RUN/plan" ] || while read -r key value; do [ "$key" != auto_redirect_nfqueue ] || number=$value; done <"$RUN/plan"
     [ -r "$PROC/net/netfilter/nfnetlink_queue" ] || return 0
-    while read -r queue _ total _ _ _ dropped sequence _; do
+    while read -r queue port total _ _ _ dropped sequence _; do
         [ "$queue" = "$number" ] || continue
         AB_BOUND=1 AB_BACKLOG=$total AB_HANDLED=$((sequence - total - dropped))
+        break
     done <"$PROC/net/netfilter/nfnetlink_queue"
+    [ "$AB_BOUND" = 1 ] && [ -r "$PROC/net/netlink" ] || return 0
+    # The sockets of the packet filter have the protocol 12.
+    while read -r _ protocol owner _ _ _ _ _ _ socket; do
+        [ "$protocol $owner" != "12 $port" ] || AB_LISTENER=$socket
+    done <"$PROC/net/netlink"
 }
 
 # True when packets pile up and the core has not decided one for 3 seconds. A
