@@ -102,7 +102,7 @@ li.on .ab-mark svg.i { opacity:1; }
 
 /* The editor */
 .ab-edit { padding:0 14px 14px; }
-.ab-code { position:relative; height:372px; min-height:160px; display:grid; grid-template-columns:auto minmax(0,1fr); background:var(--well); border:1px solid var(--line); border-radius:8px; overflow:hidden; resize:vertical; font:12.5px/20px ui-monospace,"SF Mono","Cascadia Mono",Consolas,Menlo,monospace; }
+.ab-code { position:relative; height:372px; min-height:160px; display:grid; grid-template-columns:auto minmax(0,1fr); background:var(--well); border:1px solid var(--line); border-radius:8px; overflow:hidden; resize:vertical; font:12.5px/20px ui-monospace,"SF Mono","Cascadia Mono",Consolas,Menlo,monospace; tab-size:2; }
 .ab-code:focus-within { border-color:var(--accent); }
 .ab-gut { overflow:hidden; text-align:right; color:color-mix(in srgb,var(--muted) 72%,var(--well)); user-select:none; padding:0 10px 0 12px; border-right:1px solid color-mix(in srgb,var(--line) 60%,transparent); }
 .ab-gut div, .ab-paint { padding:10px 0; white-space:pre; will-change:transform; }
@@ -111,7 +111,7 @@ li.on .ab-mark svg.i { opacity:1; }
 .ab-paint { position:absolute; inset:0 auto auto 0; min-width:100%; pointer-events:none; color:var(--text); }
 .ab-paint div { padding:0 14px 0 12px; min-height:20px; }
 .ab-paint .bad { background:color-mix(in srgb,var(--err) 24%,transparent); }
-.ab-pane textarea { position:absolute; inset:0; width:100%; height:100%; padding:10px 14px 10px 12px; border:0; outline:0 !important; resize:none; background:transparent; color:transparent; caret-color:var(--text); font:inherit; white-space:pre; overflow:auto; tab-size:2; }
+.ab-pane textarea { position:absolute; inset:0; width:100%; height:100%; padding:10px 14px 10px 12px; border:0; outline:0 !important; resize:none; background:transparent; color:transparent; caret-color:var(--text); font:inherit; white-space:pre; overflow:auto; }
 .ab-pane textarea::selection { background:color-mix(in srgb,var(--accent) 42%,transparent); }
 .ab .t-k { color:color-mix(in srgb,var(--accent) 78%,#fff); } .ab .t-s { color:#e7d9a8; } .ab .t-n { color:#f7c3ad; } .ab .t-c { color:color-mix(in srgb,var(--muted) 84%,var(--well)); }
 .ab-full { position:absolute; right:12px; top:8px; z-index:2; width:28px !important; height:28px !important; background:var(--well) !important; border-color:var(--line) !important; }
