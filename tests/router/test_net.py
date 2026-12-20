@@ -51,6 +51,31 @@ class NetTests(Router):
         self.assertEqual(self.run_sh('"$RUN/bin/iptables" -w -t nat -A NONE -j RETURN').returncode, 1)
         self.assertEqual(len(self.calls("iptables")), count + 1)
 
+    def test_wrapper_puts_the_marks_of_the_core_behind_those_that_others_restore(self):
+        restore = "-m conntrack --ctstate RELATED,ESTABLISHED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
+        ours = ["-j sing-box-prerouting-prematch", "-p udp -j sing-box-prerouting-mark"]
+
+        def insert(table, chain, tool="iptables"):
+            self.sh("ab_wrapper")
+            # The core inserts from the last one to the first.
+            for rule in reversed(ours):
+                self.sh(f'"$RUN/bin/{tool}" -w -t {table} -I {chain} {rule}')
+            return self.load("net")[tool][table][chain]
+        others = self.load("net")["iptables"]["mangle"]["PREROUTING"]
+        self.assertEqual(insert("mangle", "PREROUTING"), ours + others)
+        for tool in ("iptables", "ip6tables"):
+            with self.subTest(tool):
+                self.change(lambda net: net[tool]["mangle"].update(PREROUTING=["-i br0 -j IMQ --todev 0", restore, *others]))
+                self.assertEqual(insert("mangle", "PREROUTING", tool), ["-i br0 -j IMQ --todev 0", restore, *ours, *others])
+        # While another program changes the rules, the place is looked for again.
+        self.change(lambda net: net["iptables"]["mangle"].update(PREROUTING=[restore, *others]))
+        self.change(lambda net: net.update(codes=[4, 0, 4, 0]))
+        self.sh('"$RUN/bin/iptables" -w -t mangle -I PREROUTING -j sing-box-prerouting-prematch 2>/dev/null')
+        self.assertEqual(self.load("net")["iptables"]["mangle"]["PREROUTING"], [restore, ours[0], *others])
+        # Everywhere else the core stays the first.
+        before = self.load("net")["iptables"]["nat"]["PREROUTING"]
+        self.assertEqual(insert("nat", "PREROUTING"), ours + before)
+
     def test_wrapper_lists_past_a_missing_library(self):
         self.change(lambda net: net.update(missing=["FULLCONENAT"]))
         result = self.wrapped("iptables -w -t nat -S")
@@ -214,6 +239,18 @@ class NetTests(Router):
         sequence = total + handled
         (self.proc / "net/netfilter/nfnetlink_queue").write_text(f"    9   4242     0 2 65531     0     0        7  1\n"
                                                                  f"{number:5}  31337 {total:5} 2 65531     0     0 {sequence:8}  1\n")
+
+    def test_the_listener_of_the_queue_is_told_apart(self):
+        """Its socket is another one after every reload. The same process has others, and other programs have theirs."""
+        self.queue(0, 5)
+        listener = lambda: self.sh('ab_queue; echo "$AB_BOUND/$AB_LISTENER"').strip()
+        self.assertEqual(listener(), "1/")
+        sockets = [(0, 31337, 11), (12, 4242, 22), (12, 31337, 33), (16, 31337, 44), (12, 0, 55)]
+        (self.proc / "net/netlink").write_text("sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n" + "".join(
+            f"000000002dca0dc5 {protocol:<3} {port:<10} 00000000 0        0        0     2        0        {inode:<8}\n" for protocol, port, inode in sockets))
+        self.assertEqual(listener(), "1/33")
+        (self.proc / "net/netfilter/nfnetlink_queue").write_text("")
+        self.assertEqual(listener(), "0/")
 
     def stuck(self, *samples):
         """Whether the queue counts as stuck when it looks like SAMPLES, 3 seconds apart."""

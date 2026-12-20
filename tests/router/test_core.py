@@ -32,10 +32,9 @@ class CoreTests(Router):
     def rules(self):
         return network.jumps(self.load("net"))
 
-    def lose(self, table="nat", tool="iptables"):
-        """Empty a table, as a firewall rebuild does."""
-        with self.state_of("net") as net:
-            net[tool][table] = {chain: [] for chain in net[tool][table] if not chain.startswith("sing-box-")}
+    def level(self, name, config="home.json", **fake):
+        """Give a config a log level. The stand-in for the core says what they hide."""
+        self.config(config, json.dumps({"log": {"level": name}, "inbounds": [{"type": "tun"}], "fake": fake}))
 
     def kernel(self):
         return {str(path): path.read_text() for path in (self.proc / "sys").rglob("*") if path.is_file()}
@@ -91,7 +90,7 @@ class CoreTests(Router):
 
     def test_quiet_configs_count_as_started_too(self):
         # The log level hides "sing-box started": the queue and the rules tell.
-        self.config("home.json", json.dumps({"log": {"level": "warn"}, "inbounds": [{"type": "tun"}], "fake": {}}))
+        self.level("warn")
         self.run_core()
         self.assertIn("iptables nat -A PREROUTING -j sing-box-prerouting", (self.run_dir / "hooks").read_text().splitlines())
         self.service("stop")
@@ -146,6 +145,46 @@ class CoreTests(Router):
         self.until(lambda: self.reason()[1].startswith("create service"), "the second error")
         self.assertEqual((self.phase(), self.reason()[0], self.core_calls("run")), ("gaveup", "config", 2))
 
+    def test_an_outdated_option_is_named(self):
+        # The core's last line only names a switch that the plugin does not have. The line before tells what is wrong.
+        words = "legacy `download_detour` remote rule-set option is deprecated in sing-box 1.14.0 and will be removed in sing-box 1.16.0."
+        self.config("home.json", check="outdated: " + words)
+        result = self.run_sh('ab_check "$CONF/home.json"')
+        self.assertEqual((result.returncode, result.stdout), (1, words + "\n"))
+        # Some options only show at the start. No further attempt would go better.
+        self.config("home.json", fail="outdated: " + words)
+        self.run_core(phase="gaveup")
+        self.assertEqual((self.reason(), self.core_calls("run")), (("config", words), 1))
+
+    def test_a_start_that_never_ends_is_a_failure(self):
+        # A rule set that stops halfway through its download, for example.
+        del self.env["AIRBOX_START_LIMIT"]
+        self.level("info")
+        self.store("core", {"plans": [{"slow": [[100000, 0]]}]})
+        began = float((self.proc / "uptime").read_text().split()[0])
+        self.speed(5)
+        self.assertEqual(self.locked("ab_start try").returncode, 0)
+        self.reach("gaveup")
+        self.assertEqual(self.reason(), ("try", "核心启动了 3 分钟还没完成"))
+        self.assertTrue(180 <= float((self.proc / "uptime").read_text().split()[0]) - began < 280)
+        self.until(lambda: not self.processes(), "the core to end")
+        # Without "try" it is a failure like any other.
+        self.store("core", {"plans": [{"slow": [[100000, 0]]}]})
+        self.service("start")
+        self.until(lambda: self.core_calls("run") == 3 and self.phase() == "running", "the next attempt")
+        self.assertEqual((self.slept(), set(self.rules().values())), (["5"], {1}))
+
+    def test_a_core_that_hangs_halfway_through_its_start_is_replaced(self):
+        # It has installed its rules, so the devices wait for it.
+        self.store("core", {"plans": [{"hang": True}]})
+        self.service("start")
+        self.until(lambda: self.rules(), "the rules")
+        pid = self.pid()
+        (self.proc / "net/netfilter/nfnetlink_queue").write_text(f"  100 {pid:6}   900 2 65531     0     0     1000  1\n")
+        self.service("watch")
+        self.until(lambda: self.core_calls("run") == 2 and self.phase() == "running", "the second start")
+        self.assertFalse(os.path.exists(f"/proc/{pid}/exe"))
+
     def test_guard_that_vanished_is_replaced(self):
         self.run_core()
         guard = int((self.run_dir / "guard").read_text())
@@ -156,6 +195,12 @@ class CoreTests(Router):
         self.assertNotEqual(self.pid(), first)
         self.assertEqual(len([line for line in self.processes() if " run --disable-color" in line]), 1)
         self.assertEqual(set(self.rules().values()), {1})
+
+    def test_guard_that_gives_up_while_the_minute_task_looks(self):
+        # It writes its last state just before its process is gone.
+        self.sh("ab_phase_set retrying start no; ab_guard() { ab_phase_set gaveup start no; return 1; }; ab_watch")
+        self.assertEqual((self.phase(), self.core_calls("run")), ("gaveup", 0))
+        self.assertNotIn("守护脚本不见了", (self.run_dir / "log").read_text() if (self.run_dir / "log").exists() else "")
 
     # Waiting for the router
 
@@ -236,6 +281,14 @@ class CoreTests(Router):
         self.assertEqual((self.active(), self.phase(), self.core_calls("run")), ("home.json", "running", 3))
         self.assertIn("已换回 home.json", (self.run_dir / "log").read_text())
 
+    def test_switch_falls_back_when_the_new_one_never_gets_ready(self):
+        self.run_core()
+        del self.env["AIRBOX_START_LIMIT"]
+        self.level("info", "travel.json", slow=[[100000, 0]])
+        result = self.locked("ab_use travel.json")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "核心启动了 3 分钟还没完成\n", ""))
+        self.assertEqual((self.active(), self.phase(), set(self.rules().values())), ("home.json", "running", {1}))
+
     def test_switch_does_not_go_back_to_one_that_did_not_work(self):
         self.config("home.json", fail="create service: no")
         self.run_core(phase="gaveup")
@@ -277,6 +330,78 @@ class CoreTests(Router):
         self.assertEqual((self.core_calls("SIGHUP"), self.core_calls("run")), (3, 2))
         self.assertEqual(set(self.rules().values()), {1})
         self.assertNotIn("5", self.slept())
+
+    def test_so_it_is_after_a_firewall_event(self):
+        self.run_core({"hup": False})
+        self.lose("nat")
+        self.service("start_nat")
+        self.until(lambda: self.core_calls("run") == 2 and self.phase() == "running", "another core")
+        self.assertEqual((self.core_calls("SIGHUP"), set(self.rules().values())), (3, {1}))
+        self.assertIn("airbox", self.load("cru"))
+
+    def reloads_slowly(self):
+        """A core that takes 40 seconds for a reload gets a single signal, as often as it is needed."""
+        self.run_core({"slow": [[0, 0], [40, 2], [40, 2]]})
+        pid, hooks = self.pid(), (self.run_dir / "hooks").read_text()
+        for times in (1, 2):
+            self.lose("nat")
+            self.service("watch")
+            self.assertEqual((self.core_calls("SIGHUP"), self.core_calls("run"), self.pid()), (times, 1, pid))
+            self.assertEqual((set(self.rules().values()), (self.run_dir / "hooks").read_text()), ({1}, hooks))
+
+    def test_a_slow_reload_is_left_to_finish(self):
+        self.level("info")
+        self.reloads_slowly()
+
+    def test_a_slow_reload_that_says_nothing_is_left_to_finish(self):
+        self.level("warn")
+        self.reloads_slowly()
+
+    def test_a_quick_reload_that_says_nothing_is_noticed(self):
+        # Its queue is back before anybody has looked. Another signal would only cut the connections again.
+        self.level("warn", quick=True)
+        self.run_core()
+        pid = self.pid()
+        for times in (1, 2):
+            self.lose("nat")
+            self.service("watch")
+            self.assertEqual((self.core_calls("SIGHUP"), self.core_calls("run"), self.pid(), set(self.rules().values())), (times, 1, pid, {1}))
+
+    def test_a_reload_that_never_ends_is_followed_by_a_restart(self):
+        self.run_core({"slow": [[0, 0], [100000, 0]]})
+        self.lose("nat")
+        self.service("watch")
+        self.reach("running")
+        self.assertEqual((self.core_calls("SIGHUP"), self.core_calls("run"), set(self.rules().values())), (1, 2, {1}))
+        # It is no failure of the core.
+        self.assertNotIn("5", self.slept())
+
+    def test_a_slow_start_is_not_over_before_the_core_says_so(self):
+        self.level("info")
+        self.store("core", {"plans": [{"slow": [[40, 0]]}]})
+        self.service("start")
+        self.reach("running")
+        self.assertEqual(set(self.rules().values()), {1})
+        # Where its words go elsewhere, nobody waits for them.
+        for log in ({"level": "info", "disabled": True}, {"level": "info", "output": "box.log"}, {"level": "error"}):
+            with self.subTest(log):
+                self.service("stop")
+                self.config("home.json", json.dumps({"log": log, "fake": {}}))
+                self.store("core", {"plans": [{"hang": True}]})
+                self.service("start")
+                self.reach("running")
+
+    def test_rules_that_come_late_are_looked_after_too(self):
+        # Without a word from the core 20 seconds count as started, before it has installed anything.
+        self.level("warn")
+        self.run_core({"slow": [[40, 0]]})
+        self.assertEqual(self.rules(), {})
+        self.sh("sleep 30")
+        self.until(lambda: self.rules(), "the rules")
+        self.service("watch")
+        self.lose("nat")
+        self.service("watch")
+        self.assertEqual((self.core_calls("SIGHUP"), self.core_calls("run"), set(self.rules().values())), (1, 1, {1}))
 
     def test_firewall_event_returns_at_once_and_is_followed_up(self):
         self.run_core()

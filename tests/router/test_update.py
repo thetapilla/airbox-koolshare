@@ -127,6 +127,18 @@ class UpdateTests(CoreSource):
         self.assertEqual(self.fetch(), (1, "offline"))
         self.assertEqual(self.source.asked, ["/mirror/core-feed/index.txt"])
 
+    def test_a_server_that_does_not_stop_sending(self):
+        # An old curl would fill the router's memory with it.
+        self.env["AIRBOX_OLD_CURL"] = "1"
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.source.broken = {"github": "endless"}
+        self.assertEqual(self.fetch(), (0, ""))
+        self.assertEqual(self.update("release", "lite"), "")
+        self.assertEqual(self.current(), f"{STABLE} lite arm64")
+        # What is under way between the two ends counts too.
+        self.assertLess(self.source.sent, 48 << 20)
+
     def test_a_core_must_be_the_one_in_the_index(self):
         self.offer(STABLE)
         self.publish(release=STABLE)
@@ -165,6 +177,16 @@ class UpdateTests(CoreSource):
         self.assertEqual(self.update("beta", "lite"), "")
         self.assertEqual(self.calls("core"), [])
 
+    def test_a_lost_core_can_be_had_again(self):
+        # As after a power cut on a router whose storage has no room for two.
+        self.offer(BETA)
+        self.publish(beta=BETA)
+        self.fetch()
+        self.installed.unlink()
+        self.assertEqual(self.pick("beta").split()[0], "different")
+        self.assertEqual(self.update("beta", "lite"), "")
+        self.assertEqual((self.current(), self.phase()), (f"{BETA} lite arm64", "running"))
+
     # Replacing
 
     def test_running_core_is_replaced(self):
@@ -193,6 +215,42 @@ class UpdateTests(CoreSource):
         self.assertEqual((self.source.asked, self.current()), ([], f"{STABLE} lite arm64"))
         self.assertEqual((self.phase(), self.reason()[0]), ("gaveup", "config"))
         self.assertEqual(network.jumps(self.load("net")), {})
+
+    def test_a_kept_core_goes_away_without_harm(self):
+        self.offer(STABLE, rejects=True)
+        self.publish(release=STABLE)
+        self.fetch()
+        # Its time is over when the test says so.
+        sleep = self.bin / "sleep"
+        sleep.write_text(sleep.read_text().replace('exec /opt/busybox/sleep "$1" 8>&-',
+                                                   '{ exec 8>&-; until [ -f "$AIRBOX_FAKES/over" ]; do /opt/busybox/usleep 10000; done; exit; }'))
+        self.assertEqual(self.update("release", "lite", code=1).splitlines()[0], "rejected")
+        # Meanwhile the user decides for another one.
+        self.offers = {}
+        self.offer("1.15.1-r1")
+        self.publish(release="1.15.1-r1")
+        self.fetch()
+        self.env["AIRBOX_GITHUB"] = "http://127.0.0.1:9"
+        arrived = self.halfway()
+        update = self.start("ab_update release lite")
+        arrived()
+        (self.dir / "over").touch()
+        self.until(lambda: not [line for line in self.commands() if "rm -f" in line], "the end of its time")
+        self.source.held.set()
+        out, err = update.communicate(timeout=60)
+        self.assertEqual((update.returncode, out, err), (0, "", ""))
+        self.assertEqual(self.current(), "1.15.1-r1 lite arm64")
+        self.assertEqual([path.name for path in self.run_dir.glob("*.core")], [])
+
+    def test_a_kept_core_needs_no_second_place_in_memory(self):
+        self.big(rejects=True)
+        self.storage(20000)
+        self.memory((48 << 10) + (9 << 10) + 500)
+        self.assertEqual(self.update("release", "lite", code=1).splitlines()[0], "rejected")
+        # It lies there now.
+        self.memory((48 << 10) + 500)
+        self.assertEqual(self.update("release", "lite", "force"), "")
+        self.assertEqual(self.current(), f"{STABLE} lite arm64")
 
     def test_new_core_that_cannot_start_is_rolled_back(self):
         self.offer(STABLE, fails=True)

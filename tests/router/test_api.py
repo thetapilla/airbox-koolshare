@@ -6,6 +6,7 @@ import signal
 import time
 
 from cores import BETA, STABLE, CoreSource
+import network
 from support import BUSYBOX, main
 
 ODD = '家里 的$(touch x)"配置".json'
@@ -232,6 +233,12 @@ class ApiTests(CoreSource):
         self.assertEqual((task["state"], task["message"]), ("failed", "操作意外中断"))
         self.assertTrue(self.call("rename", wire("travel.json"), wire("trip.json"))["ok"])
 
+    def test_an_action_that_ends_while_the_page_asks(self):
+        # It writes its result just before its process is gone.
+        end = '{"id":"7","kind":"use","state":"ok","message":"","name":"a.json"}'
+        self.sh('AB_TASK=7; ab_task use running "" a.json')
+        self.assertEqual(self.sh(f"ab_job() {{ echo '{end}' >\"$RUN/task\"; return 1; }}; ab_task_get; echo \"$AB_ITEM\"").strip(), end)
+
     def test_errors_have_positions(self):
         self.task("on")
         self.config("draft.json", '{\n  "log": {},\n  "inbounds": [ }\n}')
@@ -294,6 +301,38 @@ class ApiTests(CoreSource):
         task = self.task("core_update", "release", "full")
         self.assertEqual((task["kind"], task["state"], self.current(), self.phase()), ("core_update", "ok", f"{STABLE} full arm64", "running"))
         self.assertEqual(self.task("core_check", "release", "full")["relation"], "same")
+
+    def test_nobody_waits_for_a_download(self):
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.task("on")
+        arrived = self.halfway()
+        number = self.call("core_update", "release", "lite")["task"]
+        arrived()
+        # The rules are looked after meanwhile.
+        self.lose("nat")
+        self.service("watch")
+        self.assertEqual((self.core_calls("SIGHUP"), set(network.jumps(self.load("net")).values())), (1, {1}))
+        # For the page it is still the action under way.
+        self.assertEqual(self.poll()["task"]["stage"], "download")
+        self.assertEqual(self.call("restart"), {"ok": False, "error": "busy"})
+        self.source.held.set()
+        task = self.until(lambda: (task := self.poll()["task"])["state"] != "running" and task, "the update")
+        self.assertEqual((task["id"], task["state"], self.current(), self.phase()), (number, "ok", f"{STABLE} lite arm64", "running"))
+
+    def test_the_core_while_something_else_holds_the_lock(self):
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        other = self.start("ab_lock && echo held && sleep 600")
+        self.assertEqual(other.stdout.readline(), "held\n")
+        self.assertEqual(self.task("core_check", "release", "lite")["relation"], "newer")
+        task = self.task("core_update", "release", "lite")
+        self.assertEqual((task["state"], task["error"], self.current()), ("failed", "busy", f"{BETA} lite arm64"))
+        self.assertEqual([path.name for path in self.run_dir.glob("*.core")], [])
+
+    def test_a_core_that_is_gone_is_not_shown(self):
+        self.installed.unlink()
+        self.assertEqual(self.poll(full="1")["core"]["id"], "")
 
     def test_errors_of_the_core(self):
         self.offer(STABLE, rejects=True)
