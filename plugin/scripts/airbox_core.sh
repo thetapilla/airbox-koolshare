@@ -160,12 +160,16 @@ ab_settle() {
 # Notes in RUN/hooks which rules the core has installed. EVENTS is the number of
 # firewall events before it began. One that came later may have taken rules
 # along. The line for that is never found among the rules, so the next check
-# reloads the core.
+# reloads the core. With "whole" the list also has to have at least what the
+# core always installs: the firmware may have taken rules away before it ran
+# the hook. After a reload the list is what it is.
 ab_hooks_note() {
-    ab_hooks >"$RUN/hooks"
+    # The list from before must not decide which rules belong to the core.
+    ab_hooks /dev/null >"$RUN/hooks.new"
+    mv -f "$RUN/hooks.new" "$RUN/hooks"
     ab_events
     AB_DISTURBED=0
-    [ "$AB_EVENTS" = "$1" ] || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
+    [ "$AB_EVENTS" = "$1" ] && { [ "${2:-}" != whole ] || ab_hooks_whole; } || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
 }
 
 # The guard
@@ -224,7 +228,8 @@ ab_prepare() {
 # get its start done is ended.
 ab_core_run() {
     local job events code= late=
-    rm -f "$RUN/core.exit" "$RUN/started" "$RUN/fatal"
+    # What the last core installed tells nothing about this one.
+    rm -f "$RUN/core.exit" "$RUN/started" "$RUN/fatal" "$RUN/hooks"
     ab_events
     events=$AB_EVENTS
     {
@@ -237,7 +242,7 @@ ab_core_run() {
     } 2>&1 | ab_logger "$AB_ACTIVE" &
     job=$!
     if ab_settle "$AB_START_LIMIT"; then
-        ab_hooks_note "$events"
+        ab_hooks_note "$events" whole
         ab_phase_set running
         AB_BEGAN=$AB_UPTIME
         AB_TRY=0
@@ -285,7 +290,7 @@ ab_guard_run() {
     [ "$1" != boot ] || ab_wait_for_network
     while :; do
         # A guard that was killed leaves the network as it is.
-        [ ! -f "$RUN/net" ] || { ab_rules_clear; ab_net_restore; }
+        [ ! -f "$RUN/net" ] || ab_net_back
         ab_phase_set starting
         if ab_prepare; then ab_core_run
         elif [ -n "$AB_REASON" ]; then
@@ -296,8 +301,7 @@ ab_guard_run() {
             ab_uptime
             AB_BEGAN=$AB_UPTIME
         fi
-        ab_rules_clear
-        ab_net_restore
+        ab_net_back
         case $AB_TEXT in "read config"*|"decode config"*|"create service"*|*" is deprecated in sing-box "*) ab_give_up config "$AB_TEXT"; return;; esac
         [ "$AB_TRY" = 0 ] || { ab_give_up try "$AB_TEXT"; return; }
         [ $((AB_UPTIME - AB_BEGAN)) -lt 600 ] || failures=0
@@ -348,13 +352,15 @@ ab_started() {
 }
 
 # Removes what belongs to one run of the core. The log, the state and the note
-# about the guard stay: the guard clears up too, and still has to tell why.
+# about the guard stay: the guard clears up too, and still has to tell why. So
+# do the notes about the network while rules of the core are left.
 ab_files_clear() {
     local name
     rm -rf "${RUN:?}/bin"
-    for name in backlog config.json core core.exit events fatal hooks plan recheck started stop; do
+    for name in backlog config.json core core.exit events fatal hooks hooks.new recheck started stop; do
         rm -f "${RUN:?}/$name"
     done
+    [ -f "$RUN/net" ] || rm -f "$RUN/plan"
 }
 
 # Ends processes and waits until they are gone. Those that do not react within
@@ -399,7 +405,7 @@ ab_stop() {
     ! ab_guard || ab_end 2 "$AB_PID"
     # The core removes its rules itself and allows itself 10 seconds for it.
     ab_end 12 $(ab_cores)
-    [ ! -f "$RUN/net" ] || { ab_rules_clear; ab_net_restore; }
+    [ ! -f "$RUN/net" ] || ab_net_back
     ab_files_clear
     rm -f "$RUN/guard"
     ab_phase_set stopped

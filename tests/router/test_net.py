@@ -180,7 +180,8 @@ class NetTests(Router):
     def test_rules_that_stay_are_reported(self):
         self.before_start()
         self.install_rules()
-        self.sh('ab_ipt() { case " $* " in *" -S "*) "$@" 2>/dev/null;; esac; }; ab_rules_clear')
+        result = self.run_sh('ab_ipt() { case " $* " in *" -S "*) "$@" 2>/dev/null;; esac; }; ab_rules_clear')
+        self.assertEqual((result.returncode, result.stderr), (1, ""))
         self.assertIn("\tw\t有规则没能撤掉，重启路由器可以清除\n", (self.run_dir / "log").read_text())
 
     def test_every_chain_is_looked_at(self):
@@ -233,7 +234,13 @@ class NetTests(Router):
                 # Two of them, and only one has a number of its own.
                 '{ "inbounds": [{ %s }, { "type": "tun", "auto_route": true, "iproute2_rule_index": 12000 }] }' % tun: usual[:3] + ["rules 12000", "rules 9000"],
                 # Zero means the usual number.
-                '{ "inbounds": [{ %s, "auto_redirect_nfqueue": 0, "iproute2_rule_index": 0 }] }' % tun: usual}.items():
+                '{ "inbounds": [{ %s, "auto_redirect_nfqueue": 0, "iproute2_rule_index": 0 }] }' % tun: usual,
+                # Each tun has numbers of its own, and those of one that does not route say nothing.
+                '{ "inbounds": [{ %s }, { "type": "tun", "auto_route": false, "iproute2_rule_index": 12000, "auto_redirect_nfqueue": 7 }] }' % tun: usual,
+                '{ "inbounds": [{ "type": "tun", "auto_redirect_nfqueue": 7, "auto_route": true }, { %s }] }' % tun: usual,
+                # What lies deeper inside a tun is passed over, and what follows it is the tun's again.
+                '{ "inbounds": [{ "type": "tun", "platform": { "http_proxy": { "enabled": true, "x": [{ "y": {} }] } },\n "auto_route": true, "iproute2_rule_index": 12000 }] }':
+                    ["rules 12000"]}.items():
             with self.subTest(text):
                 self.assertEqual(self.plan(text), wanted)
                 # The same on a single line, where no comment needs the line's end.
@@ -267,6 +274,53 @@ class NetTests(Router):
         # Nor is the packet queue of another program.
         self.queue(90, 10)
         self.assertEqual(self.sh('ab_queue; echo "$AB_BOUND/$AB_BACKLOG"'), "0/0\n")
+
+    def test_clear_leaves_rules_that_others_add_while_the_core_runs(self):
+        # Once the core has started, its rules are known by what they say.
+        self.before_start()
+        self.install_rules()
+        self.sh('ab_hooks >"$RUN/hooks"')
+        others = [[1, "from 192.168.50.7 lookup 400"], [32768, "from all fwmark 0x9 lookup 401"]]
+        self.change(lambda net: (net["rules4"].extend(others), net["routes"].update({"400": ["default dev wgc2"], "401": ["local default dev lo"]})))
+        self.sh("ab_rules_clear")
+        net = self.load("net")
+        self.assertEqual([rule for rule in net["rules4"] if rule in others], others)
+        self.assertEqual({name: net["routes"].get(name) for name in ("400", "401")}, {"400": ["default dev wgc2"], "401": ["local default dev lo"]})
+        self.assertFalse([rule for rule in net["rules4"] if rule in network.policy()])
+
+    def test_rules_that_stay_keep_their_owner(self):
+        # Without the notes of the start, the next run would take what is left for another program's.
+        self.before_start()
+        self.install_rules()
+        fake = self.bin / "ip"
+        result = self.run_sh(f'ip() {{ [ "$3" != del ] || return 2; "{fake}" "$@"; }}; ab_net_back')
+        self.assertEqual((result.returncode, result.stderr), (1, ""))
+        self.assertEqual(sorted(path.name for path in self.run_dir.iterdir() if path.name in ("net", "plan")), ["net", "plan"])
+        self.assertTrue([rule for rule in self.load("net")["rules4"] if rule in network.policy()])
+        self.sh("ab_net_back")
+        self.assertFalse([rule for rule in self.load("net")["rules4"] if rule in network.policy()])
+        self.assertFalse((self.run_dir / "net").exists())
+
+    def test_a_list_of_rules_that_cannot_be_read_flushes_no_table(self):
+        # The firmware has cleared the core's rules, and the list of the others does not come.
+        self.change(lambda net: (net["routes"].update({"70000": ["local default dev lo"]}),
+                                 [net[rules].append([5, "from all fwmark 0x9 lookup 70000"]) for rules in ("rules4", "rules6")]))
+        self.before_start()
+        self.install_rules()
+        self.change(lambda net: [net[rules].remove(rule) for rules in ("rules4", "rules6") for rule in network.policy()])
+        fake = self.bin / "ip"
+        self.sh(f'ip() {{ [ "$2" != rule ] || return 1; "{fake}" "$@"; }}; ab_rules_clear')
+        self.assertIn("70000", self.load("net")["routes"])
+
+    def test_a_run_without_a_redirect_leaves_the_rest_alone(self):
+        # Only auto_redirect makes tables of that kind, and changes these parameters.
+        self.change(lambda net: net["routes"].update({"70000": ["local default dev lo"]}))
+        self.before_start('{ "inbounds": [{ "type": "mixed" }, { "type": "tun", "auto_route": true }] }')
+        self.sysctl("ipv4/conf/br0/rp_filter", "0")
+        self.sysctl("ipv4/ip_forward", "0")
+        self.sh("ab_rules_clear; ab_net_restore")
+        self.assertIn("70000", self.load("net")["routes"])
+        self.assertEqual((self.sysctl("ipv4/conf/br0/rp_filter"), self.sysctl("ipv4/ip_forward")), ("0", "0"))
 
     def test_clear_twice_is_harmless(self):
         self.before_start()

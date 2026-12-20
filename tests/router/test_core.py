@@ -574,6 +574,42 @@ class CoreTests(Router):
         self.until(lambda: self.core_calls("SIGHUP") == 1 and self.phase() == "running", "the second look")
         self.until(lambda: "disturbed" not in (self.run_dir / "hooks").read_text(), "the list of the rules")
 
+    def lost_during_the_start(self, tun, lose, there):
+        """Let the firmware take rules away after the core installed them and before it says that it has started."""
+        self.level("info", tun=tun, slow=[[0, 30]])
+        self.service("start")
+        self.until(there, "the rules")
+        lose()
+        self.reach("running")
+        # Nobody tells the plugin, and the rules come back all the same.
+        self.until(lambda: self.core_calls("SIGHUP") == 1 and "disturbed" not in (self.run_dir / "hooks").read_text(), "the second look")
+        self.until(there, "the rules again")
+        self.assertEqual((self.core_calls("run"), (self.run_dir / "events").exists()), (1, False))
+
+    def test_a_table_lost_during_the_start_is_noticed(self):
+        # At a boot the firmware rebuilds its firewall while the core starts, and runs the hook seconds later.
+        nat = lambda: [jump for jump in self.rules() if jump[1] == "nat"]
+        self.lost_during_the_start(TUN, lambda: self.lose("nat"), nat)
+        self.assertIn("iptables nat -A PREROUTING -j sing-box-prerouting", (self.run_dir / "hooks").read_text().splitlines())
+
+    def test_policy_rules_lost_during_the_start_are_noticed(self):
+        def lose():
+            with self.state_of("net") as net:
+                for family in ("rules4", "rules6"):
+                    net[family] = [rule for rule in net[family] if rule not in network.ROUTE_ONLY]
+        self.lost_during_the_start({"type": "tun", "auto_route": True}, lose,
+                                   lambda: [rule for rule in self.load("net")["rules4"] if rule in network.ROUTE_ONLY] == network.ROUTE_ONLY)
+
+    def test_a_core_that_installs_less_is_reloaded_once_at_most(self):
+        # What it installed after a quiet reload is what it installs.
+        self.level("info", only=["mangle"])
+        self.run_core()
+        self.until(lambda: "disturbed" not in (self.run_dir / "hooks").read_text(), "a list without doubts")
+        for _ in range(3):
+            self.service("watch")
+        self.until(lambda: not [line for line in self.processes() if "airbox_service recheck" in line], "the rechecks")
+        self.assertEqual((self.core_calls("SIGHUP") <= 1, self.core_calls("run")), (True, 1))
+
     def test_firewall_event_during_a_switch(self):
         self.run_core()
         self.config("travel.json", delay=0.5)

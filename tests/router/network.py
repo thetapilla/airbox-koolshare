@@ -24,10 +24,12 @@ def install_routes(net):
         net["rules" + family] += ROUTE_ONLY
 
 
-def install(net, **numbers):
-    """Add the rules to the state "net" of the stand-ins."""
-    for tool, tables in (("iptables", CHAINS), ("ip6tables", {name: CHAINS[name] for name in ("mangle", "filter")})):
-        for table, chains in tables.items():
+def install(net, tables=None, **numbers):
+    """Add the rules to the state "net" of the stand-ins, in all tables or in TABLES."""
+    for tool, found in (("iptables", CHAINS), ("ip6tables", {name: CHAINS[name] for name in ("mangle", "filter")})):
+        for table, chains in found.items():
+            if tables is not None and table not in tables:
+                continue
             for chain in chains:
                 net[tool][table]["sing-box-" + chain] = ["-i lo -j RETURN"]
             net[tool][table]["sing-box-" + chains[0]].append(f"-j sing-box-{chains[-1]}")

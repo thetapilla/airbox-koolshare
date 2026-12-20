@@ -12,6 +12,7 @@ change one run each:
     quick: true               nobody gets to see it without its queue when it reloads
     hang: true                it installs its rules and never gets any further
     hup, term: false          it ignores the signal
+    only: [TABLE, ...]        its auto_redirect installs jumps in these tables only
 A config without a tun installs no rules, and one with auto_route alone only policy rules. At the log level "info" the first words come only after the rule sets,
 which may take their time. Without a level there are more words, and with a higher one, or when the log is off or
 goes to a file, there are none.
@@ -125,7 +126,7 @@ def run(path, rejects, fails):
                 fatal("start service: start inbound/tun[tun-in]: iptables nat table is required")
             queue(pid=os.getpid())
             with State("net") as net:
-                network.install(net, **numbers)
+                network.install(net, tables=plan.get("only"), **numbers)
             for name in os.listdir(f"{PROC}/sys/net/ipv4/conf"):
                 with open(f"{PROC}/sys/net/ipv4/conf/{name}/rp_filter", "w") as out:
                     out.write("0\n")
