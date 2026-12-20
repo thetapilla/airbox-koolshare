@@ -68,8 +68,10 @@ ab_copy_file() {
 
 ab_put() {
     ab_copy_file "$2" "$CONF/.new" || return 1
-    ab_flush "$CONF/.new"
-    mv -f "$CONF/.new" "$CONF/$1"
+    ab_flush "$CONF/.new" && mv -f "$CONF/.new" "$CONF/$1" && return 0
+    rm -f "$CONF/.new"
+    echo no_space
+    return 1
 }
 
 # Prints "size<TAB>time<TAB>name" lines. The names come from the shell, because
@@ -104,6 +106,7 @@ ab_active() {
 ab_active_set() {
     ab_has "$1" || return 1
     { printf '%s\n' "$1" >"$CONF/.active.new" && ab_flush "$CONF/.active.new" && mv -f "$CONF/.active.new" "$CONF/.active"; } 2>/dev/null && return 0
+    rm -f "$CONF/.active.new" 2>/dev/null
     echo no_space
     return 1
 }
@@ -128,11 +131,19 @@ ab_copy() {
 
 ab_save() { ab_has "$1" && ab_fits "$2" && ab_put "$1" "$2"; }
 
+# The config in use has both names until the new one is selected, so that it
+# is found at any moment, also after a power cut. Without hard links on the
+# storage there is a moment without it.
 ab_rename() {
     ab_has "$1" && ab_name_new "$2" || return 1
     [ "$1" != "$2" ] || return 0
     [ ! -e "$CONF/$2" ] || { echo exists; return 1; }
     ab_active
+    if [ "$AB_ACTIVE" = "$1" ] && ln "$CONF/$1" "$CONF/$2" 2>/dev/null; then
+        ab_active_set "$2" || { rm -f "$CONF/$2"; return 1; }
+        rm -f "$CONF/$1"
+        return 0
+    fi
     mv -f "$CONF/$1" "$CONF/$2" || return 1
     [ "$AB_ACTIVE" != "$1" ] || ab_active_set "$2" || { mv -f "$CONF/$2" "$CONF/$1"; return 1; }
 }
