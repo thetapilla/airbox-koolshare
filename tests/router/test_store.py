@@ -1,5 +1,6 @@
 """The config files: plugin/scripts/airbox_store.sh."""
 import os
+from pathlib import Path
 import time
 
 from support import Router, main
@@ -124,8 +125,22 @@ class StoreTests(Router):
         self.assertEqual(sorted(path.name for path in self.conf.iterdir()), [".active", "a.json", "b.json"])
         self.assertEqual(list(self.web.iterdir()), [])
 
+    def test_a_selection_that_cannot_be_stored_changes_nothing(self):
+        # A folder in the way stands for a storage that is full to the last byte.
+        self.conf.mkdir(parents=True)
+        (self.conf / ".active.new").mkdir()
+        self.assertEqual(self.refused('ab_add a.json "$1"', str(self.source)), "no_space")
+        self.assertEqual(self.names(), [])
+        (self.conf / ".active.new").rmdir()
+        self.sh('ab_add a.json "$1"', str(self.source))
+        (self.conf / ".active.new").mkdir()
+        self.assertEqual(self.refused("ab_rename a.json b.json"), "no_space")
+        self.assertEqual((self.names(), self.active()), (["a.json"], "a.json"))
+
     def test_content_reaches_the_storage_before_it_replaces_the_old(self):
         self.sh('ab_add a.json "$1"', str(self.source))
+        # So does the note about the selected one: an empty one would keep the plugin from starting after a power cut.
+        self.assertEqual([Path(call[0]).name for call in self.calls("fsync")], [".new", ".active.new"])
         # Without this, a power cut soon after saving can leave an empty file.
         (self.bin / "fsync").write_text('#!/opt/busybox/ash\ncat "$1" "${1%/*}/a.json" >"$AIRBOX_FAKES/flushed"\n')
         self.source.write_text("{}")

@@ -1,11 +1,14 @@
 """Starting, stopping, switching and recovering: plugin/scripts/airbox_core.sh and airbox_service."""
+import fcntl
 import json
 import os
+from pathlib import Path
 import signal
+import subprocess
 import time
 
 import network
-from support import Router, main
+from support import BUSYBOX, Router, TUN, main
 
 
 class CoreTests(Router):
@@ -32,9 +35,12 @@ class CoreTests(Router):
     def rules(self):
         return network.jumps(self.load("net"))
 
-    def level(self, name, config="home.json", **fake):
+    def level(self, name, config="home.json", tun=TUN, **fake):
         """Give a config a log level. The stand-in for the core says what they hide."""
-        self.config(config, json.dumps({"log": {"level": name}, "inbounds": [{"type": "tun"}], "fake": fake}))
+        self.config(config, json.dumps({"log": {"level": name}, "inbounds": [tun], "fake": fake}))
+
+    def uptime(self):
+        return float((self.proc / "uptime").read_text().split()[0])
 
     def kernel(self):
         return {str(path): path.read_text() for path in (self.proc / "sys").rglob("*") if path.is_file()}
@@ -68,6 +74,78 @@ class CoreTests(Router):
         self.assertFalse(os.path.exists(f"/proc/{pid}/exe"))
         self.assertEqual((self.rules(), self.processes()), ({}, []))
 
+    def test_only_the_running_core_is_ended(self):
+        # Somebody copies its file meanwhile, and the page has it check a config.
+        self.run_core()
+        others = [subprocess.Popen([BUSYBOX / "ash", "-c", "read -r line; :", self.root / "airbox/core/sing-box", *words], stdin=subprocess.PIPE)
+                  for words in ([], ["check", "-c", "home.json"])]
+        try:
+            self.service("stop")
+            self.assertEqual([other.poll() for other in others], [None, None])
+            self.assertEqual(self.sh("ab_cores"), "")
+        finally:
+            for other in others:
+                other.kill()
+                other.communicate()
+
+    def test_nothing_is_ended_for_want_of_a_name(self):
+        # An empty text is part of every command line.
+        self.assertEqual(self.sh('ab_processes ""'), "")
+        # The page's action goes away just when its command line is to be read.
+        self.assertEqual(self.sh("""ab_job() { AB_PID=999999; }; ab_end() { shift; [ $# = 0 ] || echo "ended $*"; }; ab_jobs_end"""), "")
+        self.assertEqual(self.sh("""ab_job() { return 1; }; ab_end() { shift; [ $# = 0 ] || echo "ended $*"; }; ab_jobs_end"""), "")
+
+    def test_a_process_is_gone_when_its_end_is_reported(self):
+        # It takes a moment until a killed process has left its ports and its queue.
+        done = self.sh("""kill() { case $1 in -0) [ "$left" -gt 0 ] && left=$((left - 1));; -KILL) left=3; killed=1;; esac; }
+                          left=1000 killed=0; ab_end 1 4242; echo "$killed $left" """)
+        self.assertEqual(done, "1 0\n")
+
+    def test_a_stop_that_was_cut_off_is_finished(self):
+        # The page's process ended after the guard and before the core.
+        for enabled, phase, runs in (("1", "running", 2), ("0", "stopped", 2)):
+            with self.subTest(enabled=enabled):
+                self.store("dbus", {"airbox_enable": "1"})
+                self.service("start")
+                self.reach("running")
+                pid, guard = self.pid(), int((self.run_dir / "guard").read_text())
+                self.run_sh("ab_lock_wait 1; kill -TERM $(cat $RUN/guard); ab_end() { [ $1 = 2 ] || exit 1; }; ab_stop")
+                self.assertEqual((self.phase(), self.pid()), ("stopping", pid))
+                self.store("dbus", {"airbox_enable": enabled})
+                self.until(lambda: not os.path.exists(f"/proc/{guard}/exe"), "the end of the guard")
+                # The minute task is still there.
+                self.assertIn("airbox", self.load("cru"))
+                self.service("watch")
+                self.reach(phase)
+                self.assertFalse(os.path.exists(f"/proc/{pid}/exe"))
+                self.assertEqual((self.core_calls("run"), set(self.rules().values()), "airbox" in self.load("cru")),
+                                 (runs, {1} if enabled == "1" else set(), enabled == "1"))
+
+    def test_what_is_left_of_the_last_run_does_not_disturb_the_next(self):
+        # The shell that waits for the old core gets no time to write down its end until the new one runs.
+        self.run_core()
+        guard, old = int((self.run_dir / "guard").read_text()), self.pid()
+        waits = int(Path(f"/proc/{old}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        self.assertNotEqual(waits, guard)
+        os.kill(waits, signal.SIGSTOP)
+        self.service("stop")
+        self.service("start")
+        self.reach("running")
+        os.kill(waits, signal.SIGCONT)
+        self.until(lambda: not os.path.exists(f"/proc/{waits}/exe"), "the end of the old shell")
+        self.assertFalse((self.run_dir / "core.exit").exists())
+
+    def test_a_number_that_another_process_has_now_means_nothing(self):
+        # The files with the numbers outlive their processes, and the numbers are used again.
+        (self.dir / "airbox_service").write_text("#!/opt/busybox/ash\nread -r line\n:\n")
+        (self.dir / "airbox_service").chmod(0o755)
+        for word, guard, recheck in (("run", 0, 1), ("recheck", 1, 0), ("watch", 1, 1), ("start", 1, 1)):
+            with self.subTest(word), subprocess.Popen([self.dir / "airbox_service", word], stdin=subprocess.PIPE) as other:
+                self.until(lambda: word in Path(f"/proc/{other.pid}/cmdline").read_text(), "the process")
+                self.sh(f'echo {other.pid} >"$RUN/guard"; echo {other.pid} >"$RUN/recheck"')
+                self.assertEqual((self.run_sh("ab_guard").returncode, self.run_sh("ab_rechecker").returncode), (guard, recheck))
+                other.kill()
+
     def test_switched_off_means_off(self):
         self.store("dbus", {"airbox_enable": "0"})
         self.service("start")
@@ -96,9 +174,41 @@ class CoreTests(Router):
         self.service("stop")
         # Without a tun nothing but the time is left.
         self.config("home.json", json.dumps({"log": {"level": "warn"}, "fake": {}}))
-        began = float((self.proc / "uptime").read_text().split()[0])
+        began = self.uptime()
         self.run_core()
-        self.assertGreaterEqual(float((self.proc / "uptime").read_text().split()[0]) - began, 19)
+        self.assertGreaterEqual(self.uptime() - began, 19)
+
+    def test_a_silent_start_counts_only_with_its_rules(self):
+        # A slow rule set: for 40 seconds there is nothing that could work yet.
+        self.level("warn")
+        self.store("core", {"plans": [{"slow": [[40, 0]]}]})
+        self.service("start")
+        seen = set()
+        self.until(lambda: seen.add((self.phase(), bool(self.rules()))) or self.phase() == "running", "the start")
+        self.assertNotIn(("running", False), seen)
+        self.assertIn("iptables nat -A PREROUTING -j sing-box-prerouting", (self.run_dir / "hooks").read_text().splitlines())
+        # A rebuild right after it is noticed, then.
+        self.lose("nat")
+        self.service("watch")
+        self.assertEqual((self.core_calls("SIGHUP"), self.core_calls("run"), set(self.rules().values())), (1, 1, {1}))
+
+    def test_a_silent_start_that_never_ends_is_a_failure_too(self):
+        del self.env["AIRBOX_START_LIMIT"]
+        self.level("warn", slow=[[100000, 0]])
+        self.speed(25)
+        self.assertEqual(self.locked("ab_start try").returncode, 0)
+        self.reach("gaveup")
+        self.assertEqual(self.reason(), ("try", "核心启动了 3 分钟还没完成"))
+
+    def test_a_core_that_works_without_a_word_is_left_alone(self):
+        # The config should let it tell, but it does not. Its rules stay, so it has started.
+        del self.env["AIRBOX_START_LIMIT"]
+        self.level("info")
+        self.store("core", {"plans": [{"hang": True}]})
+        self.speed(25)
+        self.service("start")
+        self.reach("running")
+        self.assertEqual((self.core_calls("run"), set(self.rules().values())), (1, {1}))
 
     # Failures
 
@@ -132,6 +242,32 @@ class CoreTests(Router):
         self.service("start")
         self.until(lambda: self.core_calls("run") == 5 and self.phase() == "running", "the fifth start")
         self.assertEqual(self.slept(), ["5", "15", "60", "5"])
+
+    def test_only_the_time_that_it_runs_counts(self):
+        # Each start takes two and a half minutes, and each core works for less than eight.
+        self.level("info", slow=[[150, 0]], after=460, exit=1)
+        self.speed(25)
+        self.service("start")
+        self.reach("gaveup")
+        self.assertEqual((self.core_calls("run"), self.slept()), (5, ["5", "15", "60", "300"]))
+
+    def test_a_state_that_cannot_be_read_is_no_reason_to_go_on(self):
+        # Without the policy rules that were there before, the core's could not be told from them later.
+        # The check of the kernel looks at them four times before.
+        self.store("net", {**self.load("net"), "ip_codes": [0, 0, 0, 0, 1]})
+        before = self.load("net")["rules4"]
+        self.run_core()
+        self.assertEqual((self.core_calls("run"), self.slept()), (1, ["5"]))
+        self.assertIn("\tw\t读不到路由器现在的网络设置\n", (self.run_dir / "log").read_text())
+        self.service("stop")
+        self.assertEqual(self.load("net")["rules4"], before)
+
+    def test_a_new_name_while_the_guard_starts_the_core(self):
+        # The guard holds no lock. It finds the old name while the page gives the config a new one.
+        rename = """mv "$CONF/home.json" "$CONF/new.json"; ab_pause() { echo new.json >"$CONF/.active"; }; """
+        self.assertEqual(self.sh(rename + 'ab_prepare; echo "$? $AB_ACTIVE"; cmp "$CONF/new.json" "$RUN/config.json"'), "0 new.json\n")
+        # Nothing is selected, and it stays like that.
+        self.assertEqual(self.sh('rm -f "$CONF/.active"; ab_pause() { :; }; ab_prepare; echo "$? $AB_REASON"'), "1 no_config\n")
 
     def test_config_errors_are_not_retried(self):
         self.config("home.json", '{\n  "log": {},\n  "inbounds": [ }\n}')
@@ -239,6 +375,16 @@ class CoreTests(Router):
         self.reach("running")
         self.assertEqual(self.core_calls("run"), 3)
 
+    def test_switching_off_wins_over_a_wan_event(self):
+        self.sh(":")
+        with open(self.run_dir / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            event = self.start('exec "$AIRBOX_ROOT/scripts/airbox_service" start')
+            self.until(lambda: "1" in self.slept(), "the event to wait for the page's action")
+            self.store("dbus", {"airbox_enable": "0"})
+        self.assertEqual(event.wait(60), 0)
+        self.assertEqual((self.phase(), self.core_calls("run"), self.load("cru")), ("stopped", 0, {}))
+
     def test_other_proxy_blocks_start(self):
         (self.bin / "pidof").write_text(f'#!/opt/busybox/ash\n[ -f {self.dir}/crash ] && [ "$1" = CrashCore ] && echo 77\n')
         (self.bin / "pidof").chmod(0o755)
@@ -273,6 +419,15 @@ class CoreTests(Router):
         self.assertEqual((result.returncode, result.stdout), (1, "initialize outbound[0]: missing server\n"))
         self.assertEqual((self.active(), self.phase(), self.pid()), ("home.json", "running", pid))
 
+    def test_switch_that_cannot_be_stored(self):
+        self.run_core()
+        pid = self.pid()
+        self.config("travel.json")
+        (self.root / "configs/airbox/.active.new").mkdir()
+        result = self.locked("ab_use travel.json")
+        self.assertEqual((result.returncode, result.stdout), (3, "no_space\n"))
+        self.assertEqual((self.active(), self.phase(), self.pid()), ("home.json", "running", pid))
+
     def test_switch_falls_back_when_the_new_one_cannot_start(self):
         self.run_core()
         self.config("travel.json", fail="start service: bind: address already in use")
@@ -305,7 +460,7 @@ class CoreTests(Router):
         result = self.locked('ab_apply home.json "$1"', str(draft))
         self.assertEqual((result.returncode, result.stdout), (1, "no such outbound\n"))
         self.assertEqual((path.read_text(), self.pid()), (before, pid))
-        draft.write_text(json.dumps({"inbounds": [{"type": "tun"}], "note": 1}))
+        draft.write_text(json.dumps({"inbounds": [TUN], "note": 1}))
         self.assertEqual(self.locked('ab_apply home.json "$1"', str(draft)).returncode, 0)
         self.assertEqual((path.read_text(), self.phase()), (draft.read_text(), "running"))
         self.assertNotEqual(self.pid(), pid)
@@ -391,17 +546,16 @@ class CoreTests(Router):
                 self.service("start")
                 self.reach("running")
 
-    def test_rules_that_come_late_are_looked_after_too(self):
-        # Without a word from the core 20 seconds count as started, before it has installed anything.
-        self.level("warn")
-        self.run_core({"slow": [[40, 0]]})
-        self.assertEqual(self.rules(), {})
-        self.sh("sleep 30")
-        self.until(lambda: self.rules(), "the rules")
+    def test_a_slow_reload_without_a_queue_is_left_to_finish(self):
+        # With auto_route alone there are only policy rules. The firmware clears those, too.
+        self.level("warn", tun={"type": "tun", "auto_route": True})
+        self.run_core({"slow": [[0, 0], [22, 1]]})
+        pid = self.pid()
+        with self.state_of("net") as net:
+            net["rules4"] = [rule for rule in net["rules4"] if rule not in network.ROUTE_ONLY]
         self.service("watch")
-        self.lose("nat")
-        self.service("watch")
-        self.assertEqual((self.core_calls("SIGHUP"), self.core_calls("run"), set(self.rules().values())), (1, 1, {1}))
+        self.assertEqual((self.core_calls("SIGHUP"), self.core_calls("run"), self.pid()), (1, 1, pid))
+        self.assertEqual([rule for rule in self.load("net")["rules4"] if rule in network.ROUTE_ONLY], network.ROUTE_ONLY)
 
     def test_firewall_event_returns_at_once_and_is_followed_up(self):
         self.run_core()
@@ -443,6 +597,25 @@ class CoreTests(Router):
         self.assertEqual(self.slept(), ["3", "5"])
         self.assertEqual(set(self.rules().values()), {1})
         self.assertFalse(os.path.exists(f"/proc/{pid}/exe"))
+
+    def test_stuck_core_is_replaced_with_little_traffic(self):
+        self.run_core()
+        queue = self.proc / "net/netfilter/nfnetlink_queue"
+        for number in (1, 2):
+            pid = self.pid()
+            queue.write_text(f"  100 {pid:6}     2 2 65531     0     0       12  1\n")
+            self.service("watch")
+            self.assertEqual((self.core_calls("run"), self.phase()), (number, "running"))
+            self.service("watch")
+            self.until(lambda: self.core_calls("run") == number + 1 and self.phase() == "running", "the next start")
+            self.assertFalse(os.path.exists(f"/proc/{pid}/exe"))
+
+    def test_the_minute_task_stays_while_the_core_runs(self):
+        # The software center's database does not answer for a moment.
+        self.run_core()
+        self.store("dbus", {})
+        self.service("watch")
+        self.assertIn("airbox", self.load("cru"))
 
     def test_core_start_budget(self):
         self.run_core()

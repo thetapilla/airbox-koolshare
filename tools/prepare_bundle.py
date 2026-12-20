@@ -4,7 +4,6 @@
 Cores that tools/core_build.py has built here are used as they are. Others come
 from their release, where a signed list gives their sizes and hashes.
 """
-import hashlib
 import json
 from pathlib import Path
 import urllib.request
@@ -23,7 +22,7 @@ def info(core):
 
 
 def intact(path, core):
-    return path.is_file() and path.stat().st_size == core["size"] and hashlib.sha256(path.read_bytes()).hexdigest() == core["sha256"]
+    return path.is_file() and core_index.fits(core, path.read_bytes())
 
 
 def built(folder):

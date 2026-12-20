@@ -1,18 +1,21 @@
 """The network: plugin/scripts/airbox_net.sh."""
 import copy
 from pathlib import Path
+import time
 
 import network
 from network import JUMPS, REDIRECT_TABLE, TUN_TABLE
 from support import Router, main
 
+EXAMPLE = '{ "inbounds": [{ "type": "tun", "auto_route": true, "auto_redirect": true }] }'
+
 
 class NetTests(Router):
-    def config(self, text="{}"):
+    def config(self, text=EXAMPLE):
         self.sh(":")
         (self.run_dir / "config.json").write_text(text)
 
-    def before_start(self, text="{}"):
+    def before_start(self, text=EXAMPLE):
         self.config(text)
         self.sh("ab_net_plan; ab_net_save")
 
@@ -67,14 +70,31 @@ class NetTests(Router):
             with self.subTest(tool):
                 self.change(lambda net: net[tool]["mangle"].update(PREROUTING=["-i br0 -j IMQ --todev 0", restore, *others]))
                 self.assertEqual(insert("mangle", "PREROUTING", tool), ["-i br0 -j IMQ --todev 0", restore, *ours, *others])
-        # While another program changes the rules, the place is looked for again.
-        self.change(lambda net: net["iptables"]["mangle"].update(PREROUTING=[restore, *others]))
-        self.change(lambda net: net.update(codes=[4, 0, 4, 0]))
+        # While another program changes the rules, the place is looked for again: that may be the very one that restores.
+        self.change(lambda net: net["iptables"]["mangle"].update(PREROUTING=others))
+        table = {**self.load("net")["iptables"]["mangle"], "PREROUTING": [restore, *others]}
+        self.change(lambda net: net.update(codes=[4, 0, 4, 0, 0], later=[2, "iptables", "mangle", table]))
         self.sh('"$RUN/bin/iptables" -w -t mangle -I PREROUTING -j sing-box-prerouting-prematch 2>/dev/null')
         self.assertEqual(self.load("net")["iptables"]["mangle"]["PREROUTING"], [restore, ours[0], *others])
         # Everywhere else the core stays the first.
         before = self.load("net")["iptables"]["nat"]["PREROUTING"]
         self.assertEqual(insert("nat", "PREROUTING"), ours + before)
+
+    def test_wrapper_has_the_core_find_its_mark_among_other_bits(self):
+        # A packet of a flow from before the start comes back from the core with its mark, and passes the rule that restores others first.
+        self.sh("ab_wrapper")
+        ours = "-m mark --mark {} -j CONNMARK --set-xmark {}"
+        kept = [ours.format("0x4/0x5", "0x4/0x7"), "-m mark --mark 0x3/0xffffffff -j RETURN", "-m connmark --mark 0x3/0x7 -j MARK --set-xmark 0x3/0xffffffff"]
+        for tool in ("iptables", "ip6tables"):
+            for chain, rules in {"sing-box-prerouting-prematch": {ours.format("0x3/0xffffffff", "0x3/0x7"): ours.format("0x3/0x7", "0x3/0x7"),
+                                                                  ours.format("0x2023/0xffffffff", "0x2023/0x2027"): ours.format("0x2023/0x2027", "0x2023/0x2027")},
+                                 # The router's own packets pass no such rule.
+                                 "sing-box-output-prematch": {ours.format("0x3/0xffffffff", "0x3/0x7"): ours.format("0x3/0xffffffff", "0x3/0x7")}}.items():
+                with self.subTest(f"{tool} {chain}"):
+                    self.sh(f'"$RUN/bin/{tool}" -w -t mangle -N {chain}')
+                    for rule in (*rules, *kept):
+                        self.sh(f'"$RUN/bin/{tool}" -w -t mangle -A {chain} {rule}')
+                    self.assertEqual(self.load("net")[tool]["mangle"][chain], [*rules.values(), *kept])
 
     def test_wrapper_lists_past_a_missing_library(self):
         self.change(lambda net: net.update(missing=["FULLCONENAT"]))
@@ -135,14 +155,118 @@ class NetTests(Router):
         self.assertNotIn("main", [call[-1] for call in self.calls("ip") if "flush" in call])
         self.assertNotIn(9003, [rule[0] for rule in self.load("net")["rules4"]])
 
+    def test_a_table_that_somebody_uses_by_now_is_not_flushed(self):
+        self.before_start()
+        self.install_rules()
+        self.change(lambda net: ([net[rules].append([5300, f"from all fwmark 0x8 lookup {TUN_TABLE}"]) for rules in ("rules4", "rules6")],
+                                 net["routes"].update({TUN_TABLE: ["default dev tun13"]})))
+        self.sh("ab_rules_clear")
+        self.assertEqual(self.load("net")["routes"][TUN_TABLE], ["default dev tun13"])
+        self.assertIn([5300, f"from all fwmark 0x8 lookup {TUN_TABLE}"], self.load("net")["rules4"])
+        self.assertNotIn(REDIRECT_TABLE, self.load("net")["routes"])
+
+    def test_rules_that_another_program_brings_back_go_again(self):
+        # It had read the table before and writes it back when the jump is already gone.
+        before = self.load("net")["iptables"]["nat"]
+        for calls in (7, 12, 25):
+            with self.subTest(calls):
+                self.before_start()
+                self.install_rules()
+                self.change(lambda net: net.update(later=[calls, "iptables", "nat", copy.deepcopy(net["iptables"]["nat"])]))
+                self.sh("ab_rules_clear")
+                self.assertNotIn("later", self.load("net"))
+                self.assertEqual(self.load("net")["iptables"]["nat"], before)
+
+    def test_rules_that_stay_are_reported(self):
+        self.before_start()
+        self.install_rules()
+        self.sh('ab_ipt() { case " $* " in *" -S "*) "$@" 2>/dev/null;; esac; }; ab_rules_clear')
+        self.assertIn("\tw\t有规则没能撤掉，重启路由器可以清除\n", (self.run_dir / "log").read_text())
+
+    def test_every_chain_is_looked_at(self):
+        # The listing of a table ends at a target without a library, and jumps of the core may come after it.
+        self.before_start()
+        self.install_rules()
+        before = self.load("net")["iptables"]["nat"]["PREROUTING"][1:]
+        self.change(lambda net: (net["iptables"]["nat"]["PREROUTING"].append("-i ppp0 -j FULLCONENAT"), net["iptables"]["nat"].update({"sing-box-output": ["-j RETURN"]}),
+                                 net["iptables"]["nat"]["OUTPUT"].insert(0, "-j sing-box-output"), net.update(missing=["FULLCONENAT"])))
+        self.sh('ab_hooks >"$RUN/hooks"')
+        self.assertIn("iptables nat -A OUTPUT -j sing-box-output", (self.run_dir / "hooks").read_text().splitlines())
+        self.sh("ab_rules_clear")
+        nat = self.load("net")["iptables"]["nat"]
+        self.assertEqual((nat["PREROUTING"], nat["OUTPUT"]), ([*before, "-i ppp0 -j FULLCONENAT"], []))
+        self.assertFalse([chain for chain in nat if chain.startswith("sing-box-")])
+
     def test_clear_uses_the_numbers_in_the_config(self):
         before = self.load("net")["rules4"]
-        self.before_start('{ "inbounds": [{ "type": "tun",\n"iproute2_rule_index" : 12000, "auto_redirect_iproute2_fallback_rule_index":40000,"auto_redirect_nfqueue": 7 }] }')
+        self.before_start('{ "inbounds": [{ "type": "tun", "auto_route": true, "auto_redirect": true,\n"iproute2_rule_index" : 12000, "auto_redirect_iproute2_fallback_rule_index":40000,"auto_redirect_nfqueue": 7 }] }')
         self.install_rules(start=12000, fallback=40000)
         self.sh("ab_rules_clear")
         self.assertEqual(self.load("net")["rules4"], before)
         self.queue(90, 10, number=7)
         self.assertEqual(self.sh('ab_queue; echo "$AB_BACKLOG"'), "90\n")
+
+    def plan(self, text):
+        self.config(text)
+        self.sh("ab_net_plan")
+        return sorted((self.run_dir / "plan").read_text().splitlines())
+
+    def test_the_config_is_read_as_the_core_reads_it(self):
+        tun = '"type": "tun", "auto_route": true, "auto_redirect": true'
+        usual = ["queue 100", "rule 1", "rule 32768", "rules 9000"]
+        self.assertEqual(self.plan(EXAMPLE), usual)
+        for text, wanted in {
+                # Without a tun that installs something there is nothing to look for.
+                '{}': [],
+                '{ "inbounds": [{ "type": "tun", "auto_route": false, "auto_redirect": false }] }': [],
+                '{ "inbounds": [{ "type": "tun", "auto_route": true }] }': ["rules 9000"],
+                # Comments hide, wherever they begin, and a string may look like one.
+                '{ "inbounds": [{ %s\n // , "auto_redirect_nfqueue": 7\n # , "iproute2_rule_index": 8\n }] }' % tun: usual,
+                '{ /* "log": { "level": "warn" }, */ "inbounds": [{ /* a\n "iproute2_rule_index": 8, /* b\n c */ %s }] }' % tun: usual,
+                '{ "u": "https://a.b/*c", "inbounds": [{ %s, "iproute2_rule_index": 12000 /* x */ }], "v": "*/ # //" }' % tun:
+                    ["queue 100", "rule 1", "rule 32768", "rules 12000"],
+                # So may the text of a string. A quote in it does not end it, and a backslash at its end does not hide the quote.
+                '{ "x": "\\"auto_redirect_nfqueue\\": 7", "y": "\\\\", "inbounds": [{ %s }] }' % tun: usual,
+                # A name and its value may be apart.
+                '{ "inbounds": [{ %s, "auto_redirect_nfqueue"\n\n // a\n :\n /* b */ 7\n, "auto_redirect_iproute2_fallback_rule_index":\n40000 }] }' % tun:
+                    ["queue 7", "rule 1", "rule 40000", "rules 9000"],
+                # Two of them, and only one has a number of its own.
+                '{ "inbounds": [{ %s }, { "type": "tun", "auto_route": true, "iproute2_rule_index": 12000 }] }' % tun: usual[:3] + ["rules 12000", "rules 9000"],
+                # Zero means the usual number.
+                '{ "inbounds": [{ %s, "auto_redirect_nfqueue": 0, "iproute2_rule_index": 0 }] }' % tun: usual}.items():
+            with self.subTest(text):
+                self.assertEqual(self.plan(text), wanted)
+                # The same on a single line, where no comment needs the line's end.
+                if "//" not in text and "#" not in text:
+                    self.assertEqual(self.plan(text.replace("\n", " ")), wanted)
+
+    def test_a_config_that_hides_the_start_is_known(self):
+        for text, quiet in {
+                '{}': False, '{ "log": {} }': False, '{ "log": { "level": "info" } }': False, '{ "log": { "level": "trace", "disabled": false } }': False,
+                '{ "log": { "level": "info", "output": "stderr" } }': False, '{ "log": { "level": "info", "output": "" } }': False,
+                '{ "log": { // "level": "info"\n "level":\n "warn" } }': True, '{ "log": { "level": "error" /* "info" */ } }': True,
+                '{ "log": { "level": "info", "disabled": true } }': True, '{ "log": { "output": "box.log" } }': True}.items():
+            with self.subTest(text):
+                self.assertEqual("quiet" in self.plan(text), quiet)
+
+    def test_a_large_config_is_read_quickly(self):
+        # A list of 20,000 names inside the config, as a tool writes it: all on one line.
+        names = ", ".join(f'"name-{number}.example.com"' for number in range(20000))
+        text = '{ "route": { "rules": [{ "domain_suffix": [%s] }] }, %s' % (names, EXAMPLE[1:])
+        began = time.monotonic()
+        self.assertEqual(self.plan(text), ["queue 100", "rule 1", "rule 32768", "rules 9000"])
+        self.assertLess(time.monotonic() - began, 3)
+
+    def test_clear_leaves_what_others_add_meanwhile(self):
+        # Without a tun the core installs nothing, so nothing that appears is its own.
+        self.before_start('{ "inbounds": [{ "type": "mixed" }] }')
+        self.change(lambda net: net["rules4"].extend([[1, "from 192.168.50.7 lookup 400"], [9005, "from all fwmark 0x1 lookup 401"]]))
+        before = self.load("net")
+        self.sh("ab_rules_clear")
+        self.assertEqual({name: self.load("net")[name] for name in ("iptables", "rules4", "routes")}, {name: before[name] for name in ("iptables", "rules4", "routes")})
+        # Nor is the packet queue of another program.
+        self.queue(90, 10)
+        self.assertEqual(self.sh('ab_queue; echo "$AB_BOUND/$AB_BACKLOG"'), "0/0\n")
 
     def test_clear_twice_is_harmless(self):
         self.before_start()
@@ -240,14 +364,18 @@ class NetTests(Router):
         (self.proc / "net/netfilter/nfnetlink_queue").write_text(f"    9   4242     0 2 65531     0     0        7  1\n"
                                                                  f"{number:5}  31337 {total:5} 2 65531     0     0 {sequence:8}  1\n")
 
+    def sockets(self, *sockets):
+        (self.proc / "net/netlink").write_text("sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n" + "".join(
+            f"000000002dca0dc5 {protocol:<3} {port:<10} 00000000 0        0        0     2        0        {inode:<8}\n" for protocol, port, inode in sockets))
+
     def test_the_listener_of_the_queue_is_told_apart(self):
         """Its socket is another one after every reload. The same process has others, and other programs have theirs."""
+        self.config()
+        self.sh("ab_net_plan")
         self.queue(0, 5)
         listener = lambda: self.sh('ab_queue; echo "$AB_BOUND/$AB_LISTENER"').strip()
         self.assertEqual(listener(), "1/")
-        sockets = [(0, 31337, 11), (12, 4242, 22), (12, 31337, 33), (16, 31337, 44), (12, 0, 55)]
-        (self.proc / "net/netlink").write_text("sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n" + "".join(
-            f"000000002dca0dc5 {protocol:<3} {port:<10} 00000000 0        0        0     2        0        {inode:<8}\n" for protocol, port, inode in sockets))
+        self.sockets((0, 31337, 11), (12, 4242, 22), (12, 31337, 33), (16, 31337, 44), (12, 0, 55))
         self.assertEqual(listener(), "1/33")
         (self.proc / "net/netfilter/nfnetlink_queue").write_text("")
         self.assertEqual(listener(), "0/")
@@ -264,6 +392,7 @@ class NetTests(Router):
         self.stand_in.write_text(f'#!/opt/busybox/ash\necho "$1" >>{self.dir}/slept\nexec cat {self.dir}/next >{real}\n')
         self.stand_in.chmod(0o755)
         (self.dir / "slept").write_text("")
+        (self.run_dir / "backlog").unlink(missing_ok=True)
         return self.run_sh("ab_queue_stuck").returncode == 0
 
     def test_stuck_queue(self):
@@ -278,6 +407,27 @@ class NetTests(Router):
         self.assertEqual((self.dir / "slept").read_text(), "")
         (self.proc / "net/netfilter/nfnetlink_queue").unlink()
         self.assertEqual(self.run_sh("ab_queue_stuck").returncode, 1)
+
+    def test_stuck_queue_with_little_traffic(self):
+        """One look a minute, at a queue that never gets long."""
+        self.config()
+        self.sh("ab_net_plan")
+
+        def looks(*samples):
+            (self.run_dir / "backlog").unlink(missing_ok=True)
+            found = []
+            for total, handled, socket in samples:
+                self.queue(total, handled)
+                self.sockets((12, 31337, socket))
+                found.append(self.run_sh("ab_queue_stuck").returncode == 0)
+            return found
+        self.assertEqual(looks((2, 500, 33), (2, 500, 33)), [False, True])
+        # More arrive, and none is decided.
+        self.assertEqual(looks((1, 500, 33), (5, 500, 33)), [False, True])
+        self.assertEqual(looks((1, 500, 33), (1, 501, 33)), [False, False])
+        self.assertEqual(looks((3, 500, 33), (0, 503, 33), (3, 503, 33)), [False] * 3)
+        # After a reload the numbers begin anew.
+        self.assertEqual(looks((1, 0, 33), (1, 0, 44), (1, 0, 44)), [False, False, True])
 
     # The kernel
 

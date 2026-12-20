@@ -5,8 +5,9 @@
 
 A core's release never changes once it is public: it starts as a draft, its
 files are compared, it is published, and the public files are compared again.
-The signed list in the release "core-feed" moves last, so that a router never
-sees a core that cannot be downloaded.
+The signed list in the release "core-feed" moves last, and names a core only
+after its public files were looked at, so that a router never sees a core that
+cannot be downloaded.
 """
 import argparse
 import hashlib
@@ -105,14 +106,33 @@ def same_files(files, get, tag):
             raise SystemExit(f"{tag}: {file.name} differs from the file that was built")
 
 
+def signed(text, key, public):
+    """TEXT with a signature that the plugin accepts."""
+    result = core_index.sign(text, key)
+    core_index.read(result, public)
+    return result
+
+
+def published(github, name, public):
+    """The descriptions of a public core's four files, after a look at the files themselves."""
+    cores = core_index.read(github.fetch(f"core-v{name}/index.txt").decode(), public)[1]
+    for core in cores:
+        if not core_index.fits(core, github.fetch(core_index.path(core))):
+            raise SystemExit(f"{core_index.path(core)} is not the file that its release describes. Delete that release, and the next run makes it again")
+    return cores
+
+
 def release_core(github, version, folder, key, public, target):
     """Make a public release of the four cores of VERSION and return their descriptions."""
     name = core_id(version)
     tag = f"core-v{name}"
     cores = [json.loads((folder / name / edition / arch / "build.json").read_text()) for edition in EDITIONS for arch in ARCHES]
+    # Each was built on a machine of its own, which asked upstream for the version itself.
+    if len({(core["commit"], core["go"]) for core in cores}) != 1:
+        raise SystemExit(f"{tag}: the four cores were not built from the same source. Run the workflow again")
     existing = github.release(tag)
     if existing is not None and not existing["isDraft"]:
-        listed = core_index.read(github.fetch(f"{tag}/index.txt").decode(), public)[1]
+        listed = published(github, name, public)
         if {core_index.path(core): core["sha256"] for core in listed} != {core_index.path(core): core["sha256"] for core in cores}:
             raise SystemExit(f"{tag} is public with other files. Raise the build number in tools/core_recipe.json")
         return listed
@@ -125,12 +145,12 @@ def release_core(github, version, folder, key, public, target):
         for core in cores:
             file = stage / core_index.path(core).split("/")[1]
             file.write_bytes((folder / name / core["edition"] / core["arch"] / "sing-box").read_bytes())
-            if (file.stat().st_size, hashlib.sha256(file.read_bytes()).hexdigest()) != (core["size"], core["sha256"]):
+            if not core_index.fits(core, file.read_bytes()):
                 raise SystemExit(f"{file.name} is not the file that was built")
             files.append(file)
         sums = "".join(f"{core['sha256']}  {file.name}\n" for core, file in sorted(zip(cores, files), key=lambda pair: pair[1].name))
         for extra, text in (("SHA256SUMS", sums), ("build-metadata.json", json.dumps(cores, indent=1) + "\n"),
-                            ("index.txt", core_index.sign(core_index.render(NONE, cores), key))):
+                            ("index.txt", signed(core_index.render(NONE, cores), key, public))):
             (stage / extra).write_text(text)
             files.append(stage / extra)
         github.create(tag, f"core-{name}", notes(version, cores[0]), files, target, draft=True)
@@ -149,7 +169,7 @@ def publish(github, plan, folder, key, public=core_index.PUBLIC_KEY, target="mai
     for version in plan["build"]:
         cores[core_id(version)] = release_core(github, version, folder, key, public, target)
     for name in sorted({name for name in plan["channels"].values() if name} - set(cores)):
-        cores[name] = core_index.read(github.fetch(f"core-v{name}/index.txt").decode(), public)[1]
+        cores[name] = published(github, name, public)
     offered = [core for name, found in cores.items() if name in plan["channels"].values() for core in found]
     text = core_index.render(plan["channels"], offered)
     current = github.fetch("core-feed/index.txt", missing=True)
@@ -157,7 +177,7 @@ def publish(github, plan, folder, key, public=core_index.PUBLIC_KEY, target="mai
         return False
     with tempfile.TemporaryDirectory() as temporary:
         index = Path(temporary) / "index.txt"
-        index.write_text(core_index.sign(text, key))
+        index.write_text(signed(text, key, public))
         if github.release("core-feed") is None:
             github.create("core-feed", "Core feed", FEED_NOTES, [index], target, draft=False)
         else:

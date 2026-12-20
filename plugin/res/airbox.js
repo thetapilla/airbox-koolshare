@@ -72,8 +72,11 @@ const SAY = {
   in_use: '使用中的配置不能删除', too_big: '文件超过 1 MiB', too_many: '最多放 32 份配置', no_space: '写不进去，存储空间可能满了',
   no_upload: '上传没有成功，请再试一次', bad_request: '插件不认识这个操作，请刷新页面' };
 const said = error => SAY[error.code] || SAY.offline;
+const LOST = '没等到结果，请刷新页面看看', SILENT = '核心没有说明原因';
+// Why a longer action did not do what it should.
+const why = task => task.state === 'lost' ? LOST : SAY[task.error] || task.message || SILENT;
 
-let number = Math.floor(Math.random() * 9e7), changes = 0;
+let number = Math.floor(Math.random() * 9e7), pending = 0, changes = 0;
 async function ask(url, options = {}) {
   let answer;
   try { answer = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(20000), ...options }); } catch { throw new Refused('offline'); }
@@ -90,8 +93,12 @@ async function call(...params) {
   if (result === -403) throw new Refused('login');
   try { if (typeof result === 'string') result = JSON.parse(result); } catch { throw new Refused('offline'); }
   if (!result || !result.ok) throw new Refused(result && result.error || 'offline');
-  if (params[0] !== 'poll' && params[0] !== 'read') changes++;
   return result;
+}
+// The same for what changes something on the router. The polls need to know when that was.
+async function change(...params) {
+  pending++;
+  try { return await call(...params); } finally { pending--; changes++; }
 }
 const wire = name => btoa(String.fromCharCode(...new TextEncoder().encode(name))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 async function upload(content) {
@@ -105,7 +112,7 @@ const read = async name => (await ask('/_temp/' + (await call('read', wire(name)
 // Longer actions: the router answers at once, and the result comes with a later poll.
 const open_tasks = new Map();
 async function operate(...params) {
-  const { task } = await call(...params);
+  const { task } = await change(...params);
   S.task = { id: task, kind: params[0], state: 'running' };
   const result = new Promise(done => open_tasks.set(task, done));
   head(); rows(); soon();
@@ -160,7 +167,7 @@ function hints(src, dpi) {
 }
 
 // The core's words about a config, as the editor needs them.
-const trouble = task => ({ msg: task.message || '核心没有说明原因', row: task.row || 0, col: task.column || 0 });
+const trouble = task => ({ msg: task.message || SILENT, row: task.row || 0, col: task.column || 0 });
 
 function paint(src, bad) {
   const mark = lines => lines.split('\n').map((line, k) => `<div${k + 1 === bad ? ' class="bad"' : ''}>${line}</div>`).join('');
@@ -183,7 +190,9 @@ const size = n => n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB';
 const mib = n => (n / 1048576).toFixed(1);
 const active = () => S.list.find(c => c.name === S.active);
 const busy = () => !!S.task && S.task.state === 'running';
-const live = c => c.name === S.active && S.phase !== 'stopped';
+// Whether the switch is on. The command line can stop the core without touching it.
+const switched = () => S.enabled || S.phase !== 'stopped';
+const live = c => c.name === S.active && S.enabled;
 const dirty = c => c.draft !== null && c.draft !== c.saved;
 const where = e => `第 ${e.row} 行，第 ${e.col} 列`;
 function when(time) {
@@ -203,14 +212,14 @@ const soon = () => { clearTimeout(timer); timer = setTimeout(poll, 0); };
 async function poll() {
   clearTimeout(timer);
   if (document.hidden) return;
-  if (polling) { timer = setTimeout(poll, 100); return; }
+  if (polling || pending) { timer = setTimeout(poll, 100); return; }
   polling = true;
   const whole = full, before = changes; full = false;
   let old = false;
   try {
     const answer = await call('poll', at, whole ? 1 : 0);
     // What the page has changed meanwhile may not be in this answer yet. The next one has it all.
-    old = changes !== before;
+    old = pending > 0 || changes !== before;
     if (old) full = full || whole; else take(answer, whole);
     S.lost = '';
   } catch (error) { full = full || whole; S.lost = error.code === 'login' ? '登录已过期，请刷新页面重新登录' : '连不上路由器，正在重试…'; }
@@ -219,8 +228,10 @@ async function poll() {
   if (!document.hidden) timer = setTimeout(poll, old || full && !S.lost ? 0 : busy() ? 1000 : 3000);
 }
 function take(answer, whole) {
-  const before = S.phase;
+  const phase = S.phase, ran = S.task, worked = busy();
   Object.assign(S, { phase: answer.phase, reason: answer.reason, text: answer.text, since: Date.now() - answer.for * 1000, enabled: answer.enabled, memory: answer.memory, task: answer.task });
+  // Another page may have begun it: once an action is over, the list and the core may be others.
+  if (S.ready && S.task && !busy() && (worked || !ran || ran.id !== S.task.id)) full = true;
   logs(answer.log);
   if (whole) {
     Object.assign(S, { active: answer.active, core: answer.core, dpi: answer.dpi });
@@ -232,7 +243,7 @@ function take(answer, whole) {
   if (busy()) step(); else {
     for (const [id, done] of open_tasks) { open_tasks.delete(id); done(answer.task && answer.task.id === id ? answer.task : { state: 'lost' }); full = true; }
   }
-  if (whole || before !== S.phase) rows();
+  if (whole || phase !== S.phase || worked !== busy()) rows();
 }
 // The router's list is the truth. What the page knows about a config stays as long as its file has not changed.
 function reconcile(configs) {
@@ -244,24 +255,31 @@ function reconcile(configs) {
       if (c.size !== null && !c.fresh) { c.saved = null; if (c.ed && !c.ed.hidden && !dirty(c)) load(c, true); }
       Object.assign(c, { size, time, fresh: false });
     }
+    c.gone = false;
     return c;
   });
-  known.forEach(c => { big(c, false); c.li && c.li.remove(); });
+  known.forEach(c => {
+    // Text that was not saved stays, even without its file.
+    if (dirty(c)) { c.gone = true; S.list.push(c); } else { big(c, false); c.li && c.li.remove(); }
+  });
   const c = active();
   if (c && c.saved === null) load(c);
 }
-const cfg = name => ({ name, size: null, time: 0, saved: null, draft: null, err: null, fail: '', slot: '', say: '', li: null, ed: null, fresh: false, loading: null });
+const cfg = name => ({ name, size: null, time: 0, saved: null, draft: null, err: null, fail: '', slot: '', say: '', li: null, ed: null, fresh: false, gone: false, loading: null });
 
 // Fetches a config's text: for the editor, for the download, and to look for hints in the one in use.
 function load(c, again = false) {
   if (c.loading && !again) return c.loading;
-  const name = c.name;
-  c.loading = read(name).then(text => {
+  const mine = c.loading = read(c.name).catch(() => null).then(text => {
+    // The file has changed since this reading began: a later one counts.
+    if (c.loading !== mine) return c.loading;
+    c.loading = null;
+    if (text === null) return;
     c.saved = text;
     if (c.ed && c.draft === null) { const t = c.ed.querySelector('textarea'); if (t.value !== text) t.value = text; t.readOnly = false; show(c); foot(c); }
     sync(c);
-  }).finally(() => { c.loading = null; });
-  return c.loading.catch(() => {});
+  });
+  return mine;
 }
 
 /* ---------- Head ---------- */
@@ -277,11 +295,12 @@ function head() {
   $('st').textContent = !S.ready ? S.lost ? '' : '正在读取…' : working ? text : { running: '运行中', stopped: '已停止', gaveup: '已停用代理' }[p];
   $('stx').textContent = S.lost ? S.lost : !S.ready || working ? ''
     : p === 'running' ? (up < 1 ? '刚刚启动' : `已运行 ${up >= 60 ? Math.floor(up / 60) + ' 小时 ' : ''}${up % 60} 分钟`) + (S.memory ? `，占用内存 ${Math.round(S.memory / 1024)} MiB` : '')
-    : p === 'stopped' ? (c ? '流量按固件原来的方式走' : '先添加一份配置') : '网络已恢复成固件默认';
-  $('power').setAttribute('aria-checked', String(S.ready && p !== 'stopped'));
+    : p === 'stopped' ? (!c ? '先添加一份配置' : S.enabled ? '开关还开着，重新拨号或重启路由器后会再启动' : '流量按固件原来的方式走') : '网络已恢复成固件默认';
+  $('power').setAttribute('aria-checked', String(S.ready && switched()));
   // Switching off has to work at any time, also while the core keeps failing.
-  $('power').disabled = !S.ready || busy() || (p === 'stopped' && !c);
-  $('restart').hidden = p !== 'running' || working;
+  $('power').disabled = !S.ready || busy() || (!switched() && !c);
+  $('restart').hidden = working || !(p === 'running' || p === 'stopped' && S.enabled && c);
+  $('restart').textContent = p === 'stopped' ? '启动' : '重启';
   notice();
 }
 let noticed = '';
@@ -301,9 +320,13 @@ function notice() {
   if (shown) $('again').onclick = () => act('on');
 }
 // The switch and the buttons beside it.
-async function act(...params) {
+async function act(kind) {
   if (busy()) return;
-  try { await operate(...params); } catch (error) { tell(said(error)); }
+  try {
+    const task = await operate(kind);
+    // The state above the list and the notice tell about a start that failed.
+    if (task.state !== 'ok' && task.error !== 'start_failed') tell(`没能${{ on: '启动', off: '停止', restart: '重启' }[kind]}：${why(task)}`);
+  } catch (error) { tell(said(error)); }
   rows();
 }
 
@@ -341,7 +364,8 @@ function sync(c) {
   }
   const sub = q('.ab-sub'), editing = c.ed && !c.ed.hidden;
   if (!c.asking && !q('.ab-name input')) {
-    if (c.say) sub.innerHTML = `<span class="bad">${esc(c.say)}</span>`;
+    if (c.gone) sub.innerHTML = '<span class="bad">路由器上已经没有这份配置，没保存的修改还在编辑框里。</span>';
+    else if (c.say) sub.innerHTML = `<span class="bad">${esc(c.say)}</span>`;
     else if (c.fail) sub.innerHTML = `<span class="bad">${esc(c.fail)}</span>`;
     else if (c.err && editing) sub.innerHTML = '<span class="bad">检查没通过</span>';
     else if (c.err) {
@@ -353,6 +377,7 @@ function sync(c) {
   if (q('.ab-hints').innerHTML !== found) q('.ab-hints').innerHTML = found;
   const slot = q('.ab-slot');
   if (c.slot) slot.innerHTML = `<span class="ab-wait">${c.slot}</span>`;
+  else if (c.gone) slot.innerHTML = '';
   else if (on) slot.innerHTML = `<span class="ab-using">${S.phase === 'stopped' || S.phase === 'gaveup' ? '已选用' : '使用中'}</span>`;
   else { slot.innerHTML = `<button class="ab-btn" aria-label="切换到 ${esc(c.name)}">切换</button>`; slot.firstChild.disabled = busy(); slot.firstChild.onclick = () => use(c); }
 }
@@ -371,18 +396,19 @@ async function use(c) {
   c.err = null; c.slot = '检查中…'; rows();
   try {
     // Whoever switches to a config means the text that is in its editor.
-    if (dirty(c)) await store(c);
-    const task = await operate('use', wire(c.name));
-    if (task.state === 'failed') {
-      if (task.error === 'start_failed') { await poll_full(); c.fail = `启动失败${S.active !== c.name ? `，已换回 ${S.active}` : ''}：${task.message || '核心没有说明原因'}`; }
-      else if (task.error === 'busy') c.say = SAY.busy;
-      else c.err = trouble(task);
+    const kept = dirty(c) ? await store(c) : null;
+    if (kept && !kept.saved) c.say = '没有切换，因为修改没有保存：' + why(kept);
+    else {
+      const task = await operate('use', wire(c.name));
+      if (task.error === 'start_failed') { await poll_full(); c.fail = `启动失败${S.active !== c.name ? `，已换回 ${S.active}` : ''}：${task.message || SILENT}`; }
+      else if (task.error === 'check_failed') c.err = trouble(task);
+      else if (task.state !== 'ok') c.say = why(task);
     }
   } catch (error) { c.say = said(error); }
   c.slot = ''; rows(); head();
   if (S.active !== old) { const now = active(); if (now && now.saved === null) load(now); }
 }
-async function poll_full() { full = true; do { while (polling) await wait(50); await poll(); } while (full && !S.lost && !document.hidden); }
+async function poll_full() { full = true; do { while (polling || pending) await wait(50); await poll(); } while (full && !S.lost && !document.hidden); }
 
 function rename(c) {
   closeMenu();
@@ -402,7 +428,7 @@ function rename(c) {
       if (/[/\\]/.test(name)) return object('名字里不能有斜杠');
       if (S.list.some(x => x !== c && x.name === name)) return object(SAY.exists);
       input.disabled = true;
-      try { await call('rename', wire(c.name), wire(name)); } catch (error) { return object(said(error)); }
+      try { await change('rename', wire(c.name), wire(name)); } catch (error) { return object(said(error)); }
       if (S.active === c.name) S.active = name;
       c.name = name; refresh();
     }
@@ -431,16 +457,16 @@ function remove(c) {
   const [yes, no] = sub.querySelectorAll('button');
   yes.onclick = async () => {
     yes.disabled = true;
-    try { await call('remove', wire(c.name)); S.list = S.list.filter(x => x !== c); c.li.remove(); rows(); } catch (error) { c.say = said(error); }
+    try { await change('remove', wire(c.name)); S.list = S.list.filter(x => x !== c); c.li.remove(); rows(); } catch (error) { c.say = said(error); }
     c.asking = false; sync(c); refresh();
   };
   no.onclick = () => { c.asking = false; sync(c); }; no.focus();
 }
 async function copy(c) {
-  try { const { name } = await call('copy', wire(c.name)); await poll_full(); flash(name); } catch (error) { c.say = said(error); sync(c); }
+  try { const { name } = await change('copy', wire(c.name)); await poll_full(); flash(name); } catch (error) { c.say = said(error); sync(c); }
 }
 async function download(c) {
-  try { if (c.saved === null) c.saved = await read(c.name); give(c.name, c.saved); } catch (error) { c.say = said(error); sync(c); }
+  try { give(c.name, await read(c.name)); } catch (error) { c.say = said(error); sync(c); }
 }
 function give(name, text) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text])); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); }
 function flash(name) { const c = S.list.find(x => x.name === name); if (c && c.li) { c.li.classList.remove('flash'); void c.li.offsetWidth; c.li.classList.add('flash'); } return c; }
@@ -449,7 +475,7 @@ function flash(name) { const c = S.list.find(x => x.name === name); if (c && c.l
 async function add(name, content) {
   const text = typeof content === 'string' ? content : await content.text();
   if (!/\.jsonc?$/i.test(name)) name += '.json';
-  const final = (await call('add', wire(name), await upload(content))).name;
+  const final = (await change('add', wire(name), await upload(content))).name;
   await poll_full();
   const c = flash(final);
   if (c) { c.saved = text; c.err = parse(text).error; sync(c); }
@@ -488,7 +514,12 @@ async function open(c) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); keep(c); }
     };
     q('.ab-full').onclick = () => big(c, !d.classList.contains('full'));
-    q('[data-a=undo]').onclick = () => { c.draft = null; t.value = c.saved; c.bad = 0; show(c); say(c); sync(c); foot(c); };
+    q('[data-a=undo]').onclick = () => {
+      c.draft = null; t.value = c.saved ?? ''; c.bad = 0; show(c); say(c); sync(c); foot(c);
+      // The file has changed on the router meanwhile, or is gone.
+      if (c.saved === null) open(c);
+      if (c.gone) refresh();
+    };
     q('[data-a=check]').onclick = () => look(c);
     q('[data-a=save]').onclick = () => keep(c);
   }
@@ -523,6 +554,7 @@ function scroll(c) { const t = c.ed.querySelector('textarea'); c.ed.querySelecto
 function foot(c) {
   const q = s => c.ed.querySelector(s);
   q('[data-a=undo]').hidden = !dirty(c);
+  q('[data-a=undo]').disabled = !!c.storing;
   q('[data-a=save]').textContent = live(c) ? '保存并应用' : '保存';
   q('[data-a=save]').disabled = !dirty(c) || busy() || c.working;
   q('[data-a=check]').disabled = busy() || c.working || c.saved === null;
@@ -542,36 +574,47 @@ function jump(c, e, text = '检查没通过：') {
   t.focus({ preventScroll: true }); t.setSelectionRange(pos, pos);
   t.scrollTop = Math.max(0, (e.row - 1) * LINE - t.clientHeight / 2 + LINE); t.scrollLeft = 0; scroll(c);
 }
+const typed = c => c.ed.querySelector('textarea').value;
 // Syntax is checked here at once. Only a text without such errors is worth the core's time.
 async function look(c) {
-  const text = c.ed.querySelector('textarea').value, e = parse(text).error;
+  const text = typed(c), e = parse(text).error;
   if (e) { jump(c, e); return; }
   c.bad = 0; show(c); say(c, '正在检查…'); c.working = true; foot(c);
   try {
     const task = await operate('check', wire(c.name), await upload(text));
-    if (task.state === 'failed') task.error === 'busy' ? say(c, SAY.busy, 'bad') : jump(c, trouble(task));
-    else if (task.state === 'ok') say(c, '检查通过', 'good'); else say(c, '没等到结果，请再试一次', 'bad');
+    // The result is about what was sent, and says nothing about a text that has changed since.
+    if (typed(c) === text) {
+      if (task.state === 'ok') say(c, '检查通过', 'good');
+      else task.error === 'check_failed' ? jump(c, trouble(task)) : say(c, '没有检查：' + why(task), 'bad');
+    }
   } catch (error) { say(c, said(error), 'bad'); }
   c.working = false; foot(c); rows();
 }
-// Uploads the draft and has the router save it. Returns the finished task.
+// Uploads the draft and has the router save it. Returns the finished task. Until then the changes cannot be given
+// up: the text from before may be gone.
 async function store(c) {
-  const text = c.draft, task = await operate('save', wire(c.name), await upload(text));
-  if (task.saved) { c.saved = text; if (c.draft === text) c.draft = null; c.fresh = true; c.err = task.state === 'ok' && task.message ? trouble(task) : null; }
-  return task;
+  const text = c.draft, hold = on => { c.storing = on; if (c.ed) foot(c); };
+  hold(true);
+  try {
+    const task = await operate('save', wire(c.name), await upload(text));
+    if (task.saved) { c.loading = null; c.saved = text; if (c.draft === text) c.draft = null; c.fresh = true; c.err = task.state === 'ok' && task.message ? trouble(task) : null; }
+    return task;
+  } finally { hold(false); }
 }
 const REFUSED = '没有保存，仍在用原来的内容。检查没通过：';
 async function keep(c) {
   if (!dirty(c) || busy() || c.working) return;
-  const on = live(c), e = parse(c.draft).error;
+  const on = live(c), text = c.draft, e = parse(text).error;
   if (on && e) { jump(c, e, REFUSED); return; }   // otherwise the next boot would fail
   c.working = true; c.fail = ''; c.bad = 0; show(c); foot(c); say(c, on ? '正在检查…' : '正在保存…');
   try {
-    const task = await store(c);
-    if (task.state === 'lost') say(c, '没等到结果，请刷新页面看看', 'bad');
-    else if (!task.saved) task.error === 'check_failed' ? jump(c, trouble(task), REFUSED) : say(c, '没有保存：' + (SAY[task.error] || SAY.no_space), 'bad');
-    else if (task.state === 'failed') say(c, '已保存，但启动失败：', 'bad', trouble(task));
-    else if (task.message) jump(c, trouble(task), '已保存，但检查没通过：');
+    const task = await store(c), found = trouble(task);
+    // A place in what was sent is none in a text that has changed since.
+    if (typed(c) !== text) found.row = 0;
+    if (task.state === 'lost') say(c, LOST, 'bad');
+    else if (!task.saved) task.error === 'check_failed' ? jump(c, found, REFUSED) : say(c, '没有保存：' + why(task), 'bad');
+    else if (task.state === 'failed') say(c, '已保存，但启动失败：', 'bad', found);
+    else if (task.message) jump(c, found, '已保存，但检查没通过：');
     else say(c, on ? '已保存并应用' : '已保存', 'good');
   } catch (error) { say(c, '没有保存：' + said(error), 'bad'); }
   c.working = false; rows(); foot(c);
@@ -612,31 +655,37 @@ const offer = html => { const o = $('offer'); o.innerHTML = html; o.hidden = !ht
 const FAILED = {
   offline: () => '下载失败，GitHub 和镜像都连不上，过几分钟再试。', bad_signature: () => '下载的内容没有通过签名校验，没有采用。', busy: () => SAY.busy + '。',
   none: () => '这个通道里已经没有可用的核心。', cannot_run: () => '下载的核心在这台路由器上跑不起来，没有更换。',
-  no_space: n => `存储空间不够，还差 ${mib(Math.max(1, n) * 1024)} MiB。`, no_memory: n => `内存不够，还差 ${mib(Math.max(1, n) * 1024)} MiB。` };
+  no_space: n => n ? `存储空间不够，还差 ${mib(n * 1024)} MiB。` : SAY.no_space + '。', no_memory: n => `内存不够，还差 ${mib(n * 1024)} MiB。` };
+const refused = task => FAILED[task.error] ? FAILED[task.error](Number(task.message)) : esc(why(task)) + '。';
 async function lookForCore() {
   const b = $('core-check'), edition = $('edition').value, channel = $('channel').value;
   b.disabled = true; b.textContent = '正在检查…'; offer('');
   try {
-    const task = await operate('core_check', channel, edition), name = `${task.core} ${edition}`, now = S.core || {};
-    const get = `需要下载 ${mib(task.size || 0)} MiB，换好后会重启核心。`;
-    offered = { channel, edition, name, size: task.size };
-    if (task.state !== 'ok') offer(`<p><b>没能检查更新。</b>${(FAILED[task.error] || FAILED.offline)()}</p>`);
-    else if (task.relation === 'none') offer(`<p><b>${CHANNELS[channel]} 通道里还没有 1.15 的版本。</b>${channel === 'alpha' ? '' : '可以改选 ' + (channel === 'beta' ? 'alpha' : 'beta 或 alpha') + '。'}</p>`);
-    else if (task.relation === 'same') offer('<p><b>已经是最新版本。</b></p>');
-    else if (task.relation === 'older') offer(`<p><b>可以换成 ${name}，比现在用的 ${now.id} 旧。</b>旧核心可能不认配置里的新写法，更换前会先检查。${get}</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore();
-    else offer(`<p><b>可以换成 ${name}</b><br>${get}</p><button class="ab-btn main">下载并更换</button>`).onclick = () => replaceCore();
+    const task = await operate('core_check', channel, edition);
+    // Another choice meanwhile has cleared the offer, and asks for another answer.
+    if (edition === $('edition').value && channel === $('channel').value) propose(task, channel, edition);
   } catch (error) { offer(`<p><b>没能检查更新。</b>${said(error)}。</p>`); }
   b.disabled = false; b.textContent = '检查更新'; rows(); head();
+}
+function propose(task, channel, edition) {
+  const name = `${task.core} ${edition}`, get = `需要下载 ${mib(task.size || 0)} MiB，换好后会重启核心。`;
+  offered = { channel, edition, name, size: task.size };
+  if (task.state !== 'ok') offer(`<p><b>没能检查更新。</b>${refused(task)}</p>`);
+  else if (task.relation === 'none') offer(`<p><b>${CHANNELS[channel]} 通道里还没有 1.15 的版本。</b>${channel === 'alpha' ? '' : '可以改选 ' + (channel === 'beta' ? 'alpha' : 'beta 或 alpha') + '。'}</p>`);
+  else if (task.relation === 'same') offer('<p><b>已经是最新版本。</b></p>');
+  else if (task.relation === 'older') offer(`<p><b>可以换成 ${name}，比现在用的 ${S.core?.id} 旧。</b>旧核心可能不认配置里的新写法，更换前会先检查。${get}</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore();
+  else offer(`<p><b>可以换成 ${name}</b><br>${get}</p><button class="ab-btn main">下载并更换</button>`).onclick = () => replaceCore();
 }
 async function replaceCore(force) {
   const { channel, edition, name } = offered;
   offer(`<p><b>正在准备 ${name}…</b></p>`); $('core-check').disabled = true;
   try {
     const task = await operate('core_update', channel, edition, ...(force ? ['force'] : [])), words = task.message ? `<code>${esc(task.message)}</code>` : '';
-    if (task.state === 'ok') { await poll_full(); offer(`<p><b>已换成 ${name}。</b></p>`); }
+    // A newer core may have taken the place of the one that was offered.
+    if (task.state === 'ok') { await poll_full(); offer(`<p><b>已换成 ${S.lost ? name : `${S.core.id} ${S.core.edition}`}。</b></p>`); }
     else if (task.error === 'rejected') offer(`<p><b>新核心不接受现在的配置</b>${words}更换后代理会停下，改好配置才能恢复。</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore(true);
     else if (task.error === 'start_failed') offer(`<p><b>新核心启动失败，已换回原来的核心</b>${words}</p>`);
-    else offer(`<p><b>没有更换核心。</b>${(FAILED[task.error] || FAILED.offline)(Number(task.message))}</p>`);
+    else offer(`<p><b>没有更换核心。</b>${refused(task)}</p>`);
   } catch (error) { offer(`<p><b>没有更换核心。</b>${said(error)}。</p>`); }
   $('core-check').disabled = false; rows(); head();
 }
@@ -651,19 +700,21 @@ function step() {
 /* ---------- Start ---------- */
 
 function init() {
-  $('power').onclick = () => act(S.phase === 'stopped' ? 'on' : 'off');
-  $('restart').onclick = () => act('restart');
+  $('power').onclick = () => act(switched() ? 'off' : 'on');
+  $('restart').onclick = () => act(S.phase === 'stopped' ? 'on' : 'restart');
   $('up').onclick = $('up2').onclick = () => $('file').click();
   $('file').onchange = e => addFiles([...e.target.files]);
   $('new').onclick = $('new2').onclick = create;
-  $('log-clear').onclick = () => call('log_clear').then(soon, error => tell(said(error)));
+  $('log-clear').onclick = () => change('log_clear').then(soon, error => tell(said(error)));
   $('log-save').onclick = () => give('airbox.log', [...$('log').children].map(d => d.querySelector('time').textContent + ' ' + d.lastChild.textContent).join('\n') + '\n');
   $('edition').onchange = () => { offer(''); core(); };
-  $('channel').onchange = () => { offer(''); core(); S.channel = $('channel').value; call('channel', S.channel).catch(error => offer(`<p>${said(error)}。</p>`)); };
+  $('channel').onchange = () => { offer(''); core(); S.channel = $('channel').value; change('channel', S.channel).catch(error => offer(`<p>${said(error)}。</p>`)); };
   $('core-check').onclick = lookForCore;
   document.addEventListener('click', closeMenu);
   document.addEventListener('keydown', e => { if (e.key === 'Escape') { if (openMenu) openMenu.btn.focus(); closeMenu(); S.list.forEach(c => big(c, false)); } });
   document.addEventListener('visibilitychange', () => { clearTimeout(timer); if (!document.hidden) refresh(); });
+  // Back from another window, such as a terminal: the files may be others.
+  addEventListener('focus', refresh);
   // Nothing is asked unless there is something to lose.
   addEventListener('beforeunload', e => { if (S.list.some(dirty)) e.preventDefault(); });
   let deep = 0;

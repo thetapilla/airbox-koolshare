@@ -16,6 +16,7 @@ everything before its last line:
 """
 import argparse
 import base64
+import hashlib
 from pathlib import Path
 import re
 import subprocess
@@ -31,6 +32,11 @@ ID = r"\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?-r\d+"
 def path(core):
     """Where a core lies below the releases of the repository, and below the mirror."""
     return f"core-v{core['id']}/airbox-core_{core['id']}_{core['edition']}_{core['arch']}"
+
+
+def fits(core, data):
+    """Whether DATA is the file that a list describes."""
+    return (len(data), hashlib.sha256(data).hexdigest()) == (core["size"], core["sha256"])
 
 
 def render(channels, cores):

@@ -104,8 +104,7 @@ ab_quick() { ! ab_job && ab_lock_wait 10 || ab_fail busy; }
 # They need no turn for that, and ab_update waits for its own afterwards.
 ab_begin() {
     AB_KIND=$1 AB_ABOUT=${2:-}
-    ! ab_job || ab_fail busy
-    echo $$ >"$RUN/job"
+    ab_claim || ab_fail busy
     ab_task "$AB_KIND" running "" "$AB_ABOUT"
     ab_reply "{\"ok\":true,\"task\":\"$AB_TASK\"}"
     case $1 in core_*) return 0;; esac
@@ -115,12 +114,13 @@ ab_begin() {
 }
 
 # Ends the action with STATE. WORDS are the core's, which often name a place in
-# the config. EXTRA is JSON.
+# the config. So may its name: only numbers are taken for one. EXTRA is JSON.
 ab_end_with() {
     local row column extra=${3:-}
-    case $2 in *"row "[0-9]*", column "[0-9]*)
+    case $2 in *"row "[1-9]*", column "[1-9]*)
         row=${2##*row } column=${2##*, column }
-        extra="${extra:+$extra,}\"row\":${row%%,*},\"column\":${column%%[!0-9]*}";;
+        row=${row%%,*} column=${column%%[!0-9]*}
+        case $row in *[!0-9]*) ;; *) extra="${extra:+$extra,}\"row\":$row,\"column\":$column";; esac;;
     esac
     ab_task "$AB_KIND" "$1" "$2" "$AB_ABOUT" "$extra"
 }
@@ -137,10 +137,17 @@ ab_run() {
     return "$code"
 }
 
-# Names the step that failed, by the operation's exit code.
-ab_failed() { [ "$1" = 2 ] && echo '"error":"start_failed"' || echo '"error":"check_failed"'; }
+# Ends the action as the exit code of ab_use and the like says. EXTRA is JSON.
+ab_end_as() {
+    case $1 in
+        0) ab_end_with ok "" "${2:-}";;
+        2) ab_end_with failed "$AB_WORDS" "\"error\":\"start_failed\"${2:+,$2}";;
+        3) ab_end_with failed "" "\"error\":\"$AB_WORDS\"${2:+,$2}";;
+        *) ab_end_with failed "$AB_WORDS" "\"error\":\"check_failed\"${2:+,$2}";;
+    esac
+}
 
-ab_do() { if ab_run "$@"; then ab_end_with ok ""; else ab_end_with failed "$AB_WORDS" "$(ab_failed $?)"; fi; }
+ab_do() { ab_run "$@"; ab_end_as $?; }
 
 ab_on() {
     dbus set airbox_enable=1
@@ -167,9 +174,8 @@ ab_save_and_tell() {
     if [ "$1" = "$AB_ACTIVE" ] && ab_enabled; then
         ab_run ab_apply "$1" "$AB_FILE"
         code=$?
-        [ "$code" != 0 ] || { ab_end_with ok "" '"saved":true'; return; }
         ! cmp -s "$AB_FILE" "$CONF/$1" || saved=true
-        ab_end_with failed "$AB_WORDS" "$(ab_failed "$code"),\"saved\":$saved"
+        ab_end_as "$code" "\"saved\":$saved"
     elif words=$(ab_save "$1" "$AB_FILE"); then
         words=
         [ ! -x "$DATA/core/sing-box" ] || words=$(ab_check "$CONF/$1")

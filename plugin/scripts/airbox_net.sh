@@ -20,6 +20,12 @@ AB_XT=${AIRBOX_XT:-/tmp/.xt}
 #    given a packet, and the core's policy rule does not know it any more. With
 #    AiProtection, which numbers its flows in these bits, this is most traffic.
 #    So the core's rules go behind the last one of that kind.
+# 5. A packet that the core has decided passes the rules once more. When its
+#    flow is older than the core's start, it meets such a rule with the number
+#    already there, before the core can see its own mark. The core looks for
+#    nothing but that mark, and would ask itself about the packet again, without
+#    an end. So it looks at no other bits than those that it uses in the marks of
+#    connections. Its next rules put the whole mark right.
 ab_wrapper() {
     local tool real wait
     mkdir -p "$RUN/bin"
@@ -32,14 +38,18 @@ ab_wrapper() {
 # The core's way to $real. Airbox writes this file at every start.
 [ -d $AB_XT ] && export XTABLES_LIBDIR=$AB_XT || unset XTABLES_LIBDIR
 [ "\$1" != -w ] || shift
-if [ "\$1 \$2 \$3 \$4" = '-t mangle -I PREROUTING' ]; then
-    place=\$("\$0" -t mangle -S PREROUTING | awk '/^-A/ { rules++; if (/ -j CONNMARK --restore-mark/) last = rules } END { print last + 1 }')
-    shift 4
-    set -- -t mangle -I PREROUTING "\$place" "\$@"
-fi
+case " \$* " in
+    ' -t mangle -A '*'-prerouting-prematch -m mark --mark '*'/0xffffffff -j CONNMARK --set-xmark '*)
+        set -- "\$1" "\$2" "\$3" "\$4" "\$5" "\$6" "\$7" "\${8%/*}/\${12#*/}" "\$9" "\${10}" "\${11}" "\${12}";;
+esac
 tries=0
 while :; do
     case " \$* " in
+        ' -t mangle -I PREROUTING '*)
+            # Looked for at every attempt: the program in the way may be the one that restores marks.
+            place=\$("\$0" -t mangle -S PREROUTING | awk '/^-A/ { rules++; if (/ -j CONNMARK --restore-mark/) last = rules } END { print last + 1 }')
+            (shift 4; exec $real $wait -t mangle -I PREROUTING "\$place" "\$@")
+            code=\$?;;
         *' -S '*)
             exec 3>&1
             error=\$($real $wait "\$@" 2>&1 >&3 3>&-)
@@ -73,24 +83,79 @@ ab_ipt() {
     done
 }
 
-# Notes the numbers that a config can change: the packet queue and the
-# priorities of the policy rules.
+# Notes in RUN/plan what to expect from the core with its config: "queue N" for
+# its packet queue, "rules N" for the first of ten priorities of policy rules and
+# "rule N" for a single one, as far as a tun installs any, and "quiet" when the
+# log does not tell that the core has started.
+#
+# A config has comments, as //, # and /* */, and a value may be on another line
+# than its name. The names that matter here are used nowhere else in a config, so
+# it is enough to tell the texts in quotes from what is between them. Lines that
+# cannot matter are passed over, because a config may contain long lists.
 ab_net_plan() {
     awk '
+        BEGIN {
+            split("level disabled output auto_route auto_redirect auto_redirect_nfqueue iproute2_rule_index auto_redirect_iproute2_fallback_rule_index", part, " ")
+            for (i in part) wanted[part[i]] = 1
+            queue = 100; single = 32768
+        }
+        function note(name, value) {
+            if (name == "level") hidden = value != "" && value !~ /^(trace|debug|info)$/
+            else if (name == "disabled") disabled = value == "true"
+            else if (name == "output") elsewhere = value != "" && value != "stdout" && value != "stderr"
+            else if (name == "auto_route") routes += value == "true"
+            else if (name == "auto_redirect") redirects += value == "true"
+            else if (value + 0 == 0) return
+            else if (name == "auto_redirect_nfqueue") queue = value + 0
+            else if (name == "iproute2_rule_index") { if (!((value + 0) in first)) starts++; first[value + 0] = 1 }
+            else single = value + 0
+        }
+        # Adds what stands between two texts, without the comments, to GAP.
+        function outside(text,   at) {
+            while (text != "") {
+                if (comment) {
+                    if (!(at = index(text, "*/"))) return
+                    comment = 0
+                    text = substr(text, at + 2)
+                } else if (at = match(text, /#|\/[\/*]/)) {
+                    gap = gap substr(text, 1, at - 1)
+                    if (substr(text, at, 2) != "/*") { rest = 1; return }
+                    comment = 1
+                    text = substr(text, at + 2)
+                } else { gap = gap text; return }
+            }
+        }
+        # A value without quotes ends where the next text begins.
+        function bare() {
+            gsub(/[ \t\r]/, "", gap)
+            if (name != "" && match(gap, /^:[^][{},]+/)) note(name, substr(gap, 2, RLENGTH - 1))
+        }
+        !comment && name == "" && !/"(level|disabled|output|auto_route|auto_redirect|auto_redirect_nfqueue|iproute2_rule_index|auto_redirect_iproute2_fallback_rule_index)"|\/\*/ { next }
         {
-            while (match($0, /"(auto_redirect_nfqueue|iproute2_rule_index|auto_redirect_iproute2_fallback_rule_index)"[ \t]*:[ \t]*[0-9]+/)) {
-                key = substr($0, RSTART + 1, RLENGTH - 1)
-                $0 = substr($0, RSTART + RLENGTH)
-                value = key
-                sub(/".*/, "", key)
-                sub(/.*[^0-9]/, "", value)
-                if (value + 0) { print key, value; seen[key] = 1 }
+            rest = 0
+            count = split($0, part, "\"")
+            for (i = 1; i <= count; i++) {
+                outside(part[i])
+                if (rest) break
+                if (comment || i == count) continue
+                bare()
+                owner = gap == ":" ? name : ""
+                # After an odd number of backslashes a quote belongs to the text.
+                text = part[++i]
+                while (i < count && match(part[i], /\\+$/) && RLENGTH % 2) text = text "\"" part[++i]
+                if (owner != "") note(owner, text)
+                name = owner == "" && (text in wanted) ? text : ""
+                gap = ""
             }
         }
         END {
-            if (!seen["auto_redirect_nfqueue"]) print "auto_redirect_nfqueue 100"
-            if (!seen["iproute2_rule_index"]) print "iproute2_rule_index 9000"
-            if (!seen["auto_redirect_iproute2_fallback_rule_index"]) print "auto_redirect_iproute2_fallback_rule_index 32768"
+            bare()
+            if (routes) {
+                for (start in first) print "rules", start
+                if (routes > starts) print "rules", 9000
+            }
+            if (redirects) print "queue " queue "\nrule 1\nrule " single
+            if (hidden || disabled || elsewhere) print "quiet"
         }' "$RUN/config.json" >"$RUN/plan"
 }
 
@@ -102,7 +167,8 @@ ab_net_values() {
 }
 
 # Saves these parameters and the policy rules that are not the core's. It finds
-# nothing to do until ab_net_restore has run.
+# nothing to do until ab_net_restore has run. Without the rules, of which the
+# kernel always has one with the priority 0, the core's could not be told later.
 ab_net_save() {
     [ ! -f "$RUN/net" ] || return 0
     {
@@ -110,7 +176,8 @@ ab_net_save() {
         echo "ipv6_service $(nvram get ipv6_service)"
         ip -4 rule 2>/dev/null | sed 's/^/rule4 /; s/[[:space:]]*$//'
         ip -6 rule 2>/dev/null | sed 's/^/rule6 /; s/[[:space:]]*$//'
-    } >"$RUN/net.new" && mv -f "$RUN/net.new" "$RUN/net"
+    } >"$RUN/net.new"
+    grep -q '^rule4 0:' "$RUN/net.new" && { [ ! -e "$PROC/net/if_inet6" ] || grep -q '^rule6 0:' "$RUN/net.new"; } && mv -f "$RUN/net.new" "$RUN/net"
 }
 
 # Puts the saved parameters back where the core's value still stands. A value
@@ -133,17 +200,20 @@ ab_net_restore() {
 }
 
 # Prints the core's chains and the jumps into them, as "iptables nat -N ..."
-# and "iptables nat -A ..." lines.
+# and "iptables nat -A ..." lines. The listing of a table ends at a target
+# without a library. Its other chains are listed one by one then.
 ab_core_rules() {
-    local tool table
+    local tool table chain
     for tool in iptables ip6tables; do
         for table in nat mangle filter; do
             echo "# $tool $table"
-            ab_ipt "$tool" -t "$table" -S
+            ab_ipt "$tool" -t "$table" -S || for chain in PREROUTING INPUT FORWARD OUTPUT POSTROUTING; do
+                ab_ipt "$tool" -t "$table" -S "$chain"
+            done
         done
     done | awk '
         $1 == "#" { at = $2 " " $3; next }
-        ($1 == "-N" && $2 ~ /^sing-box-/) || ($1 == "-A" && $2 !~ /^sing-box-/ && / -j sing-box-/) { print at, $0 }'
+        ($1 == "-N" && $2 ~ /^sing-box-/) || ($1 == "-A" && $2 !~ /^sing-box-/ && / -j sing-box-/) { if (!seen[at, $0]++) print at, $0 }'
 }
 
 # Prints the core's policy rules as "4 PRIORITY RULE" and "6 PRIORITY RULE"
@@ -154,10 +224,9 @@ ab_core_policy() {
         BEGIN {
             while ((getline line < plan) > 0) {
                 split(line, part, " ")
-                if (part[1] == "iproute2_rule_index") first[part[2]] = 1
-                if (part[1] == "auto_redirect_iproute2_fallback_rule_index") single[part[2]] = 1
+                if (part[1] == "rules") first[part[2]] = 1
+                if (part[1] == "rule") single[part[2]] = 1
             }
-            single[1] = 1
             while ((getline line < net) > 0) old[line] = 1
         }
         function ours(priority,   start) {
@@ -177,38 +246,45 @@ ab_core_policy() {
 
 # Removes everything that the core installed, and nothing else.
 ab_rules_clear() {
-    local tool table kind rule family priority
-    ab_core_rules >"$RUN/rules"
-    # The jumps go first: without them traffic takes the firmware's way again.
-    while read -r tool table kind rule; do
-        [ "$kind" != -A ] || ab_ipt "$tool" -t "$table" -D $rule
-    done <"$RUN/rules"
-    ab_core_policy >"$RUN/policy"
-    while read -r family priority rule; do
-        ip "-$family" rule del $rule pref "$priority" 2>/dev/null
-    done <"$RUN/policy"
-    for kind in -F -X; do
-        while read -r tool table family rule; do
-            [ "$family" != -N ] || ab_ipt "$tool" -t "$table" "$kind" "$rule"
+    local left=3 tool table kind rule family priority
+    : >"$RUN/gone"
+    # It looks again afterwards: a program that had read a table before and
+    # writes it back now brings the jumps back.
+    while
+        ab_core_rules >"$RUN/rules"
+        ab_core_policy >"$RUN/policy"
+        [ -s "$RUN/rules" ] || [ -s "$RUN/policy" ]
+    do
+        [ "$left" -gt 0 ] || { ab_log warn "有规则没能撤掉，重启路由器可以清除"; break; }
+        left=$((left - 1))
+        # The jumps go first: without them traffic takes the firmware's way again.
+        while read -r tool table kind rule; do
+            [ "$kind" != -A ] || ab_ipt "$tool" -t "$table" -D $rule
         done <"$RUN/rules"
+        while read -r family priority rule; do
+            ip "-$family" rule del $rule pref "$priority" 2>/dev/null
+        done <"$RUN/policy"
+        cat "$RUN/policy" >>"$RUN/gone"
+        for kind in -F -X; do
+            while read -r tool table family rule; do
+                [ "$family" != -N ] || ab_ipt "$tool" -t "$table" "$kind" "$rule"
+            done <"$RUN/rules"
+        done
     done
-    # The routing tables have random numbers that only the rules know. Tables
-    # with a name, and those that an older rule uses too, are not the core's.
-    awk -v net="$RUN/net" '
-        function table(text) { return match(text, /lookup [0-9]+/) ? substr(text, RSTART + 7, RLENGTH - 7) : "" }
-        BEGIN { while ((getline line < net) > 0) shared[table(line)] = 1 }
-        { number = table($0); if (number + 0 > 255 && !(number in shared) && !seen[$1, number]++) print $1, number }' "$RUN/policy" |
-        while read -r family table; do ip "-$family" route flush table "$table" 2>/dev/null; done
-    # When the firmware cleared the policy rules first, no rule names the table
-    # any more. Only the core picks numbers as large as that.
+    # The routing tables have random numbers that only the rules know. When the
+    # firmware cleared the rules first, no rule names the table any more, but only
+    # the core picks numbers as large as that. Tables with a name, and those that
+    # a rule still names, are not the core's.
     for family in 4 6; do
-        { ip "-$family" rule; ip "-$family" route show table all; } 2>/dev/null | awk '
-            /^[0-9]+:/ { if (match($0, /lookup [0-9]+/)) named[substr($0, RSTART + 7, RLENGTH - 7)] = 1; next }
+        { ip "-$family" rule; sed -n "s/^$family /gone /p" "$RUN/gone"; ip "-$family" route show table all; } 2>/dev/null | awk '
+            function table(text) { return match(text, /lookup [0-9]+/) ? substr(text, RSTART + 7, RLENGTH - 7) : 0 }
+            /^[0-9]+:/ { named[table($0)] = 1; next }
+            /^gone / { if (table($0) + 0 > 255) found[table($0)] = 1; next }
             /^local / { for (i = 2; i < NF; i++) if ($i == "table" && $(i + 1) + 0 > 65535) found[$(i + 1)] = 1 }
             END { for (number in found) if (!(number in named)) print number }' |
             while read -r table; do ip "-$family" route flush table "$table" 2>/dev/null; done
     done
-    rm -f "$RUN/rules" "$RUN/policy"
+    rm -f "$RUN/rules" "$RUN/policy" "$RUN/gone"
 }
 
 # Prints what must stay in place while the core runs: the jumps and the policy
@@ -230,10 +306,10 @@ ab_hooks_lost() {
 # AB_BACKLOG counts the packets that wait, AB_HANDLED those that it has decided.
 # AB_LISTENER is the number of its socket, which is a new one after every reload.
 ab_queue() {
-    local key value number=100 queue port total dropped sequence protocol owner socket
+    local kind value number= queue port total dropped sequence protocol owner socket
     AB_BOUND=0 AB_BACKLOG=0 AB_HANDLED=0 AB_LISTENER=
-    [ ! -f "$RUN/plan" ] || while read -r key value; do [ "$key" != auto_redirect_nfqueue ] || number=$value; done <"$RUN/plan"
-    [ -r "$PROC/net/netfilter/nfnetlink_queue" ] || return 0
+    [ ! -f "$RUN/plan" ] || while read -r kind value; do [ "$kind" != queue ] || number=$value; done <"$RUN/plan"
+    [ -n "$number" ] && [ -r "$PROC/net/netfilter/nfnetlink_queue" ] || return 0
     while read -r queue port total _ _ _ dropped sequence _; do
         [ "$queue" = "$number" ] || continue
         AB_BOUND=1 AB_BACKLOG=$total AB_HANDLED=$((sequence - total - dropped))
@@ -246,16 +322,23 @@ ab_queue() {
     done <"$PROC/net/netlink"
 }
 
-# True when packets pile up and the core has not decided one for 3 seconds. A
-# core that is only busy keeps deciding.
+# True when the core decides nothing any more. Either packets have piled up and
+# none is decided within 3 seconds, or some were waiting at the look before, a
+# minute ago, and none was decided since: with little traffic they pile up
+# slowly. A core that is only busy keeps deciding.
 ab_queue_stuck() {
-    local backlog handled
+    local before= now
     ab_queue
+    [ ! -f "$RUN/backlog" ] || read -r before <"$RUN/backlog"
+    rm -f "$RUN/backlog"
+    [ "$AB_BACKLOG" -gt 0 ] || return 1
+    now=$AB_HANDLED/$AB_LISTENER
+    [ "$before" != "$now" ] || return 0
+    echo "$now" >"$RUN/backlog"
     [ "$AB_BACKLOG" -ge 64 ] || return 1
-    backlog=$AB_BACKLOG handled=$AB_HANDLED
     sleep 3
     ab_queue
-    [ "$AB_BACKLOG" -ge "$backlog" ] && [ "$AB_HANDLED" = "$handled" ]
+    [ "$AB_BACKLOG" -gt 0 ] && [ "$AB_HANDLED/$AB_LISTENER" = "$now" ]
 }
 
 ab_kernel_lacks() {

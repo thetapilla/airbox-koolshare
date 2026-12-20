@@ -224,6 +224,19 @@ class ApiTests(CoreSource):
         self.until(lambda: self.poll()["task"]["state"] == "ok", "the switch")
         self.assertTrue(self.call("add", wire("a.json"), self.upload("{}"))["ok"])
 
+    def test_two_actions_at_the_same_moment(self):
+        # Both see that there is no action. A pipe in the place of the note holds whoever writes it.
+        self.sh(":")
+        os.mkfifo(self.run_dir / "job")
+        calls = [self.start('exec "$AIRBOX_ROOT/scripts/airbox_api" 0 core_check beta lite') for _ in range(2)]
+        self.until(lambda: any(call.poll() is not None for call in calls), "one of them to be refused", 10)
+        refused = next(call for call in calls if call.poll() is not None)
+        self.assertEqual(refused.stdout.read(), '{"ok":false,"error":"busy"}\n')
+        other = next(call for call in calls if call is not refused)
+        self.assertEqual((self.run_dir / "job").read_text(), f"{other.pid}\n")
+        (self.run_dir / "job").unlink()
+        self.assertEqual((other.communicate(timeout=60)[0], self.poll()["task"]["kind"]), ('{"ok":true,"task":"0"}\n', "core_check"))
+
     def test_an_action_whose_process_died(self):
         self.config("travel.json", delay=3)
         self.task("on")
@@ -253,6 +266,35 @@ class ApiTests(CoreSource):
         task = self.task("check", wire("draft.json"), "-")
         self.assertEqual((task["message"], "row" in task), ("missing server", False))
         self.assertEqual(self.task("check", wire("home.json"), "-")["state"], "ok")
+
+    def test_a_name_that_looks_like_a_position(self):
+        for name, place in (("row 3a, column 2.json", None), ("row 03, column 2.json", None), ("a.json", (12, 7))):
+            with self.subTest(name):
+                self.config(name, check=f"decode config at {name}: " + ("row 12, column 7" if place else "no such field"))
+                task = self.task("check", wire(name), "-")
+                self.assertEqual((task["row"], task["column"]) if "row" in task else None, place)
+
+    def test_the_longest_words_of_the_core(self):
+        # The answer has to fit, or the page never gets another one. call() looks at its length.
+        words = "decode config at home.json: " + 'field "x" ' * 4000
+        self.config("home.json", check=words)
+        task = self.task("check", wire("home.json"), "-")
+        self.assertEqual((task["state"], task["message"][:60]), ("failed", words[:60]))
+        self.config("home.json", fail=words)
+        self.task("on")
+        answer = self.poll()
+        self.assertEqual((answer["phase"], answer["reason"], answer["text"][:60], answer["task"]["message"][:60]), ("gaveup", "config", words[:60], words[:60]))
+
+    def test_a_storage_that_is_full(self):
+        self.config("travel.json")
+        self.task("on")
+        (self.conf / ".active.new").mkdir()
+        task = self.task("use", wire("travel.json"))
+        self.assertEqual((task["state"], task["error"], task["message"], self.poll(full="1")["active"]), ("failed", "no_space", "", "home.json"))
+        (self.conf / ".active.new").rmdir()
+        (self.conf / ".new").mkdir()
+        task = self.task("save", wire("home.json"), self.upload('{"inbounds": []}'))
+        self.assertEqual((task["state"], task["error"], task["message"], task["saved"], self.core_calls("run")), ("failed", "no_space", "", False, 1))
 
     def test_save(self):
         good, bad = json.dumps({"inbounds": [{"type": "tun"}], "new": 1}), json.dumps({"fake": {"check": "no outbound"}})

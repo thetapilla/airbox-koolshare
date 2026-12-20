@@ -2,14 +2,15 @@
 # Installs Airbox or brings it up to date, from the unpacked package around this
 # file. When a step fails, everything is put back as it was. The software center
 # takes the plugin off its list after exit code 1, so a failed upgrade ends with
-# code 2.
+# code 2. The software center may run this twice at the same time: only the one
+# with the plugin's lock changes anything, and cleans up after itself.
 set -u
 export LC_ALL=C PATH="${AIRBOX_PATH:-/sbin:/bin:/usr/sbin:/usr/bin:/koolshare/bin}"
 PKG=$(cd "$(dirname "$0")" && pwd) || exit 1
 KSROOT=${AIRBOX_ROOT:-/koolshare}
 STAGE=${KSROOT:?}/.airbox-install
 KEYS=softcenter_module_airbox_
-old_version= changed=0 done=0 was=stopped had_run=1 new_core=0
+old_version= changed=0 done=0 was=stopped had_run=1 staged=0 new_core=0
 
 fail() { echo "安装失败：$1"; exit 1; }
 
@@ -88,6 +89,7 @@ add() {
 
 prepare() {
     local path
+    staged=1
     rm -rf "${STAGE:?}"
     mkdir -p "$STAGE/old" || fail "写不进 $KSROOT"
     add 755 scripts "$PKG"/scripts/* "$PKG/uninstall.sh"
@@ -159,8 +161,9 @@ undo() {
 finish() {
     local code=$?
     trap - EXIT HUP INT TERM
+    exec 8>&-
     if [ "$done" = 0 ]; then
-        ! undo || rm -rf "${STAGE:?}"
+        ! undo || [ "$staged" = 0 ] || rm -rf "${STAGE:?}"
         if [ -n "$old_version" ]; then
             code=2
             dbus set "${KEYS}version=$old_version"
@@ -184,13 +187,14 @@ check_platform
 check_files
 check_programs
 RUN=${AIRBOX_RUN:-/var/run/airbox}
-[ -d "$RUN" ] || had_run=0
+[ -d "$RUN" ] && found=1 || found=0
 for lib in lib store net core; do . "$PKG/scripts/airbox_$lib.sh"; done
 ab_init || fail "不能使用 $RUN，它不属于 root 或者是一个链接"
 umask 022
+ab_lock_wait 60 || fail "插件的另一个操作还没结束，请稍后再装"
+had_run=$found
 missing=$(echo $(ab_kernel_missing))
 [ -z "$missing" ] || fail "这台路由器的内核缺少核心需要的功能：$missing"
-ab_lock_wait 60 || fail "插件的另一个操作还没结束，请稍后再装"
 choose_core
 check_space
 prepare
@@ -198,9 +202,10 @@ ab_phase
 was=$AB_PHASE
 case $was in stopped) ;; *) echo "正在停止核心…"; changed=1; ab_stop;; esac
 # The page's download of a new core holds no lock, and would go on with the old scripts.
-ab_download_end
+ab_jobs_end
 replace
 register
+exec 8>&-
 if [ "$was" != stopped ]; then
     echo "正在启动核心…"
     umask 077

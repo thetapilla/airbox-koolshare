@@ -1,4 +1,5 @@
 """Replacing the core: plugin/scripts/airbox_update.sh."""
+from pathlib import Path
 import subprocess
 
 from cores import ALPHA, BETA, STABLE, CoreSource
@@ -343,6 +344,78 @@ class UpdateTests(CoreSource):
         self.publish(release=STABLE)
         self.assertEqual(self.update("release", "lite"), "")
         self.assertEqual(self.current(), f"{STABLE} lite arm64")
+
+    def test_a_new_core_is_tried_only_when_it_is_there(self):
+        # What an update that was ended left in memory is no core to try, whatever it says about itself.
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.fetch()
+        self.run_dir.mkdir(exist_ok=True)
+        stale = self.run_dir / "try.core"
+        stale.write_bytes(self.program(STABLE, "full", "arm64"))
+        stale.chmod(0o755)
+        result = self.run_sh('mv() { case $2 in *new.core) return 1;; *) /opt/busybox/mv "$@";; esac; }; ab_update release lite')
+        self.assertEqual((result.returncode, result.stdout, self.calls("core")), (1, "offline\n", []))
+        self.assertEqual((self.current(), stale.exists()), (f"{BETA} lite arm64", False))
+
+    def test_without_a_place_for_the_old_core_it_stays(self):
+        self.offer(STABLE, fails=True)
+        self.publish(release=STABLE)
+        self.fetch()
+        self.running()
+        result = self.run_sh('ln() { return 1; }; mv() { case $3 in *sing-box.old) return 1;; *) /opt/busybox/mv "$@";; esac; }; ab_update release lite')
+        self.assertEqual((result.returncode, result.stdout), (1, "no_space 0\n"))
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+        self.reach("running")
+
+    def test_the_note_about_the_core_is_whole_or_the_old_one(self):
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.assertEqual(self.update("release", "lite"), "")
+        self.assertIn("info.new", [Path(call[0]).name for call in self.calls("fsync")])
+        # One that a power cut has shortened is no note. The core can be had again then.
+        note = self.installed.parent / "info"
+        whole = note.read_text()
+        for length in (0, 4, 20, 34, 42):
+            with self.subTest(whole[:length]):
+                note.write_text(whole[:length])
+                self.assertEqual(self.sh('ab_core_info; echo "$AB_ID/$AB_SIZE"'), "/0\n")
+                self.assertEqual(self.pick("release").split()[0], "different")
+        self.assertEqual(self.update("release", "lite"), "")
+        self.assertEqual(self.current(), f"{STABLE} lite arm64")
+
+    def test_a_confirmation_is_for_one_core(self):
+        self.offer(STABLE, rejects=True)
+        self.publish(release=STABLE)
+        self.fetch()
+        # Meanwhile another one has taken its place. The user has not heard that it objects, too.
+        self.source.files, self.offers = {}, {}
+        self.offer("1.15.1-r1", rejects=True)
+        self.publish(release="1.15.1-r1")
+        self.assertEqual(self.update("release", "lite", "force", code=1).splitlines()[0], "rejected")
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_all_attempts_share_a_quarter_of_an_hour(self):
+        self.virtual_time()
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.fetch()
+        # Every attempt takes 400 seconds and comes to nothing.
+        (self.bin / "curl").write_text("""#!/opt/busybox/ash
+echo "$@" >>"$AIRBOX_FAKES/attempts"
+IFS=. read -r seconds _ <"$AIRBOX_PROC/uptime"
+echo "$((seconds + 400)).00 0.00" >"$AIRBOX_PROC/uptime"
+exit 28
+""")
+        self.assertEqual(self.run_sh("ab_core_get a/b 9 c").stdout, "offline\n")
+        limits = [line.split("--max-time ")[1].split()[0] for line in (self.dir / "attempts").read_text().splitlines()]
+        self.assertEqual(limits, ["900", "500", "100"])
+
+    def test_the_full_edition_needs_more_memory(self):
+        self.storage(20000)
+        self.memory((48 << 10) + (9 << 10))
+        self.assertEqual(self.sh(f"ab_core_room {9 << 20} lite"), "")
+        self.assertEqual(self.run_sh(f"ab_core_room {9 << 20} full").stdout, f"no_memory {18 << 10}\n")
 
     def test_update_while_stopped(self):
         self.store("dbus", {"airbox_enable": "0"})

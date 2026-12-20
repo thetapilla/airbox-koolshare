@@ -11,14 +11,17 @@ const now = () => Math.floor(Date.now() / 1000);
 
 export class Router {
   constructor() {
-    // LATE milliseconds lie between what a poll reads and its answer.
-    this.requests = []; this.uploads = new Map(); this.lent = new Map(); this.skin = 'ASUSWRT'; this.pause = 120; this.late = 0;
-    this.reset();
+    this.requests = []; this.uploads = new Map(); this.lent = new Map();
+    this.calm(); this.reset();
     this.server = createServer((request, response) => this.serve(request, response));
   }
   async listen() { await new Promise(done => this.server.listen(0, '127.0.0.1', done)); this.url = `http://127.0.0.1:${this.server.address().port}/Module_airbox.asp`; return this; }
   close() { this.server.closeAllConnections(); this.server.close(); }
 
+  // What a test may change: how long the parts of an action take; how many milliseconds lie between what an action, such as
+  // "poll", has done and its answer; how long the next files take to arrive; whether the storage is full; and an error that
+  // every longer action ends with.
+  calm() { Object.assign(this, { skin: 'ASUSWRT', pause: 120, late: {}, reads: [], full: false, refuse: null }); }
   reset(configs = {}) {
     Object.assign(this, { configs: new Map(), active: '', phase: 'stopped', reason: '', text: '', since: now(), enabled: false, memory: 0, task: null, channel: 'beta', dpi: false,
       core: { id: '1.15.0-beta.4-r1', edition: 'lite', arch: 'arm64', size: 9363456 }, generation: (this.generation || 100) + 1, log: '', broken: '', offers: {}, update: null });
@@ -48,7 +51,7 @@ export class Router {
     const id = this.id; this.task = { id, kind, state: 'running', message: '', name };
     (async () => {
       await sleep(this.pause);
-      const result = await work(id) || {}, place = /row (\d+), column (\d+)/.exec(result.message || '');
+      const result = this.refuse ? { state: 'failed', ...this.refuse } : await work(id) || {}, place = /row (\d+), column (\d+)/.exec(result.message || '');
       this.task = { id, kind, state: 'ok', message: '', name, ...result, ...(place ? { row: Number(place[1]), column: Number(place[2]) } : {}) };
     })();
     return { task: id };
@@ -56,6 +59,7 @@ export class Router {
   async use(name) {
     const old = this.active, words = this.check(name, this.configs.get(name).text);
     if (words) { this.say(`检查 ${name}：没通过`, 'w'); return { state: 'failed', error: 'check_failed', message: words }; }
+    if (this.full) return { state: 'failed', error: 'no_space' };
     this.active = name; if (!this.enabled) return;
     const worked = this.phase === 'running';
     await this.halt(); const failed = await this.boot();
@@ -66,6 +70,7 @@ export class Router {
   async save(name, text) {
     const words = this.check(name, text), live = name === this.active && this.enabled;
     if (live && words) return { state: 'failed', error: 'check_failed', saved: false, message: words };
+    if (this.full) return { state: 'failed', error: 'no_space', saved: false };
     this.configs.set(name, { text, time: now() });
     if (!live) return { saved: true, message: words };
     await this.halt(); const failed = await this.boot();
@@ -130,14 +135,14 @@ export class Router {
       const { id, method, params } = JSON.parse(body); this.id = String(id);
       this.requests.push({ time: Date.now(), method, params });
       const result = await this.answer(params), text = JSON.stringify(typeof result === 'string' ? { ok: false, error: result } : { ok: true, ...result });
-      if (params[0] === 'poll' && this.late) await sleep(this.late);
+      if (this.late[params[0]]) await sleep(this.late[params[0]]);
       return send(JSON.stringify({ result: text }), 'application/json');
     }
     if (path === '/_upload') {
       const text = body.toString(), name = /filename="([^"]+)"/.exec(text)[1], start = text.indexOf('\r\n\r\n') + 4;
       this.uploads.set(name, text.slice(start, text.lastIndexOf('\r\n--'))); return send('{"status":"ok"}');
     }
-    if (path.startsWith('/_temp/')) return send(this.lent.get(path.slice(7)) ?? '');
+    if (path.startsWith('/_temp/')) { const lent = this.lent.get(path.slice(7)) ?? ''; await sleep(this.reads.shift() || 0); return send(lent); }
     if (path === '/Module_airbox.asp') return send(readFileSync(new URL('webs/Module_airbox.asp', PLUGIN), 'utf8').replace('<% nvram_get("sc_skin"); %>', this.skin), 'text/html; charset=utf-8');
     if (/^\/res\/(airbox\.(js|css)|icon-airbox\.png)$/.test(path)) return send(readFileSync(new URL('.' + path, PLUGIN)), path.endsWith('js') ? 'text/javascript' : path.endsWith('css') ? 'text/css' : 'image/png');
     if (path === '/state.js') return send('var tabtitle = [[]], tablink = [[]]; function show_menu(hook) { tabtitle.push([]); tablink.push([]); hook();' + (this.broken === 'menu' ? ' throw new Error("the menu is broken");' : '') + ' }', 'text/javascript');
