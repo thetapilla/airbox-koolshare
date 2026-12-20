@@ -9,15 +9,18 @@ iptables and ip are this machine's. nvram is a few files.
 """
 import base64
 import http.client
+import http.server
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 
 import lab
 from lab import expect, until
@@ -25,7 +28,8 @@ from lab import expect, until
 FW, PACKAGES = Path("/fw"), sorted(Path("/dist").glob("airbox_*.tar.gz"))
 PACKAGE = next(path for path in PACKAGES if "universal" in path.name)
 ENV = "env -i PATH=/bin:/usr/bin:/sbin:/usr/sbin HOME=/root"
-NVRAM = {"wan0_state_t": "2", "ntp_ready": "1", "ipv6_service": "disabled", "http_username": "admin", "http_lanport": "80", "lan_ifname": "br0"}
+NVRAM = {"wan0_state_t": "2", "ntp_ready": "1", "ipv6_service": "disabled", "http_username": "admin", "http_lanport": "80", "lan_ifname": "br0",
+         "lan_ipaddr": lab.ROUTER, "lan_netmask": "255.255.255.0", "preferred_lang": "CN", "sw_mode": "1", "wans_dualwan": "wan none", "firmver": "3.0.0.6", "buildno": "102.4", "extendno": "0"}
 # What the firmware's own programs leave: the software center's logs and database, the list of timers, and on some models a list of curl's calls
 THEIRS = re.compile(r"tmp/upload/soft_(install_)?log|jffs/db/|jffs/curllst|var/spool/cron/crontabs/")
 
@@ -65,7 +69,7 @@ def boot(model):
     for folder in ("var/run", "var/lock", "var/log", "var/spool/cron/crontabs", "tmp/etc", "tmp/home/root", "tmp/opt/iptables", "lab/bin", "lab/lib", "lab/nvram"):
         (FW / folder).mkdir(parents=True)
     subprocess.run(f"cp -a {FW}/rom/etc/. {FW}/tmp/etc/ && rm -rf {FW}/tmp/etc/koolshare && mount --bind /opt/iptables {FW}/tmp/opt/iptables", shell=True, check=True)
-    for name, value in {**NVRAM, "odmpid": model}.items():
+    for name, value in {**NVRAM, "odmpid": model, "productid": model}.items():
         (FW / "lab/nvram" / name).write_text(value + "\n")
     program(FW / "bin/nvram", 'case $1 in get) cat "/lab/nvram/$2" 2>/dev/null;; set) printf "%s\\n" "${2#*=}" >"/lab/nvram/${2%%=*}";; esac\n')
     # The emulator would say that the kernel is a 32-bit one.
@@ -261,9 +265,86 @@ def scenario(model):
         expect(f"removed: {what} as before", [f"-{line}" for line in old if line not in new] + [f"+{line}" for line in new if line not in old], [])
 
 
+# The pages, as the firmware's other web server gives them to a browser
+
+TYPES = {".asp": "text/html; charset=utf-8", ".xml": "text/xml; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".gif": "image/gif", ".svg": "image/svg+xml"}
+# What that server puts in the place of its tags, as far as the frame around a plugin's page needs it
+TAGS = {"get_header_info": f'{{"host": "{lab.ROUTER}", "current_page": "Module_airbox.asp"}}', "uptime": "Sun, 20 Dec 2026 12:00:00 +0800(86400 secs since boot)",
+        **dict.fromkeys(("networkmap_page", "rel_index_page", "abs_index_page"), "index.asp"), **dict.fromkeys(("check_pw", "get_wan_unit"), "0"),
+        **dict.fromkeys(("wan_ipv6_network", "get_wl_channel_list_5g"), "{}"), **dict.fromkeys(("wl_get_guestnetwork", "wl_control_channel", "wl_extent_channel"), "[]"), "wl_auth_list": "",
+        "shown_language_css": '<li><dl><a href="#"><dt id="selected_lang"></dt></a></dl></li>'}
+
+
+def nvram(name):
+    path = FW / "lab/nvram" / name
+    return path.read_text().strip() if path.is_file() else ""
+
+
+def render(text, words):
+    def tag(match):
+        name, arguments = match[1], re.findall(r'"([^"]*)"', match[2])
+        if name.startswith("nvram_"):
+            value = nvram(arguments[-1])
+            return urllib.parse.quote(value) if name == "nvram_char_to_ascii" else value
+        # Between quotes nothing, elsewhere an object, so that the script stays one.
+        return TAGS.get(name, "" if text[match.start() - 1] in "'\"`" or name.startswith("get_") and "parameter" in name else "{}")
+    text = re.sub(r"<%\s*(\w+)\((.*?)\);?\s*%>", tag, text, flags=re.S)
+    return re.sub(r"<#(\d+)#>", lambda match: words[int(match[1])], text)
+
+
+class Pages(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        path = posixpath.normpath(path)
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try:
+            if path.startswith(("/_api", "/_upload", "/_temp/")):
+                answer, kind = request(self.path, body, self.headers["Content-Type"]), "application/json"
+            elif path == "/lab/config":
+                answer, kind = lab.config(install=False).encode(), "application/json"
+            elif path == "/lab/ways":
+                answer, kind = json.dumps([lab.web("www.example.org"), lab.web("www.example.net")]).encode(), "application/json"
+            elif path == "/lab/skin":
+                (FW / "lab/nvram/sc_skin").write_text(query + "\n")
+                answer, kind = b"", "text/plain"
+            else:
+                file = next(found for found in (FW / "jffs/.koolshare" / path[1:], FW / "jffs/.koolshare/webs" / path[1:], FW / "www" / path[1:]) if found.is_file())
+                answer, kind = file.read_bytes(), TYPES.get(file.suffix, "application/octet-stream")
+                if "charset" in kind:
+                    answer = render(answer.decode(errors="replace"), self.server.words).encode()
+            self.send_response(200)
+        except StopIteration:
+            self.send_response(404)
+            answer, kind = b"", "text/plain"
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+
+    do_POST = do_GET
+
+    def log_message(self, *_):
+        pass
+
+
+def pages(model, server):
+    """Install the package and serve its page, until the container ends."""
+    lab.build(plugin=False)
+    boot(model)
+    lab.RUN, lab.ROOT = FW / "var/run/airbox", FW / "jffs/.koolshare"
+    install()
+    server.words = (FW / "www/CN.dict").read_text(encoding="utf-8-sig", errors="replace").split("\n")
+    print("the pages are ready", flush=True)
+    server.serve_forever()
+
+
 def main():
     try:
-        scenario(sys.argv[1])
+        if sys.argv[2:] == ["pages"]:
+            # It listens outside of the lab's networks, where the container's port leads.
+            pages(sys.argv[1], http.server.ThreadingHTTPServer(("0.0.0.0", 8000), Pages))
+        else:
+            scenario(sys.argv[1])
     except Exception as error:
         lab.failures.append(str(error))
         print(f"FAIL  {type(error).__name__}: {error}", flush=True)
