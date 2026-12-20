@@ -73,7 +73,7 @@ const SAY = {
   no_upload: '上传没有成功，请再试一次', bad_request: '插件不认识这个操作，请刷新页面' };
 const said = error => SAY[error.code] || SAY.offline;
 
-let number = Math.floor(Math.random() * 9e7);
+let number = Math.floor(Math.random() * 9e7), changes = 0;
 async function ask(url, options = {}) {
   let answer;
   try { answer = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(20000), ...options }); } catch { throw new Refused('offline'); }
@@ -90,6 +90,7 @@ async function call(...params) {
   if (result === -403) throw new Refused('login');
   try { if (typeof result === 'string') result = JSON.parse(result); } catch { throw new Refused('offline'); }
   if (!result || !result.ok) throw new Refused(result && result.error || 'offline');
+  if (params[0] !== 'poll' && params[0] !== 'read') changes++;
   return result;
 }
 const wire = name => btoa(String.fromCharCode(...new TextEncoder().encode(name))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -204,12 +205,18 @@ async function poll() {
   if (document.hidden) return;
   if (polling) { timer = setTimeout(poll, 100); return; }
   polling = true;
-  const whole = full; full = false;
-  try { take(await call('poll', at, whole ? 1 : 0), whole); S.lost = ''; }
-  catch (error) { full = full || whole; S.lost = error.code === 'login' ? '登录已过期，请刷新页面重新登录' : '连不上路由器，正在重试…'; }
+  const whole = full, before = changes; full = false;
+  let old = false;
+  try {
+    const answer = await call('poll', at, whole ? 1 : 0);
+    // What the page has changed meanwhile may not be in this answer yet. The next one has it all.
+    old = changes !== before;
+    if (old) full = full || whole; else take(answer, whole);
+    S.lost = '';
+  } catch (error) { full = full || whole; S.lost = error.code === 'login' ? '登录已过期，请刷新页面重新登录' : '连不上路由器，正在重试…'; }
   polling = false;
   head();
-  if (!document.hidden) timer = setTimeout(poll, full && !S.lost ? 0 : busy() ? 1000 : 3000);
+  if (!document.hidden) timer = setTimeout(poll, old || full && !S.lost ? 0 : busy() ? 1000 : 3000);
 }
 function take(answer, whole) {
   const before = S.phase;
@@ -375,7 +382,7 @@ async function use(c) {
   c.slot = ''; rows(); head();
   if (S.active !== old) { const now = active(); if (now && now.saved === null) load(now); }
 }
-async function poll_full() { full = true; while (polling) await wait(50); await poll(); }
+async function poll_full() { full = true; do { while (polling) await wait(50); await poll(); } while (full && !S.lost && !document.hidden); }
 
 function rename(c) {
   closeMenu();
