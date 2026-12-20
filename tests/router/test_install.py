@@ -1,0 +1,341 @@
+"""Installing, upgrading and removing: plugin/install.sh and plugin/uninstall.sh."""
+from pathlib import Path
+import shutil
+import sys
+
+from cores import BETA, STABLE, CoreSource
+from support import REPO, main
+
+sys.path.insert(0, str(REPO / "tools"))
+import package
+
+NEW = "1.15.0-beta.4-r1"
+
+
+class InstallTests(CoreSource):
+    loads_plugin = False
+
+    def setUp(self):
+        super().setUp()
+        self.virtual_time()
+        # A router without the plugin, but with a software center and another plugin.
+        shutil.rmtree(self.root)
+        for name, text in {"scripts/base.sh": "#!/bin/sh\n", "scripts/other_airbox.sh": "#!/bin/sh\n", "init.d/S99other.sh": "#!/bin/sh\n",
+                           "webs/Module_other.asp": "other", "res/icon-other.png": "png", "configs/other/a.json": "{}"}.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.store("dbus", {"softcenter_module_other_install": "1", "other_enable": "1"})
+        self.store("nvram", {"wan0_state_t": "2", "ntp_ready": "1", "ipv6_service": "disabled", "odmpid": "RT-AX86U_PRO"})
+        (self.web / "other.txt").write_text("mine")
+        self.bare = self.state()
+
+    def unpack(self, platform="hnd64", version=NEW, **arguments):
+        """Put a package where the software center unpacks it, with stand-ins for its cores."""
+        shutil.rmtree(self.dir / "airbox", ignore_errors=True)
+        cores = {}
+        for arch in package.PLATFORMS[platform][1]:
+            data = self.program(version, "lite", arch, **arguments)
+            core = self.dir / f"core-{arch}"
+            core.write_bytes(data)
+            cores[arch] = core, self.line(version, "lite", arch, data)
+        package.stage(self.dir / "airbox", platform, cores)
+        return self.dir / "airbox"
+
+    def install(self, platform="hnd64", code=0, **arguments):
+        """Install as the software center does, which first removes the version that is registered."""
+        folder = self.unpack(platform, **arguments)
+        self.sh("dbus remove softcenter_module_airbox_version")
+        result = self.run_sh('exec "$1"', str(folder / "install.sh"))
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        # What the software center does after exit code 1.
+        if code == 1:
+            self.sh("dbus remove softcenter_module_airbox_install")
+        return result.stdout
+
+    def uninstall(self):
+        result = self.run_sh('exec "$AIRBOX_ROOT/scripts/uninstall_airbox.sh"')
+        self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
+        return result.stdout
+
+    def state(self, *without):
+        """Everything on the router that the plugin could change."""
+        files = {}
+        for top in (self.root, self.web, self.run_dir.parent):
+            for path in sorted(top.rglob("*")):
+                name = str(path.relative_to(self.dir))
+                files[name] = oct(path.stat().st_mode & 0o777) + (path.read_bytes().hex() if path.is_file() else "/")
+        net = {name: value for name, value in self.load("net").items() if name in ("iptables", "ip6tables", "rules4", "rules6", "routes")}
+        kernel = {str(path): path.read_text() for path in (self.proc / "sys").rglob("*") if path.is_file()}
+        found = {"files": files, "dbus": self.load("dbus"), "cru": self.load("cru"), "net": net, "kernel": kernel,
+                 "processes": [line for line in self.processes() if "/airbox/install.sh" not in line]}
+        return {name: value for name, value in found.items() if name not in without}
+
+    def mode(self, name):
+        return (self.root / name).stat().st_mode & 0o777
+
+    def core_info(self):
+        return " ".join((self.root / "airbox/core/info").read_text().split()[1:4])
+
+    # A fresh install
+
+    def test_fresh_install(self):
+        out = self.install()
+        self.assertEqual(self.core_info(), f"{NEW} lite arm64")
+        self.assertIn("Airbox 0.1.0", out)
+        dbus = self.load("dbus")
+        self.assertEqual({key.removeprefix("softcenter_module_airbox_"): value for key, value in dbus.items() if key.startswith("softcenter_module_airbox_")},
+                         {"install": "1", "version": "0.1.0", "name": "airbox", "title": "Airbox", "author": "thetapilla",
+                          "description": "一份 sing-box 配置决定分流，直连流量留在内核", "link": "https://github.com/thetapilla/airbox-koolshare"})
+        self.assertEqual(dbus["airbox_enable"], "0")
+        self.assertEqual({key: value for key, value in dbus.items() if "airbox" not in key}, self.bare["dbus"])
+        for name in ("scripts/airbox_api", "scripts/airbox_service", "init.d/S98airbox.sh", "init.d/N98airbox.sh", "scripts/uninstall_airbox.sh", "airbox/core/sing-box"):
+            self.assertEqual(self.mode(name), 0o755, name)
+        for name in ("webs/Module_airbox.asp", "res/airbox.js", "res/airbox.css", "res/icon-airbox.png", "airbox/release.pem", "airbox/LICENSE", "airbox/NOTICE"):
+            self.assertEqual(self.mode(name), 0o644, name)
+        # Nothing runs, and nothing of the installation stays.
+        self.assertEqual((self.processes(), self.load("net")["iptables"]), ([], self.bare["net"]["iptables"]))
+        self.assertEqual([path.name for path in self.root.iterdir() if path.name.startswith(".")], [])
+        # And it works from here.
+        self.config("home.json")
+        (self.root / "configs/airbox/.active").write_text("home.json\n")
+        self.store("core", {})
+        self.assertEqual(self.sh('exec "$AIRBOX_ROOT/scripts/airbox_api" 0 on'), '{"ok":true,"task":"0"}\n')
+        self.assertEqual(self.phase(), "running")
+
+    def test_architecture(self):
+        for machine, platform, arch in (("aarch64", "universal", "arm64"), ("armv7l", "universal", "arm"), ("aarch64", "hnd", "arm"), ("armv7l", "hnd", "arm"),
+                                        ("aarch64", "hnd64", "arm64")):
+            with self.subTest(f"{platform} on {machine}"):
+                self.machine(machine)
+                self.install(platform)
+                self.assertEqual(self.core_info(), f"{NEW} lite {arch}")
+                self.uninstall()
+        self.machine("armv7l")
+        self.store("core", {})
+        before, calls = self.state(), len(self.calls("core"))
+        self.assertIn("32 位", self.install("hnd64", code=1))
+        self.assertEqual(self.state(), before)
+        # No program of the package was run.
+        self.assertEqual(len(self.calls("core")), calls)
+
+    def test_models(self):
+        for model, platform, fits in (("TX-AX6000", "mtk", True), ("TX-AX6000", "universal", True), ("RT-AX86U_PRO", "mtk", False), ("TX-AX6000", "hnd64", False),
+                                      ("RT-AX89X", "qca", True), ("ZenWiFi_BD4", "ipq32", True), ("TUF_6500", "universal", False)):
+            with self.subTest(f"{platform} on {model}"):
+                self.store("nvram", {"odmpid": model, "ipv6_service": "disabled"})
+                before = self.state()
+                self.install(platform, code=0 if fits else 1)
+                if fits:
+                    self.uninstall()
+                self.assertEqual(self.state(), before)
+
+    def test_missing_kernel_feature_stops_the_install(self):
+        (self.proc / "net/ip_tables_matches").write_text("conntrack\nconnmark\nmark\n")
+        before = self.state()
+        self.assertIn("addrtype", self.install(code=1))
+        self.assertEqual(self.state(), before)
+
+    def test_damaged_package_is_refused(self):
+        for what in ("changed", "missing", "added"):
+            with self.subTest(what):
+                folder = self.unpack()
+                script = folder / "scripts/airbox_net.sh"
+                {"changed": lambda: script.write_text(script.read_text() + "#"), "missing": script.unlink, "added": lambda: (folder / "scripts/extra").write_text("")}[what]()
+                before = self.state()
+                result = self.run_sh('exec "$1"', str(folder / "install.sh"))
+                self.assertEqual((result.returncode, self.state()), (1, before), result.stdout)
+                self.assertIn("安装包不完整", result.stdout)
+
+    def test_the_same_folder_installs_twice(self):
+        folder = self.unpack()
+        for _ in range(2):
+            result = self.run_sh('exec "$1"', str(folder / "install.sh"))
+            self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
+
+    # An upgrade
+
+    def test_upgrade_keeps_the_core(self):
+        for name, edition, arch in (("1.15.0-alpha.9-r1", "lite", "arm64"), ("1.16.0-alpha.1-r1", "lite", "arm64"), (BETA, "full", "arm64"), (BETA, "lite", "arm")):
+            with self.subTest(f"{name} {edition} {arch}"):
+                self.install()
+                self.have(name, edition, arch)
+                self.config("home.json")
+                (self.root / "configs/airbox/.active").write_text("home.json\n")
+                self.store("dbus", {**self.load("dbus"), "airbox_enable": "1", "airbox_channel": "alpha"})
+                self.store("core", {})
+                self.service("start")
+                self.reach("running")
+                kept = {path: path.read_bytes() for folder in ("airbox/core", "configs/airbox") for path in (self.root / folder).iterdir()}
+                # A file of the old version that the new one no longer has.
+                (self.root / "scripts/airbox_retired.sh").write_text("#!/bin/sh\n")
+                self.install()
+                self.assertEqual({path: path.read_bytes() for path in kept}, kept)
+                self.assertEqual(self.phase(), "running")
+                dbus = self.load("dbus")
+                self.assertEqual((dbus["airbox_enable"], dbus["airbox_channel"], dbus["softcenter_module_airbox_version"]), ("1", "alpha", "0.1.0"))
+                self.assertFalse((self.root / "scripts/airbox_retired.sh").exists())
+                self.uninstall()
+                self.store("dbus", self.bare["dbus"])
+
+    def test_upgrade_of_a_stopped_plugin_does_not_start_it(self):
+        self.install()
+        self.install()
+        self.assertEqual((self.phase(), self.load("dbus")["airbox_enable"], self.core_calls("run")), ("stopped", "0", 0))
+
+    def test_broken_core_is_repaired(self):
+        for what in ("missing", "does not run"):
+            with self.subTest(what):
+                self.install()
+                self.have(STABLE, "full", "arm64")
+                core = self.root / "airbox/core/sing-box"
+                core.unlink() if what == "missing" else core.write_bytes(b"\x7fELF broken")
+                self.install()
+                self.assertEqual(self.core_info(), f"{NEW} lite arm64")
+                self.assertEqual(self.sh('"$AIRBOX_ROOT/airbox/core/sing-box" version').splitlines()[0], "sing-box version 1.15.0-beta.4")
+                self.uninstall()
+
+    # Failures
+
+    def failing(self, command):
+        """Let the call of COMMAND whose number or parameter is in the file "fail" go wrong. Returns a function that counts the calls."""
+        program, count, real = self.bin / command, self.dir / f"count-{command}", Path("/opt/busybox") / command
+        if program.exists():
+            # A stand-in knows what it is by its name.
+            real = self.dir / "real" / command
+            real.parent.mkdir()
+            program.rename(real)
+        # Both ends of a pipe may call it at the same time.
+        program.write_text(f'#!/opt/busybox/ash\nexec 8>>{count}.lock; flock -x 8\nread -r n <{count}; n=$((n + 1)); echo $n >{count}\nexec 8>&-\n'
+                           f'read -r fail <{self.dir}/fail\ncase " $n $* " in *" $fail "*) exit 1;; esac\nexec {real} "$@"\n')
+        program.chmod(0o755)
+
+        def calls(reset=False):
+            found = int(count.read_text()) if count.exists() else 0
+            if reset:
+                count.write_text("0\n")
+            return found
+        calls(reset=True)
+        (self.dir / "fail").write_text("0\n")
+        return calls
+
+    def undone(self, command, upgrade, step=1):
+        """Let every call of COMMAND fail in turn, or every STEP-th. Each time everything has to be as it was."""
+        if upgrade:
+            self.install()
+            self.config("home.json")
+            (self.root / "configs/airbox/.active").write_text("home.json\n")
+        calls = self.failing(command)
+        before, number = self.state(), 1 - step
+        while True:
+            number += step
+            (self.dir / "fail").write_text(f"{number}\n")
+            folder = self.unpack()
+            # Anything that came with the new version must be gone again.
+            calls(reset=True)
+            result = self.run_sh('exec "$1"', str(folder / "install.sh"))
+            made = calls(reset=True)
+            (self.dir / "fail").write_text("0\n")
+            if made < number:
+                self.assertEqual(result.returncode, 0, result.stdout)
+                break
+            with self.subTest(f"call {number} of {command}"):
+                if result.returncode:
+                    self.assertEqual((result.returncode, result.stderr), (2 if upgrade else 1, ""), result.stdout)
+                    self.assertEqual(self.state(), before, result.stdout)
+                else:
+                    # A call that does not matter: the installation is complete.
+                    if upgrade:
+                        self.assertEqual(self.state(), before, result.stdout)
+                    else:
+                        self.uninstall()
+                        self.assertEqual(self.state(), self.bare)
+        self.assertGreater(number, 1)
+        if command == "dbus":
+            self.assertEqual("softcenter_module_airbox_install" in self.load("dbus"), True)
+
+    def test_undo_finds_every_setting(self):
+        self.failing("dbus")
+        (self.dir / "fail").write_text("softcenter_module_airbox_install=1\n")
+        (self.dir / "dbus-slow").touch()
+        self.assertIn("登记不了", self.install(code=1))
+        self.assertEqual(self.load("dbus"), self.bare["dbus"])
+
+    def test_failed_install_is_undone_mv(self):
+        self.undone("mv", upgrade=False)
+
+    def test_failed_install_is_undone_cp(self):
+        self.undone("cp", upgrade=False)
+
+    def test_failed_install_is_undone_mkdir(self):
+        self.undone("mkdir", upgrade=False)
+
+    def test_failed_install_is_undone_dbus(self):
+        self.undone("dbus", upgrade=False)
+
+    def test_failed_upgrade_is_undone_mv(self):
+        self.undone("mv", upgrade=True, step=3)
+
+    def test_failed_upgrade_is_undone_cp(self):
+        self.undone("cp", upgrade=True)
+
+    def test_failed_upgrade_is_undone_dbus(self):
+        self.undone("dbus", upgrade=True)
+
+    def test_upgrade_that_cannot_start_is_undone(self):
+        self.install()
+        self.config("home.json")
+        (self.root / "configs/airbox/.active").write_text("home.json\n")
+        self.store("dbus", {**self.load("dbus"), "airbox_enable": "1"})
+        self.store("core", {"plans": [{}, {"fail": "start service: no"}]})
+        self.service("start")
+        self.reach("running")
+        # The installer looks so seldom that it would miss a failure that the next attempt makes up for.
+        usleep = self.bin / "usleep"
+        usleep.write_text(usleep.read_text().replace("\n", "\ncase $(tr '\\0' ' ' </proc/$PPID/cmdline) in *airbox/install.sh*) /opt/busybox/usleep 1500000;; esac\n", 1))
+        marker = self.root / "scripts/airbox_lib.sh"
+        marker.write_text(marker.read_text() + "# old\n")
+        self.assertIn("start service: no", self.install(code=2))
+        self.assertTrue(marker.read_text().endswith("# old\n"))
+        self.reach("running")
+        self.assertEqual((self.core_calls("run"), self.load("dbus")["softcenter_module_airbox_version"], self.load("dbus")["softcenter_module_airbox_install"]), (3, "0.1.0", "1"))
+
+    def test_no_space(self):
+        (self.bin / "df").write_text('#!/opt/busybox/ash\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/mtdblock9 47104 46000 1104 98% /jffs"\n')
+        (self.bin / "df").chmod(0o755)
+        before = self.state()
+        self.assertIn("存储空间不够", self.install(code=1))
+        self.assertEqual(self.state(), before)
+
+    # Removing
+
+    def test_uninstall_leaves_nothing(self):
+        self.install()
+        self.config("home.json")
+        (self.root / "configs/airbox/.active").write_text("home.json\n")
+        self.store("core", {})
+        self.sh('exec "$AIRBOX_ROOT/scripts/airbox_api" 0 on')
+        # The core replaced, files that the core wrote, and a config that the page is reading.
+        self.have(STABLE, "full", "arm64")
+        (self.root / "airbox/work/cache.db").write_text("x")
+        self.sh('AIRBOX_LEND=600 "$AIRBOX_ROOT/scripts/airbox_api" 0 read aG9tZS5qc29u')
+        self.sh("dbus set airbox_channel=alpha")
+        self.assertEqual(self.phase(), "running")
+        (self.dir / "dbus-slow").touch()
+        out = self.uninstall()
+        self.assertIn("已卸载", out)
+        state, bare = self.state("processes"), {name: value for name, value in self.bare.items() if name != "processes"}
+        self.assertEqual(state, bare)
+        # Only the timer of the lent copy is left, which has nothing to remove any more.
+        self.assertEqual([line for line in self.processes() if "sleep" not in line], [])
+
+    def test_uninstall_of_a_damaged_plugin(self):
+        self.install()
+        (self.root / "scripts/airbox_lib.sh").unlink()
+        self.uninstall()
+        self.assertEqual(self.state(), self.bare)
+
+
+if __name__ == "__main__":
+    main()

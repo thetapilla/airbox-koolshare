@@ -1,0 +1,49 @@
+"""The rules that sing-box installs with auto_redirect for a tun that covers br0."""
+
+CHAINS = {"nat": ["prerouting", "cont-6", "local-7"], "mangle": ["prerouting-prematch", "prerouting-mark", "include-3", "cont-1", "local-2"],
+          "filter": ["input", "reset"]}
+JUMPS = {"nat": [("PREROUTING", "-j sing-box-prerouting")],
+         "mangle": [("PREROUTING", "-j sing-box-prerouting-prematch"), ("PREROUTING", "-p udp -j sing-box-prerouting-mark"),
+                    ("PREROUTING", "-p icmp -j sing-box-prerouting-mark")],
+         "filter": [("INPUT", "-j sing-box-input"), ("INPUT", "-j sing-box-reset"), ("OUTPUT", "-j sing-box-reset"), ("FORWARD", "-j sing-box-reset")]}
+REDIRECT_TABLE, TUN_TABLE = "734512", "2022"
+
+
+def policy(start=9000, fallback=32768, redirect=REDIRECT_TABLE):
+    return [[1, f"from all lookup {redirect}"], [start, f"from all fwmark 0x2024/0x2025 goto {start + 2}"],
+            [start + 1, f"from all fwmark 0x2023 lookup {TUN_TABLE}"], [start + 2, "from all nop"],
+            [fallback, f"not from all fwmark 0x2024/0x2025 lookup {TUN_TABLE}"]]
+
+
+def install(net, **numbers):
+    """Add the rules to the state "net" of the stand-ins."""
+    for tool, tables in (("iptables", CHAINS), ("ip6tables", {name: CHAINS[name] for name in ("mangle", "filter")})):
+        for table, chains in tables.items():
+            for chain in chains:
+                net[tool][table]["sing-box-" + chain] = ["-i lo -j RETURN"]
+            net[tool][table]["sing-box-" + chains[0]].append(f"-j sing-box-{chains[-1]}")
+            for chain, rule in reversed(JUMPS[table]):
+                net[tool][table][chain].insert(0, rule)
+    for family in "46":
+        net["rules" + family] += policy(**numbers)
+    net["routes"][numbers.get("redirect", REDIRECT_TABLE)] = ["local 127.0.0.1 dev br0"]
+
+
+def remove(net, **numbers):
+    """Take them away again, as far as they are there."""
+    for tool in ("iptables", "ip6tables"):
+        for chains in net[tool].values():
+            for chain in [name for name in chains if name.startswith("sing-box-")]:
+                del chains[chain]
+            for chain, rules in chains.items():
+                chains[chain] = [rule for rule in rules if " -j sing-box-" not in " " + rule]
+    for family in "46":
+        net["rules" + family] = [rule for rule in net["rules" + family] if rule not in policy(**numbers)]
+    net["routes"].pop(numbers.get("redirect", REDIRECT_TABLE), None)
+
+
+def jumps(net):
+    """Every jump into the core's chains, with the number of times that it is there."""
+    found = [(tool, table, chain, rule) for tool in ("iptables", "ip6tables") for table, chains in net[tool].items()
+             for chain, rules in chains.items() if not chain.startswith("sing-box-") for rule in rules if " -j sing-box-" in " " + rule]
+    return {jump: found.count(jump) for jump in found}
