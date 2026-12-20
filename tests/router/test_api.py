@@ -1,0 +1,330 @@
+"""The page's interface: plugin/scripts/airbox_api."""
+import base64
+import json
+import os
+import signal
+import time
+
+from cores import BETA, STABLE, CoreSource
+from support import BUSYBOX, main
+
+ODD = '家里 的$(touch x)"配置".json'
+
+
+def wire(name):
+    return base64.urlsafe_b64encode(name.encode()).decode().rstrip("=")
+
+
+class ApiTests(CoreSource):
+    def setUp(self):
+        super().setUp()
+        self.virtual_time()
+        self.store("dbus", {"airbox_enable": "0"})
+        # The virtual clock would take a lent copy away at once.
+        self.env["AIRBOX_LEND"] = "600"
+        self.conf = self.root / "configs/airbox"
+        self.number = 4710
+
+    # Calls
+
+    def call(self, *params):
+        """Call the script as the software center does, and return its answer. It may go on working."""
+        self.number += 1
+        number = str(self.number)
+        process = self.start('exec "$AIRBOX_ROOT/scripts/airbox_api" "$@"', number, *params)
+
+        def answer():
+            replies = self.load("replies").get("list", []) if (self.dir / "replies.json").exists() else []
+            found = [reply["body"] for reply in replies if reply["url"] == f"http://127.0.0.1:3030/_resp/{number}"]
+            if not found and process.poll() is not None and process.returncode:
+                self.fail(f"{params}: exit code {process.returncode}\n{process.stderr.read()}")
+            return found
+        body = self.until(answer, f"the answer to {params}")[0]
+        self.assertLessEqual(len(body.encode()), 24 << 10)
+        return json.loads(json.loads(f'"{body}"'))
+
+    def poll(self, at="0:0", full="0"):
+        return self.call("poll", at, full)
+
+    def task(self, *params):
+        """Start an action that takes longer, and return its result."""
+        answer = self.call(*params)
+        self.assertEqual(answer, {"ok": True, "task": str(self.number)}, params)
+        number = answer["task"]
+        return self.until(lambda: (task := self.poll()["task"])["id"] == number and task["state"] != "running" and task, f"the end of {params}", 40)
+
+    def upload(self, text, number="81"):
+        (self.web / f"airbox-{number}.up").write_text(text)
+        return number
+
+    # Polling
+
+    def test_poll(self):
+        self.sh("ab_log info 你好; ab_phase_set gaveup config 'bad \"x\"'")
+        answer = self.poll(full="1")
+        info = (self.installed.parent / "info").read_text().split()
+        self.assertEqual({name: answer[name] for name in ("ok", "phase", "reason", "text", "enabled", "task", "active", "channel", "dpi", "memory")},
+                         {"ok": True, "phase": "gaveup", "reason": "config", "text": 'bad "x"', "enabled": False, "task": None, "active": "home.json",
+                          "channel": "beta", "dpi": False, "memory": 0})
+        self.assertEqual(answer["core"], {"id": BETA, "edition": "lite", "arch": "arm64", "size": int(info[4])})
+        self.assertEqual([config["name"] for config in answer["configs"]], ["home.json"])
+        self.assertLess(abs(answer["configs"][0]["time"] - time.time()), 60)
+        self.assertEqual(answer["configs"][0]["size"], (self.conf / "home.json").stat().st_size)
+        # Without the second part only what changes by itself.
+        self.assertFalse({"configs", "core", "channel", "dpi"} & set(self.poll()))
+
+    def test_poll_tells_how_long_the_core_runs_and_how_much_memory_it_takes(self):
+        self.store("dbus", {"airbox_enable": "1"})
+        self.service("start")
+        self.reach("running")
+        since = int((self.run_dir / "phase").read_text().split("|")[1])
+        (self.proc / "uptime").write_text(f"{since + 754}.50 1.00\n")
+        answer = self.poll()
+        self.assertEqual((answer["phase"], answer["for"], answer["enabled"]), ("running", 754, True))
+        self.assertGreater(answer["memory"], 1000)
+
+    def test_poll_notices_ai_protection(self):
+        (self.proc / "modules").write_text("tdts_udb 12345 2 - Live 0x0 (P)\ntdts 999 1 tdts_udb, Live 0x0\n")
+        self.assertTrue(self.poll(full="1")["dpi"])
+
+    def test_poll_is_cheap(self):
+        self.store("dbus", {"airbox_enable": "1"})
+        self.service("start")
+        self.reach("running")
+        for number in range(31):
+            (self.conf / f"{number} \"x\".json").write_text("{}")
+        # Programs that are not stand-ins count too.
+        counted = self.dir / "counted"
+        counted.mkdir()
+        for applet in BUSYBOX.iterdir():
+            (counted / applet.name).write_text(f'#!/opt/busybox/ash\necho {applet.name} >>"$AIRBOX_FAKES/used"\nexec /opt/busybox/{applet.name} "$@"\n')
+            (counted / applet.name).chmod(0o755)
+        self.env["AIRBOX_PATH"] = f"{self.bin}:{counted}"
+        for full in ("0", "1"):
+            before = len(self.calls())
+            (self.dir / "used").write_text("")
+            self.poll(full=full)
+            used = [call[0] for call in self.calls()[before:]] + (self.dir / "used").read_text().split()
+            self.assertNotIn("core", used)
+            self.assertLessEqual(len(used), 8, used)
+
+    def test_poll_returns_only_new_log_lines(self):
+        self.sh("ab_log info one")
+        first = self.poll()["log"]
+        self.assertTrue(first["reset"])
+        self.assertEqual([line.split("\t")[1:] for line in first["text"].splitlines()], [["i", "one"]])
+        self.sh('ab_log warn "two \\"2\\""')
+        second = self.poll(first["at"])["log"]
+        self.assertFalse(second["reset"])
+        self.assertEqual([line.split("\t")[1:] for line in second["text"].splitlines()], [["w", 'two "2"']])
+        self.assertEqual(self.poll(second["at"])["log"], {"at": second["at"], "reset": False, "text": ""})
+        # After the log was shortened the page reads it from the start.
+        self.sh("ab_log_trim")
+        self.assertTrue(self.poll(second["at"])["log"]["reset"])
+        self.assertEqual(self.call("log_clear"), {"ok": True})
+        third = self.poll(second["at"])["log"]
+        self.assertEqual((third["reset"], third["text"]), (True, ""))
+        for at in ("x", "1", "1:2:3", "-1:5", "$(id):0"):
+            self.assertTrue(self.poll(at)["log"]["reset"], at)
+
+    def test_long_logs_are_cut_at_the_old_end(self):
+        line = 'INFO "quoted" \\ and 中文 ' * 10
+        (self.run_dir / "log").parent.mkdir(exist_ok=True)
+        self.sh(":")
+        (self.run_dir / "log").write_text("".join(f"1797740000\tc\t{number} {line}\n" for number in range(700)))
+        for number in range(31):
+            (self.conf / ("长" * 58 + f"{number:02}.json")).write_text("{}")
+        for full in ("0", "1"):
+            answer = self.poll(full=full)
+            rows = answer["log"]["text"].splitlines()
+            self.assertGreater(len(rows), 10)
+            self.assertEqual([row.split("\t")[2].split()[0] for row in rows], [str(number) for number in range(700 - len(rows), 700)])
+            self.assertEqual(self.poll(answer["log"]["at"])["log"]["text"], "")
+        self.assertEqual(len(answer["configs"]), 32)
+
+    # Config files
+
+    def test_config_files(self):
+        self.assertEqual(self.call("add", wire(ODD), self.upload('{"log":{}}')), {"ok": True, "name": ODD})
+        self.assertEqual(self.call("copy", wire(ODD)), {"ok": True, "name": '家里 的$(touch x)"配置"-2.json'})
+        self.assertEqual(self.call("rename", wire('家里 的$(touch x)"配置"-2.json'), wire("b.json")), {"ok": True})
+        answer = self.call("read", wire(ODD))
+        self.assertEqual((self.web / answer["file"]).read_text(), '{"log":{}}')
+        self.assertEqual(self.call("remove", wire("b.json")), {"ok": True})
+        self.assertEqual({config["name"] for config in self.poll(full="1")["configs"]}, {"home.json", ODD})
+        self.assertEqual([str(path) for path in self.dir.rglob("x")], [])
+        log = (self.run_dir / "log").read_text()
+        for text in (f"已添加 {ODD}", "改名为 b.json", "已删除 b.json"):
+            self.assertIn(text, log)
+
+    def test_errors_of_config_files(self):
+        self.config("b.json")
+        for params, error in ((("remove", wire("home.json")), "in_use"), (("remove", wire("c.json")), "not_found"), (("rename", wire("b.json"), wire("home.json")), "exists"),
+                              (("rename", wire("b.json"), wire("b.txt")), "bad_name"), (("read", wire("../b.json")), "not_found"), (("copy", "%%%"), "bad_name"),
+                              (("add", wire("a/b.json"), self.upload("{}")), "bad_name"), (("add", wire("d.json"), "99"), "no_upload"),
+                              (("rename", wire("b.json")), "bad_name"), (("format_disk",), "bad_request"), ((), "bad_request")):
+            self.assertEqual(self.call(*params), {"ok": False, "error": error}, params)
+
+    def test_upload_is_moved_at_once(self):
+        self.assertTrue(self.call("add", wire("a.json"), self.upload("{}"))["ok"])
+        self.assertFalse(self.call("add", wire("a.txt"), self.upload("{}", "82"))["ok"])
+        # Nothing of it stays where the page can read it, nor in the run directory.
+        self.assertEqual(list(self.web.iterdir()), [])
+        self.until(lambda: not [path for path in self.run_dir.iterdir() if path.name.startswith("upload")], "the uploaded files to go")
+        other = self.web / "other.txt"
+        other.write_text("mine")
+        for number in ("../other.txt", "x", "81 82", "*"):
+            self.assertEqual(self.call("add", wire("b.json"), number), {"ok": False, "error": "no_upload"})
+        self.assertEqual(other.read_text(), "mine")
+
+    # Actions that take longer
+
+    def test_switch_on_and_off(self):
+        task = self.task("on")
+        self.assertEqual((task["kind"], task["state"], task["message"]), ("on", "ok", ""))
+        self.assertEqual((self.phase(), self.load("dbus")["airbox_enable"]), ("running", "1"))
+        self.assertEqual(self.task("restart")["state"], "ok")
+        self.assertEqual(self.core_calls("run"), 2)
+        self.assertEqual(self.task("off")["state"], "ok")
+        self.assertEqual((self.phase(), self.load("dbus")["airbox_enable"]), ("stopped", "0"))
+        self.assertIn("已停止，规则已撤掉", (self.run_dir / "log").read_text())
+
+    def test_a_start_that_fails(self):
+        self.config("home.json", fail="create service: no such outbound")
+        task = self.task("on")
+        self.assertEqual((task["state"], task["message"]), ("failed", "create service: no such outbound"))
+        # The switch stays on: the next start may work.
+        self.assertEqual(self.load("dbus")["airbox_enable"], "1")
+
+    def test_long_actions_return_first(self):
+        self.config("travel.json", delay=0.5)
+        self.task("on")
+        answer = self.call("use", wire("travel.json"))
+        self.assertEqual((answer, self.core_calls("run")), ({"ok": True, "task": str(self.number)}, 1))
+        number = answer["task"]
+        self.assertEqual({name: self.poll()["task"][name] for name in ("id", "kind", "state", "name")}, {"id": number, "kind": "use", "state": "running", "name": "travel.json"})
+        task = self.until(lambda: (task := self.poll()["task"])["state"] != "running" and task, "the switch")
+        self.assertEqual((task["id"], task["state"], self.poll(full="1")["active"]), (number, "ok", "travel.json"))
+
+    def test_second_action_is_busy(self):
+        self.config("travel.json", delay=1)
+        self.task("on")
+        self.assertTrue(self.call("use", wire("travel.json"))["ok"])
+        for params in (("restart",), ("add", wire("a.json"), self.upload("{}")), ("remove", wire("home.json")), ("core_check", "beta", "lite")):
+            self.assertEqual(self.call(*params), {"ok": False, "error": "busy"}, params)
+        self.assertTrue(self.poll()["ok"])
+        self.until(lambda: self.poll()["task"]["state"] == "ok", "the switch")
+        self.assertTrue(self.call("add", wire("a.json"), self.upload("{}"))["ok"])
+
+    def test_an_action_whose_process_died(self):
+        self.config("travel.json", delay=3)
+        self.task("on")
+        self.call("use", wire("travel.json"))
+        os.kill(int((self.run_dir / "job").read_text()), signal.SIGKILL)
+        task = self.poll()["task"]
+        self.assertEqual((task["state"], task["message"]), ("failed", "操作意外中断"))
+        self.assertTrue(self.call("rename", wire("travel.json"), wire("trip.json"))["ok"])
+
+    def test_errors_have_positions(self):
+        self.task("on")
+        self.config("draft.json", '{\n  "log": {},\n  "inbounds": [ }\n}')
+        task = self.task("use", wire("draft.json"))
+        self.assertEqual((task["state"], task["row"], task["column"]), ("failed", 3, 17))
+        self.assertTrue(task["message"].startswith("decode config at draft.json: "), task["message"])
+        task = self.task("check", wire("home.json"), self.upload("[1,\n2"))
+        self.assertEqual((task["state"], task["row"], task["column"]), ("failed", 2, 2))
+        self.assertTrue(task["message"].startswith("decode config at home.json: "), task["message"])
+        # Words without a position have none.
+        self.config("draft.json", check="missing server")
+        task = self.task("check", wire("draft.json"), "-")
+        self.assertEqual((task["message"], "row" in task), ("missing server", False))
+        self.assertEqual(self.task("check", wire("home.json"), "-")["state"], "ok")
+
+    def test_save(self):
+        good, bad = json.dumps({"inbounds": [{"type": "tun"}], "new": 1}), json.dumps({"fake": {"check": "no outbound"}})
+        # A config that is not in use is saved in any case, and the check is only told.
+        self.config("draft.json")
+        task = self.task("save", wire("draft.json"), self.upload(bad))
+        self.assertEqual((task["state"], task["saved"], task["message"], (self.conf / "draft.json").read_text()), ("ok", True, "no outbound", bad))
+        # So is the selected one while the plugin is off.
+        task = self.task("save", wire("home.json"), self.upload(good))
+        self.assertEqual((task["state"], task["saved"], task["message"], self.core_calls("run")), ("ok", True, "", 0))
+        self.task("on")
+        task = self.task("save", wire("home.json"), self.upload(bad))
+        self.assertEqual((task["state"], task["saved"], task["message"], (self.conf / "home.json").read_text()), ("failed", False, "no outbound", good))
+        self.assertEqual(self.core_calls("run"), 1)
+        task = self.task("save", wire("home.json"), self.upload(good.replace("1", "2")))
+        self.assertEqual((task["state"], task["saved"], self.core_calls("run"), self.phase()), ("ok", True, 2, "running"))
+        # It was saved, but does not start.
+        task = self.task("save", wire("home.json"), self.upload(json.dumps({"fake": {"fail": "start service: port taken"}})))
+        self.assertEqual((task["state"], task["saved"], task["message"]), ("failed", True, "start service: port taken"))
+        self.assertEqual(self.call("save", wire("none.json"), self.upload(good)), {"ok": False, "error": "not_found"})
+        self.assertEqual(self.call("save", wire("home.json"), self.upload(" " * ((1 << 20) + 1))), {"ok": False, "error": "too_big"})
+        self.until(lambda: not [path for path in self.run_dir.iterdir() if path.name.startswith(("upload", "words"))], "the uploaded files to go")
+
+    # The core
+
+    def test_channel(self):
+        self.assertEqual(self.call("channel", "rc"), {"ok": True})
+        self.assertEqual(self.poll(full="1")["channel"], "rc")
+        self.assertEqual(self.call("channel", "nightly"), {"ok": False, "error": "bad_request"})
+        # Until somebody chooses, it is the channel that the installed core comes from.
+        self.store("dbus", {})
+        for name, channel in ((STABLE, "release"), ("1.15.0-rc.2-r1", "rc"), ("1.16.0-alpha.3-r2", "alpha")):
+            self.have(name, "lite", "arm64")
+            self.assertEqual(self.poll(full="1")["channel"], channel)
+
+    def test_core_check_and_update(self):
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        task = self.task("core_check", "release", "full")
+        size = int(self.offers[STABLE, "full", "arm64"].split()[4])
+        self.assertEqual({name: task.get(name) for name in ("state", "relation", "core", "edition", "arch", "size")},
+                         {"state": "ok", "relation": "newer", "core": STABLE, "edition": "full", "arch": "arm64", "size": size})
+        self.assertEqual(self.task("core_check", "rc", "lite")["relation"], "none")
+        self.task("on")
+        task = self.task("core_update", "release", "full")
+        self.assertEqual((task["kind"], task["state"], self.current(), self.phase()), ("core_update", "ok", f"{STABLE} full arm64", "running"))
+        self.assertEqual(self.task("core_check", "release", "full")["relation"], "same")
+
+    def test_errors_of_the_core(self):
+        self.offer(STABLE, rejects=True)
+        self.publish(release=STABLE)
+        self.task("core_check", "release", "lite")
+        task = self.task("core_update", "release", "lite")
+        self.assertEqual((task["state"], task["error"], task["message"]),
+                         ("failed", "rejected", "decode config at home.json: outbounds[0].old: json: unknown field"))
+        self.assertEqual(self.task("core_update", "release", "lite", "force")["state"], "ok")
+        (self.bin / "df").write_text("#!/opt/busybox/ash\necho x 1 1 -90000 1 /\n")
+        (self.bin / "df").chmod(0o755)
+        self.have(BETA, "lite", "arm64")
+        task = self.task("core_update", "release", "lite")
+        self.assertEqual((task["error"], task["message"]), ("no_space", str(91024)))
+        self.source.files = {}
+        self.assertEqual(self.task("core_check", "release", "lite")["error"], "offline")
+        for params in (("core_check", "nightly", "lite"), ("core_update", "beta", "huge"), ("core_update", "beta")):
+            self.assertEqual(self.call(*params), {"ok": False, "error": "bad_request"}, params)
+
+    def test_progress_of_a_download(self):
+        # Any process of that name will do as the one that downloads.
+        (self.dir / "airbox_api").write_text("#!/opt/busybox/ash\nsleep 600\n:\n")
+        (self.dir / "airbox_api").chmod(0o755)
+        self.sh("""AB_TASK=5; ab_stage download 9000000; printf 123456789 >"$RUN/new.core"; "$AIRBOX_FAKES/airbox_api" >/dev/null 2>&1 & echo $! >"$RUN/job" """)
+        task = self.poll()["task"]
+        self.assertEqual((task["stage"], task["size"], task["state"], task["done"]), ("download", 9000000, "running", 9))
+
+    # What is not from the page
+
+    def test_ids_that_are_not_numbers(self):
+        for number in ("", "x", "1;id", "1234567890123456"):
+            result = self.run_sh('exec "$AIRBOX_ROOT/scripts/airbox_api" "$@"', number, "off")
+            self.assertNotEqual(result.returncode, 0, number)
+        self.assertEqual(self.calls("curl"), [])
+
+    def test_command_line(self):
+        result = self.sh('exec "$AIRBOX_ROOT/scripts/airbox_api" 0 poll 0:0 1')
+        self.assertEqual(json.loads(result)["active"], "home.json")
+
+
+if __name__ == "__main__":
+    main()

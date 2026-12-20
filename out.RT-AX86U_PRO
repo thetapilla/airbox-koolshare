@@ -1,10 +1,4 @@
-good list accepted
-changed list refused
-release lite: none
-beta lite: different 1.15.0-beta.4-r1 lite arm 9142568 d0e1fad7bf5c52f7
-release full: none
-beta full: different 1.15.0-beta.4-r1 full arm 14818180 6644782c4ccd272
-hash and size match
-same 1.15.0-beta.4-r1 lite arm
-keep at /koolshare/airbox/core/sing-box.old
-info sing-box sing-box.old info sing-box core old
+{"ok":true,"phase":"stopped","for":237456,"reason":"","text":"","enabled":false,"memory":0,"task":null,"active":"家里 \"1\".json","configs":[{"size":2,"time":0,"name":"家里 \"1\".json"}],"core":{"id":"1.15.0-beta.4-r1","edition":"lite","arch":"arm64","size":9363456},"channel":"beta","dpi":false,"log":{"at":"100:26","reset":true,"text":"1797740000\ti\t你好 \"a\\b\"\n"}}
+{"ok":true,"phase":"stopped","for":237456,"reason":"","text":"","enabled":false,"memory":0,"task":null,"log":{"at":"100:26","reset":false,"text":"\ti\t你好 \"a\\b\"\n"}}
+{"ok":false,"error":"bad_request"}
+rc 1

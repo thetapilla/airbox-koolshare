@@ -74,7 +74,9 @@ ab_core_ready() {
     [ ! -f "$RUN/started" ] || return 0
     [ ! -f "$RUN/talks" ] || return 1
     [ $((AB_UPTIME - AB_BEGAN)) -lt 20 ] || return 0
-    [ "$AB_BOUND" = 1 ] || return 1
+    # Listing the rules takes several programs: once a second is enough.
+    [ "$AB_BOUND" = 1 ] && [ "$AB_UPTIME" != "$AB_LOOKED" ] || return 1
+    AB_LOOKED=$AB_UPTIME
     hooks=$(ab_hooks)
     if [ "$hooks" != "$AB_SEEN" ]; then
         AB_SEEN=$hooks AB_SEEN_AT=$AB_UPTIME
@@ -87,7 +89,7 @@ ab_core_ready() {
 # it ended instead, or when it has not reacted to a reload within LIMIT seconds.
 ab_settle() {
     local limit events
-    AB_SEEN=
+    AB_SEEN= AB_LOOKED=
     ab_uptime
     AB_BEGAN=$AB_UPTIME
     ab_events

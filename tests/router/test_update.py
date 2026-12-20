@@ -1,133 +1,15 @@
 """Replacing the core: plugin/scripts/airbox_update.sh."""
-import base64
-import contextlib
-import hashlib
-import http.server
 import subprocess
-import threading
 
-import fakes
+from cores import ALPHA, BETA, STABLE, CoreSource
 import network
-from support import Router, main
-
-BETA, ALPHA, STABLE = "1.15.0-beta.4-r1", "1.16.0-alpha.1-r1", "1.15.0-r1"
+from support import main
 
 
-class Source:
-    """GitHub and its mirror: one server with two folders of files."""
-
-    def __init__(self, test):
-        self.files, self.asked, self.broken = {}, [], {}
-        source = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                source.asked.append(self.path)
-                place = self.path.split("/")[1]
-                data = source.files.get(self.path)
-                if source.broken.get(place) == "missing" or data is None:
-                    return self.send_error(404)
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                if source.broken.get(place) == "half" and "airbox-core_" in self.path:
-                    data = data[:len(data) // 2]
-                with contextlib.suppress(OSError):
-                    self.wfile.write(data)
-                self.close_connection = True
-
-            def log_message(self, *_):
-                pass
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        test.addCleanup(self.server.server_close)
-        test.addCleanup(self.server.shutdown)
-
-    def url(self, place):
-        return f"http://127.0.0.1:{self.server.server_address[1]}/{place}"
-
-
-class UpdateTests(Router):
+class UpdateTests(CoreSource):
     def setUp(self):
         super().setUp()
         self.virtual_time()
-        self.real("curl")
-        self.real("openssl")
-        self.core()
-        self.source = Source(self)
-        self.env.update(AIRBOX_GITHUB=self.source.url("github"), AIRBOX_MIRROR=self.source.url("mirror"))
-        self.key = self.dir / "key"
-        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", self.key], check=True)
-        subprocess.run(["openssl", "ec", "-in", self.key, "-pubout", "-out", self.root / "airbox/release.pem"], check=True, stderr=subprocess.DEVNULL)
-        self.installed = self.root / "airbox/core/sing-box"
-        self.offers = {}
-        self.machine("aarch64")
-        self.have(BETA, "lite", "arm64")
-
-    def machine(self, name):
-        (self.bin / "uname").write_text(f"#!/opt/busybox/ash\necho {name}\n")
-        (self.bin / "uname").chmod(0o755)
-
-    def line(self, name, edition, arch, data):
-        return f"core {name} {edition} {arch} {len(data)} {hashlib.sha256(data).hexdigest()}"
-
-    def program(self, name, edition, arch, **arguments):
-        """A core as a file. The comment makes every edition and build differ."""
-        version = name.rsplit("-r", 1)[0]
-        return (fakes.program("fake_core", version=version, **arguments) + f"# {name} {edition} {arch}\n").encode()
-
-    def have(self, name, edition, arch, **arguments):
-        """Install a core."""
-        data = self.program(name, edition, arch, **arguments)
-        self.installed.write_bytes(data)
-        self.installed.chmod(0o755)
-        (self.installed.parent / "info").write_text(self.line(name, edition, arch, data) + "\n")
-
-    def offer(self, name, only=None, **arguments):
-        """Publish a core in both editions and for both architectures."""
-        for edition in ("lite", "full"):
-            for arch in ("arm64", "arm"):
-                data = self.program(name, edition, arch, **arguments)
-                self.offers[name, edition, arch] = self.line(name, edition, arch, data)
-                for place in ("github", "mirror"):
-                    self.source.files[f"/{place}/core-v{name}/airbox-core_{name}_{edition}_{arch}"] = data
-
-    def publish(self, key=None, edit=lambda text: text, places=("github", "mirror"), **channels):
-        """Publish an index with these channels and every core that was offered."""
-        body = "".join(["airbox-core-index 1\n", *(f"channel {name} {channels.get(name, '-')}\n" for name in ("release", "rc", "beta", "alpha")),
-                        *(line + "\n" for line in sorted(self.offers.values()))])
-        (self.dir / "body").write_text(body)
-        signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key or self.key, self.dir / "body"], check=True, stdout=subprocess.PIPE).stdout
-        text = edit(body + f"signature {base64.b64encode(signature).decode()}\n")
-        for place in places:
-            self.source.files[f"/{place}/core-feed/index.txt"] = text.encode()
-
-    def pick(self, channel, edition="lite"):
-        return self.sh('ab_index_pick "$1" "$2"', channel, edition).strip()
-
-    def fetch(self):
-        result = self.run_sh("ab_index_fetch")
-        self.assertEqual(result.stderr, "")
-        return result.returncode, result.stdout.strip()
-
-    def update(self, *args, code=0):
-        """Replace the core, and return what was printed."""
-        result = self.run_sh('ab_lock_wait 60 && ab_update "$@"', *args)
-        self.assertEqual((result.returncode, result.stderr), (code, ""), result.stdout)
-        return result.stdout.rstrip("\n")
-
-    def current(self):
-        """The installed core, by its info, which has to match the file."""
-        words = (self.installed.parent / "info").read_text().split()
-        self.assertEqual(words[5], hashlib.sha256(self.installed.read_bytes()).hexdigest())
-        # Nothing of the old or an unfinished core takes up storage.
-        self.assertEqual({path.name for path in self.installed.parent.iterdir()}, {"sing-box", "info"})
-        return " ".join(words[1:4])
-
-    def running(self, *plans):
-        self.store("core", {"plans": list(plans)})
-        self.service("start")
-        self.reach("running")
 
     # The index
 

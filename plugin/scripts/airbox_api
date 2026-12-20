@@ -1,0 +1,281 @@
+#!/bin/sh
+# The page's interface; CONTRACT.md describes it. The software center runs
+# "airbox_api ID ACTION ..." and hands the answer for ID to the page. With the
+# ID 0 the answer is printed.
+for lib in lib store net core update; do
+    . "${AIRBOX_ROOT:-/koolshare}/scripts/airbox_$lib.sh" || exit 1
+done
+ID=${1:-}
+case $ID in ''|*[!0-9]*|????????????????*) exit 1;; esac
+AB_TASK=$ID
+[ "$ID" != 0 ] || ID=
+ab_init || exit 1
+shift
+
+ab_fail() { ab_reply "{\"ok\":false,\"error\":\"$1\"}"; exit 0; }
+
+# The process of the latest longer action, while it is at work.
+ab_job() { ab_process job airbox_api; }
+
+# The answer stays below 24 KiB, as the software center receives it: with a
+# backslash before every quote and backslash. The log gets what the rest
+# leaves, from its newest line backwards.
+ab_poll() {
+    local generation at=${1#*:} reset=false full=${2:-0} item value enabled=false channel= dpi=false memory=0 task=null part='"state":"running","message":""'
+    read -r generation <"$RUN/log.gen"
+    case $at in ''|0|*[!0-9]*|????????*) reset=true;; esac
+    [ "${1%%:*}" = "$generation" ] || reset=true
+    [ "$reset" = false ] || at=0
+    for item in $(dbus list airbox_); do
+        case $item in airbox_enable=1) enabled=true;; airbox_channel=*) channel=${item#*=};; esac
+    done
+    ab_phase
+    ab_uptime
+    if [ "$AB_PHASE" = running ] && ab_core; then
+        while read -r item value _; do [ "$item" != VmRSS: ] || { memory=$value; break; }; done <"/proc/$AB_PID/status"
+    fi
+    if [ -f "$RUN/task" ]; then
+        read -r task <"$RUN/task"
+        case $task in
+            *"$part"*)
+                if ! ab_job; then task="${task%%"$part"*}\"state\":\"failed\",\"message\":\"操作意外中断\"${task#*"$part"}"
+                else case $task in *'"stage":"download"'*) [ ! -f "$RUN/new.core" ] || task="${task%\}},\"done\":$(($(wc -c <"$RUN/new.core")))}";; esac
+                fi;;
+        esac
+    fi
+    if [ "$full" = 1 ]; then
+        ab_active
+        ab_core_info
+        ab_channel "$channel"
+        ! grep -q '^tdts_udb ' "$PROC/modules" 2>/dev/null || dpi=true
+    fi
+    export AB_PHASE AB_REASON AB_TEXT AB_ACTIVE AB_ID AB_EDITION AB_ARCH
+    ab_reply "$({
+        [ "$full" != 1 ] || ab_list
+        echo
+        tail -c "+$((at + 1))" "$RUN/log" 2>/dev/null
+    } | AB_ITEM=$task awk -v full="$full" -v enabled="$enabled" -v since="$((AB_UPTIME - AB_SINCE))" -v memory="$memory" -v channel="$AB_CHANNEL" \
+            -v dpi="$dpi" -v size="$AB_SIZE" -v generation="$generation" -v at="$at" -v reset="$reset" '
+        function quote(text) {
+            gsub(/["\\]/, "\\\\&", text); gsub(/\t/, "\\t", text); gsub(/[[:cntrl:]]/, " ", text)
+            return "\"" text "\""
+        }
+        # The bytes that JSON text takes in the answer.
+        function cost(text) { return length(text) + gsub(/["\\]/, "&", text) }
+        !logging && $0 == "" { logging = 1; next }
+        !logging {
+            end = index($0, "\t"); rest = substr($0, end + 1); next_end = index(rest, "\t")
+            configs = (configs == "" ? "" : configs ",") "{\"size\":" substr($0, 1, end - 1) ",\"time\":" substr(rest, 1, next_end - 1) ",\"name\":" quote(substr(rest, next_end + 1)) "}"
+            next
+        }
+        { line[++lines] = $0; at += length($0) + 1 }
+        END {
+            head = "{\"ok\":true,\"phase\":" quote(ENVIRON["AB_PHASE"]) ",\"for\":" since ",\"reason\":" quote(ENVIRON["AB_REASON"]) ",\"text\":" quote(ENVIRON["AB_TEXT"]) \
+                ",\"enabled\":" enabled ",\"memory\":" memory ",\"task\":" ENVIRON["AB_ITEM"]
+            if (full == 1) head = head ",\"active\":" quote(ENVIRON["AB_ACTIVE"]) ",\"configs\":[" configs "],\"core\":{\"id\":" quote(ENVIRON["AB_ID"]) \
+                ",\"edition\":" quote(ENVIRON["AB_EDITION"]) ",\"arch\":" quote(ENVIRON["AB_ARCH"]) ",\"size\":" size "},\"channel\":" quote(channel) ",\"dpi\":" dpi
+            left = 24000 - cost(head)
+            for (first = lines + 1; first > 1; first--) {
+                text = quote(line[first - 1])
+                line[first - 1] = substr(text, 2, length(text) - 2)
+                left -= cost(line[first - 1]) + 3
+                if (left < 0) break
+            }
+            printf "%s,\"log\":{\"at\":\"%s:%d\",\"reset\":%s,\"text\":\"", head, generation, at, reset
+            for (; first <= lines; first++) printf "%s\\n", line[first]
+            printf "\"}}"
+        }')"
+}
+
+# Sets AB_CHANNEL to the one that the user chose, else to the one that the
+# installed core comes from.
+ab_channel() {
+    AB_CHANNEL=$1
+    [ -z "$1" ] || return 0
+    case $AB_ID in *-alpha.*) AB_CHANNEL=alpha;; *-beta.*) AB_CHANNEL=beta;; *-rc.*) AB_CHANNEL=rc;; *) AB_CHANNEL=release;; esac
+}
+
+# Takes the file that the page uploaded as NUMBER away from where others could
+# read it, and sets AB_FILE to its new place.
+ab_take() {
+    AB_FILE=
+    case ${1:-} in ''|*[!0-9]*) return 1;; esac
+    trap 'rm -f "$AB_FILE"' EXIT
+    mv -f "$WEB/airbox-$1.up" "$RUN/upload-$$" 2>/dev/null && AB_FILE=$RUN/upload-$$
+}
+
+ab_name() { AB_NAME_ARG=$(ab_decode "${1:-}") && [ -n "$AB_NAME_ARG" ] || ab_fail bad_name; }
+
+# Quick changes to the config files wait for the lock, but not for a longer
+# action of the page.
+ab_quick() { ! ab_job && ab_lock_wait 10 || ab_fail busy; }
+
+# Answers that the action KIND has begun and waits for its turn. NAME is the
+# config that it is about.
+ab_begin() {
+    AB_KIND=$1 AB_ABOUT=${2:-}
+    ! ab_job || ab_fail busy
+    echo $$ >"$RUN/job"
+    ab_task "$AB_KIND" running "" "$AB_ABOUT"
+    ab_reply "{\"ok\":true,\"task\":\"$AB_TASK\"}"
+    ab_lock_wait 90 && return 0
+    ab_task "$AB_KIND" failed "" "$AB_ABOUT" '"error":"busy"'
+    exit 0
+}
+
+# Ends the action with STATE. WORDS are the core's, which often name a place in
+# the config. EXTRA is JSON.
+ab_end_with() {
+    local row column extra=${3:-}
+    case $2 in *"row "[0-9]*", column "[0-9]*)
+        row=${2##*row } column=${2##*, column }
+        extra="${extra:+$extra,}\"row\":${row%%,*},\"column\":${column%%[!0-9]*}";;
+    esac
+    ab_task "$AB_KIND" "$1" "$2" "$AB_ABOUT" "$extra"
+}
+
+# Runs an operation that prints the core's words when it fails, and sets
+# AB_WORDS to them. It runs in this process and not in a "$(...)", which would
+# go on with the lock when this process is ended.
+ab_run() {
+    local code
+    "$@" >"$RUN/words"
+    code=$?
+    AB_WORDS=$(cat "$RUN/words")
+    rm -f "$RUN/words"
+    return "$code"
+}
+
+ab_do() { if ab_run "$@"; then ab_end_with ok ""; else ab_end_with failed "$AB_WORDS"; fi; }
+
+ab_on() {
+    dbus set airbox_enable=1
+    ab_phase
+    [ "$AB_PHASE" != running ] || ! ab_guard || return 0
+    ab_restart
+}
+
+ab_off() {
+    dbus set airbox_enable=0
+    ab_stop
+    ab_log info "已停止，规则已撤掉"
+}
+
+ab_restart_by_hand() {
+    ab_log info "重启"
+    ab_restart
+}
+
+# Saves AB_FILE as NAME. Only the config in use has to pass the check first.
+ab_save_and_tell() {
+    local words saved=false
+    ab_active
+    if [ "$1" = "$AB_ACTIVE" ] && ab_enabled; then
+        if ab_run ab_apply "$1" "$AB_FILE"; then ab_end_with ok "" '"saved":true'; return; fi
+        ! cmp -s "$AB_FILE" "$CONF/$1" || saved=true
+        ab_end_with failed "$AB_WORDS" "\"saved\":$saved"
+    elif words=$(ab_save "$1" "$AB_FILE"); then
+        words=
+        [ ! -x "$DATA/core/sing-box" ] || words=$(ab_check "$CONF/$1")
+        ab_end_with ok "$words" '"saved":true'
+    else ab_end_with failed "" "\"saved\":false,\"error\":\"$words\""
+    fi
+}
+
+ab_core_check() {
+    local error
+    error=$(ab_index_fetch) || { ab_end_with failed "" "\"error\":\"$error\""; return; }
+    set -- $(ab_index_pick "$1" "$2")
+    if [ "$1" = none ]; then ab_end_with ok "" '"relation":"none"'
+    else ab_end_with ok "" "\"relation\":\"$1\",\"core\":\"$2\",\"edition\":\"$3\",\"arch\":\"$4\",\"size\":$5"
+    fi
+}
+
+ab_core_update() {
+    local error more
+    if ab_run ab_update "$@"; then ab_end_with ok ""; return; fi
+    error=${AB_WORDS%%[!a-z_]*} more=${AB_WORDS#"$error"}
+    ab_end_with failed "${more#?}" "\"error\":\"$error\""
+}
+
+ab_offer_args() {
+    case ${1:-} in release|rc|beta|alpha) ;; *) ab_fail bad_request;; esac
+    case ${2:-} in lite|full) ;; *) ab_fail bad_request;; esac
+}
+
+action=${1:-}
+[ $# = 0 ] || shift
+case $action in
+    poll) ab_poll "${1:-}" "${2:-}";;
+
+    add)
+        ab_take "${2:-}" || ab_fail no_upload
+        ab_name "$1"
+        ab_quick
+        out=$(ab_add "$AB_NAME_ARG" "$AB_FILE") || ab_fail "$out"
+        ab_log info "已添加 $out"
+        ab_reply "{\"ok\":true,\"name\":$(ab_quote "$out")}";;
+    copy)
+        ab_name "${1:-}"
+        ab_quick
+        out=$(ab_copy "$AB_NAME_ARG") || ab_fail "$out"
+        ab_log info "已添加 $out"
+        ab_reply "{\"ok\":true,\"name\":$(ab_quote "$out")}";;
+    rename)
+        ab_name "${1:-}"
+        old=$AB_NAME_ARG
+        ab_name "${2:-}"
+        ab_quick
+        out=$(ab_rename "$old" "$AB_NAME_ARG") || ab_fail "$out"
+        [ "$old" = "$AB_NAME_ARG" ] || ab_log info "$old 改名为 $AB_NAME_ARG"
+        ab_reply '{"ok":true}';;
+    remove)
+        ab_name "${1:-}"
+        ab_quick
+        out=$(ab_remove "$AB_NAME_ARG") || ab_fail "$out"
+        ab_log info "已删除 $AB_NAME_ARG"
+        ab_reply '{"ok":true}';;
+    read)
+        ab_name "${1:-}"
+        out=$(ab_lend "$AB_NAME_ARG") || ab_fail "$out"
+        ab_reply "{\"ok\":true,\"file\":\"$out\"}";;
+    log_clear)
+        : >"$RUN/log"
+        ab_log_new
+        ab_reply '{"ok":true}';;
+    channel)
+        ab_offer_args "${1:-}" lite
+        dbus set "airbox_channel=$1"
+        ab_reply '{"ok":true}';;
+
+    on) ab_begin on; ab_do ab_on;;
+    off) ab_begin off; ab_do ab_off;;
+    restart) ab_begin restart; ab_do ab_restart_by_hand;;
+    use)
+        ab_name "${1:-}"
+        out=$(ab_has "$AB_NAME_ARG") || ab_fail "$out"
+        ab_begin use "$AB_NAME_ARG"
+        ab_do ab_use "$AB_NAME_ARG";;
+    save)
+        ab_take "${2:-}" || ab_fail no_upload
+        ab_name "$1"
+        out=$(ab_has "$AB_NAME_ARG" && ab_fits "$AB_FILE") || ab_fail "$out"
+        ab_begin save "$AB_NAME_ARG"
+        ab_save_and_tell "$AB_NAME_ARG";;
+    check)
+        # "-" stands for the saved file instead of what is in the editor.
+        if [ "${2:-}" = - ]; then file=; else ab_take "${2:-}" || ab_fail no_upload; file=$AB_FILE; fi
+        ab_name "$1"
+        out=$(ab_has "$AB_NAME_ARG") || ab_fail "$out"
+        ab_begin check "$AB_NAME_ARG"
+        ab_do ab_check "${file:-$CONF/$AB_NAME_ARG}" "$AB_NAME_ARG";;
+    core_check)
+        ab_offer_args "$@"
+        ab_begin core_check
+        ab_core_check "$1" "$2";;
+    core_update)
+        ab_offer_args "$@"
+        ab_begin core_update
+        ab_core_update "$1" "$2" "${3:-}";;
+    *) ab_fail bad_request;;
+esac

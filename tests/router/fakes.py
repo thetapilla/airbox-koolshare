@@ -71,8 +71,10 @@ def dbus(args):
 
 
 def curl(args):
-    # The reply to the software center; a test that downloads uses the real curl.
-    body = sys.stdin.buffer.read().decode() if "@-" in args else None
+    # The reply to the software center. Anything else is a download.
+    if "/_resp/" not in args[-1]:
+        os.execv("/usr/bin/curl", ["curl", *args])
+    body = sys.stdin.buffer.read().decode()
     with State("replies") as replies:
         replies.setdefault("list", []).append({"url": args[-1], "body": body})
 

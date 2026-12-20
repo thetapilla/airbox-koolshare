@@ -23,9 +23,9 @@ ab_init() {
     umask 077
     # RUN holds copies of the configs. One that somebody else made, or a link,
     # is never used and its permissions stay as they are.
-    mkdir -p "$RUN" 2>/dev/null
+    [ -d "$RUN" ] || { mkdir -p "$RUN" && chmod 700 "$RUN"; } 2>/dev/null
     [ -d "$RUN" ] && [ ! -L "$RUN" ] && [ -O "$RUN" ] || return 1
-    chmod 700 "$RUN"
+    [ -f "$RUN/log.gen" ] || date +%s >"$RUN/log.gen"
 }
 
 # One operation at a time. Programs that outlive it must close descriptor 9.
@@ -61,7 +61,8 @@ ab_flush() { fsync "$1" 2>/dev/null || sync; }
 
 # The log: "time<TAB>kind<TAB>text" lines. Kind is c for the core's output and
 # i, w or e for the plugin's own. Every line opens the file anew, so it may be
-# replaced at any time; log.gen then tells the page to read it from the start.
+# replaced at any time. The number in log.gen changes then, and also with a
+# reboot, and tells the page to read the log from the start.
 ab_log() {
     local kind text=$2
     case $1 in info) kind=i;; warn) kind=w;; *) kind=e;; esac
@@ -73,9 +74,11 @@ ab_log() {
 
 ab_log_trim() { sh -c "$AB_TRIM" sh "$RUN/log" $((AB_LOG_MAX / 2)); }
 
+ab_log_new() { echo $(($(cat "$RUN/log.gen") + 1)) >"$RUN/log.gen.new" && mv -f "$RUN/log.gen.new" "$RUN/log.gen"; }
+
 # Keeps the last BYTES of FILE, without the line that cuts in two.
 AB_TRIM='tail -c "$2" "$1" | sed 1d >"$1.new" && mv -f "$1.new" "$1" &&
-    echo $(($(cat "$1.gen" 2>/dev/null || echo 0) + 1)) >"$1.gen.new" && mv -f "$1.gen.new" "$1.gen"'
+    echo $(($(cat "$1.gen") + 1)) >"$1.gen.new" && mv -f "$1.gen.new" "$1.gen"'
 
 # Writes the core's output from stdin to the log, without the core's own time
 # and with NAME for the copy of the config that it runs. Three files tell the

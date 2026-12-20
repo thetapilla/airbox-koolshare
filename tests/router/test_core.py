@@ -61,7 +61,7 @@ class CoreTests(Router):
         self.assertEqual(self.calls("cru")[-1], ["d", "airbox"])
         self.assertEqual(self.processes(), [])
         # Only the lock, the log and the state stay, and no copy of the config.
-        self.assertEqual({path.name for path in self.run_dir.iterdir()} - {"lock", "log", "phase"}, set())
+        self.assertEqual({path.name for path in self.run_dir.iterdir()} - {"lock", "log", "log.gen", "phase"}, set())
         self.service("stop")
         self.assertEqual(self.phase(), "stopped")
 

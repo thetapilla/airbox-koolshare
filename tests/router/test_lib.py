@@ -73,6 +73,7 @@ class LibTests(Router):
 
     def test_log_keeps_the_newest_lines(self):
         self.sh("ab_log info first")
+        generation = int((self.run_dir / "log.gen").read_text())
         line = f"{int(time.time())}\tc\t" + "x" * 100 + "\n"
         with open(self.run_dir / "log", "a") as log:
             log.write(line * (300 * 1024 // len(line)))
@@ -84,7 +85,7 @@ class LibTests(Router):
         self.assertEqual(rows[-1][1:], ["i", "last"])
         # Whole lines only, and the page is told to read the log anew.
         self.assertEqual({len(row) for row in rows}, {3})
-        self.assertEqual((self.run_dir / "log.gen").read_text(), "1\n")
+        self.assertEqual(int((self.run_dir / "log.gen").read_text()), generation + 1)
 
     def core_says(self, *lines, name="home.json", **env):
         self.sh('printf "%s\n" "$@" | (shift $#; ab_logger "$NAME")', *lines, env={"NAME": name, **env})
@@ -98,7 +99,7 @@ class LibTests(Router):
         self.core_says(*(f"{number:01000}" for number in range(60)), AIRBOX_LOG_MAX="20000")
         self.assertLess((self.run_dir / "log").stat().st_size, 21100)
         self.assertEqual(int(self.log_lines()[-1][2]), 59)
-        self.assertGreater(int((self.run_dir / "log.gen").read_text()), 0)
+        self.assertGreater(int((self.run_dir / "log.gen").read_text()), time.time() - 60)
 
     def test_core_output_tells_how_the_start_went(self):
         self.core_says("WARN[0000] old option")
