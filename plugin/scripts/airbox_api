@@ -146,7 +146,10 @@ ab_run() {
     return "$code"
 }
 
-ab_do() { if ab_run "$@"; then ab_end_with ok ""; else ab_end_with failed "$AB_WORDS"; fi; }
+# Names the step that failed, by the operation's exit code.
+ab_failed() { [ "$1" = 2 ] && echo '"error":"start_failed"' || echo '"error":"check_failed"'; }
+
+ab_do() { if ab_run "$@"; then ab_end_with ok ""; else ab_end_with failed "$AB_WORDS" "$(ab_failed $?)"; fi; }
 
 ab_on() {
     dbus set airbox_enable=1
@@ -168,12 +171,14 @@ ab_restart_by_hand() {
 
 # Saves AB_FILE as NAME. Only the config in use has to pass the check first.
 ab_save_and_tell() {
-    local words saved=false
+    local words code saved=false
     ab_active
     if [ "$1" = "$AB_ACTIVE" ] && ab_enabled; then
-        if ab_run ab_apply "$1" "$AB_FILE"; then ab_end_with ok "" '"saved":true'; return; fi
+        ab_run ab_apply "$1" "$AB_FILE"
+        code=$?
+        [ "$code" != 0 ] || { ab_end_with ok "" '"saved":true'; return; }
         ! cmp -s "$AB_FILE" "$CONF/$1" || saved=true
-        ab_end_with failed "$AB_WORDS" "\"saved\":$saved"
+        ab_end_with failed "$AB_WORDS" "$(ab_failed "$code"),\"saved\":$saved"
     elif words=$(ab_save "$1" "$AB_FILE"); then
         words=
         [ ! -x "$DATA/core/sing-box" ] || words=$(ab_check "$CONF/$1")

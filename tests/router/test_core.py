@@ -235,7 +235,7 @@ class CoreTests(Router):
         self.run_core()
         self.config("travel.json", fail="start service: bind: address already in use")
         result = self.locked("ab_use travel.json")
-        self.assertEqual((result.returncode, result.stdout), (1, "start service: bind: address already in use\n"))
+        self.assertEqual((result.returncode, result.stdout), (2, "start service: bind: address already in use\n"))
         self.assertEqual((self.active(), self.phase(), self.core_calls("run")), ("home.json", "running", 3))
         self.assertIn("已换回 home.json", (self.run_dir / "log").read_text())
 
@@ -244,7 +244,7 @@ class CoreTests(Router):
         self.run_core(phase="gaveup")
         self.config("travel.json", fail="start service: port taken")
         result = self.locked("ab_use travel.json")
-        self.assertEqual((result.returncode, result.stdout), (1, "start service: port taken\n"))
+        self.assertEqual((result.returncode, result.stdout), (2, "start service: port taken\n"))
         self.assertEqual(self.active(), "travel.json")
 
     def test_saving_the_active_one_needs_a_passing_check(self):

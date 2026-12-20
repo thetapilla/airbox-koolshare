@@ -308,13 +308,14 @@ ab_stop() {
     ab_phase_set stopped
 }
 
-# Stops and starts. Prints the core's words when that fails.
+# Stops and starts. When that fails it prints the core's words and returns 2, as
+# ab_use and ab_apply do after a check that the core had no objection to.
 ab_restart() {
     ab_stop
     ab_start
     ab_started && return 0
     printf '%s\n' "$AB_TEXT"
-    return 1
+    return 2
 }
 
 # Checks FILE under the name NAME and logs the outcome. OLD is what stays in
@@ -358,7 +359,7 @@ ab_use() {
         ab_log warn "$1 启动失败，已换回 $old"
     fi
     printf '%s\n' "$text"
-    return 1
+    return 2
 }
 
 # Gives the config in use the content of FILE and restarts, unless the core

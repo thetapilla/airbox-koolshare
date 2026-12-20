@@ -103,7 +103,7 @@ dbus 里只有两项设置：`airbox_enable`（`1` 为启用）和 `airbox_chann
 | `row`、`column` | 原话里给出的位置 |
 | `saved` | `save` 是否写进了文件。不在使用的配置即使没通过检查也会保存，这时 `state` 是 `ok`，`message` 是检查的结果 |
 | `relation` | `same`、`newer`、`older`、`different` 或 `none` |
-| `error` | 操作核心失败的代码：`offline`、`bad_signature`、`none`、`no_space`、`no_memory`、`cannot_run`、`rejected`、`start_failed`。`no_space` 和 `no_memory` 的 `message` 是还差多少 KiB |
+| `error` | 失败在哪一步：`check_failed` 是检查没通过，`start_failed` 是没能启动。更换核心时还有：`offline`、`bad_signature`、`none`、`no_space`、`no_memory`、`cannot_run`、`rejected`。`no_space` 和 `no_memory` 的 `message` 是还差多少 KiB |
 
 `poll` 的回复：
 

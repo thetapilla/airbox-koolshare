@@ -192,7 +192,7 @@ class ApiTests(CoreSource):
     def test_a_start_that_fails(self):
         self.config("home.json", fail="create service: no such outbound")
         task = self.task("on")
-        self.assertEqual((task["state"], task["message"]), ("failed", "create service: no such outbound"))
+        self.assertEqual((task["state"], task["error"], task["message"]), ("failed", "start_failed", "create service: no such outbound"))
         # The switch stays on: the next start may work.
         self.assertEqual(self.load("dbus")["airbox_enable"], "1")
 
@@ -205,6 +205,13 @@ class ApiTests(CoreSource):
         self.assertEqual({name: self.poll()["task"][name] for name in ("id", "kind", "state", "name")}, {"id": number, "kind": "use", "state": "running", "name": "travel.json"})
         task = self.until(lambda: (task := self.poll()["task"])["state"] != "running" and task, "the switch")
         self.assertEqual((task["id"], task["state"], self.poll(full="1")["active"]), (number, "ok", "travel.json"))
+
+    def test_a_switch_that_comes_back(self):
+        self.config("travel.json", fail="start service: port taken")
+        self.task("on")
+        task = self.task("use", wire("travel.json"))
+        self.assertEqual((task["state"], task["error"], task["message"], self.poll(full="1")["active"]),
+                         ("failed", "start_failed", "start service: port taken", "home.json"))
 
     def test_second_action_is_busy(self):
         self.config("travel.json", delay=1)
@@ -229,7 +236,7 @@ class ApiTests(CoreSource):
         self.task("on")
         self.config("draft.json", '{\n  "log": {},\n  "inbounds": [ }\n}')
         task = self.task("use", wire("draft.json"))
-        self.assertEqual((task["state"], task["row"], task["column"]), ("failed", 3, 17))
+        self.assertEqual((task["state"], task["error"], task["row"], task["column"]), ("failed", "check_failed", 3, 17))
         self.assertTrue(task["message"].startswith("decode config at draft.json: "), task["message"])
         task = self.task("check", wire("home.json"), self.upload("[1,\n2"))
         self.assertEqual((task["state"], task["row"], task["column"]), ("failed", 2, 2))
@@ -251,13 +258,14 @@ class ApiTests(CoreSource):
         self.assertEqual((task["state"], task["saved"], task["message"], self.core_calls("run")), ("ok", True, "", 0))
         self.task("on")
         task = self.task("save", wire("home.json"), self.upload(bad))
-        self.assertEqual((task["state"], task["saved"], task["message"], (self.conf / "home.json").read_text()), ("failed", False, "no outbound", good))
+        self.assertEqual((task["state"], task["saved"], task["error"], task["message"], (self.conf / "home.json").read_text()),
+                         ("failed", False, "check_failed", "no outbound", good))
         self.assertEqual(self.core_calls("run"), 1)
         task = self.task("save", wire("home.json"), self.upload(good.replace("1", "2")))
         self.assertEqual((task["state"], task["saved"], self.core_calls("run"), self.phase()), ("ok", True, 2, "running"))
         # It was saved, but does not start.
         task = self.task("save", wire("home.json"), self.upload(json.dumps({"fake": {"fail": "start service: port taken"}})))
-        self.assertEqual((task["state"], task["saved"], task["message"]), ("failed", True, "start service: port taken"))
+        self.assertEqual((task["state"], task["saved"], task["error"], task["message"]), ("failed", True, "start_failed", "start service: port taken"))
         self.assertEqual(self.call("save", wire("none.json"), self.upload(good)), {"ok": False, "error": "not_found"})
         self.assertEqual(self.call("save", wire("home.json"), self.upload(" " * ((1 << 20) + 1))), {"ok": False, "error": "too_big"})
         self.until(lambda: not [path for path in self.run_dir.iterdir() if path.name.startswith(("upload", "words"))], "the uploaded files to go")

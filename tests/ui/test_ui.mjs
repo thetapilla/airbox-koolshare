@@ -1,0 +1,345 @@
+// The page in a real browser, against a stand-in for the router.
+//
+//   node tests/ui/test_ui.mjs [--shots FOLDER] [TEXT]     only the tests whose name has TEXT
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { browser } from './cdp.mjs';
+import { Router } from './fake_router.mjs';
+
+const args = process.argv.slice(2), shots = args[0] === '--shots' ? args.splice(0, 2)[1] : '', only = args[0] || '';
+if (shots) mkdirSync(shots, { recursive: true });
+const EXAMPLE = readFileSync(new URL('../example.jsonc', import.meta.url), 'utf8');
+const BROKEN = EXAMPLE.replace('"auto_route": true,', '"auto_route": true');
+const b = await browser(), { js, click, type, key, until, sleep } = b;
+const router = await new Router().listen();
+// The page's waits run ten times as fast, in the same proportions.
+await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `{ const real = window.setTimeout; window.setTimeout = (run, ms, ...rest) => real(run, ms >= 1000 ? ms / 10 : ms, ...rest); }` });
+await b.size(1180, 900);
+
+let failed = 0, checks = 0, current = '';
+const ok = (what, good, found) => { checks++; if (!good) { failed++; console.log(`FAIL ${current}: ${what}${found === undefined ? '' : '\n     found ' + JSON.stringify(found)}`); } };
+const same = (what, found, wanted) => ok(what, JSON.stringify(found) === JSON.stringify(wanted), found);
+
+const row = name => `[...document.querySelectorAll('#ab-list>li')].find(l => l.querySelector('.ab-name b')?.textContent === ${JSON.stringify(name)})`;
+const inRow = (name, selector) => `${row(name)}.querySelector(${JSON.stringify(selector)})`;
+const text = element => js(`(${element})?.innerText ?? ''`);
+const names = () => js(`[...document.querySelectorAll('#ab-list .ab-name b')].map(x => x.textContent).join()`);
+const using = () => js(`[...document.querySelectorAll('#ab-list>li.on .ab-name b')].map(x => x.textContent).join()`);
+const state = () => js(`document.querySelector('#ab-st').textContent + '|' + document.querySelector('#ab-stx').textContent`);
+const button = (inside, label) => `[...document.querySelectorAll(${JSON.stringify(inside + ' button')})].find(x => x.textContent === ${JSON.stringify(label)})`;
+const runs = `document.querySelector('#ab-st').textContent === '运行中'`;
+const message = name => inRow(name, '.ab-msg');
+const choose = (id, value) => js(`(() => { const e = document.querySelector('#ab-${id}'); e.value = ${JSON.stringify(value)}; e.onchange(); })()`);
+const actions = () => router.requests.map(x => x.params[0]).filter(x => x !== 'poll');
+async function open(configs = {}, running = true) {
+  router.reset(configs); if (running) router.run(); router.requests.length = 0; router.skin = 'ASUSWRT'; router.pause = 120;
+  await b.go(router.url); await until(`!document.querySelector('#ab-st').textContent.includes('读取')`);
+}
+const three = { 'home.json': EXAMPLE, 'travel.json': EXAMPLE.replaceAll('example.com', 'travel.example.com'), 'draft.json': BROKEN };
+
+const tests = {
+  async 'the page shows what runs'() {
+    await open(three); router.say('INFO network: up'); router.say('检查 home.json：通过', 'i'); router.say('WARN old option'); router.say('FATAL no');
+    same('state', await state(), '运行中|已运行 3 小时 12 分钟，占用内存 41 MiB');
+    same('configs', [await names(), await using()], ['home.json,travel.json,draft.json', 'home.json']);
+    ok('size and date', /^1\.6 KB，(今天|昨天) \d\d:\d\d 修改$/.test(await text(inRow('home.json', '.ab-sub'))), await text(inRow('home.json', '.ab-sub')));
+    same('the one in use', await text(inRow('home.json', '.ab-slot')), '使用中');
+    ok('log', await until(`document.querySelectorAll('#ab-log div').length === 4`));
+    same('log lines', await js(`[...document.querySelectorAll('#ab-log div')].map(d => d.className + '|' + d.lastChild.textContent)`),
+      ['|INFO network: up', 'own|[Airbox] 检查 home.json：通过', 'warn|WARN old option', 'bad|FATAL no']);
+    same('core', await text(`document.querySelector('#ab-core-now')`), '1.15.0-beta.4-r1 lite，占用存储 8.9 MiB');
+    same('channel and edition', await js(`document.querySelector('#ab-channel').value + document.querySelector('#ab-edition').value`), 'betalite');
+    same('menu', await js(`tablink[tablink.length - 1][1] + tabtitle[tabtitle.length - 1][1]`), 'Module_airbox.aspAirbox');
+    same('the example is the one that is tested with the core', await js(`fetch('/res/airbox.js').then(x => x.text()).then(x => /const EXAMPLE = \`([\\s\\S]*?)\`;/.exec(x)[1])`), EXAMPLE);
+  },
+  async 'switching'() {
+    await open(three);
+    await click(inRow('travel.json', '.ab-slot button'));
+    ok('shows that it checks', await until(`${inRow('travel.json', '.ab-slot')}.textContent === '检查中…'`));
+    ok('then that it switches', await until(`document.querySelector('#ab-st').textContent === '正在切换'`));
+    ok('the new one is in use', await until(`${runs} && ${row('travel.json')}.classList.contains('on')`), await using());
+    same('a switch is one request', actions().filter(x => x === 'use').length, 1);
+    await click(inRow('draft.json', '.ab-slot button'));
+    ok('a broken one is refused, with the place', await until(`${row('draft.json')}.innerText.includes('检查没通过：第 18 行，第 7 列')`), await text(row('draft.json')));
+    same('the old one stays', await using(), 'travel.json');
+    await click(inRow('draft.json', '.ab-sub button'));
+    ok('go and fix it', await until(`(() => { const t = ${inRow('draft.json', 'textarea')}; return document.activeElement === t && t.value.slice(0, t.selectionStart).split('\\n').length === 18 && t.scrollTop > 0 && ${row('draft.json')}.querySelectorAll('.ab-paint .bad').length === 1; })()`));
+  },
+  async 'editing'() {
+    await open(three);
+    await click(inRow('draft.json', '[data-a=edit]'));
+    await until(`${inRow('draft.json', 'textarea')}.value.length > 100`);
+    await js(`(() => { const t = ${inRow('draft.json', 'textarea')}, p = t.value.split('\\n').slice(0, 17).join('\\n').length; t.focus(); t.setSelectionRange(p, p); })()`);
+    await type(',');
+    ok('an edit is marked', (await text(inRow('draft.json', '.ab-sub'))).includes('有未保存的修改'));
+    ok('it can be discarded', (await text(inRow('draft.json', '.ab-foot'))).includes('放弃修改'));
+    await key('s', 83, 2);
+    ok('Ctrl+S saves', await until(`${message('draft.json')}.textContent === '已保存'`), await text(message('draft.json')));
+    same('the router has it', router.configs.get('draft.json').text, EXAMPLE);
+    same('nothing was restarted', actions(), ['read', 'read', 'save']);
+    await click(inRow('draft.json', '.ab-slot button'));
+    ok('it can be used now', await until(`${runs} && ${row('draft.json')}.classList.contains('on')`));
+    // Another editor closes this one.
+    await click(inRow('travel.json', '[data-a=edit]'));
+    same('one editor at a time', await js(`[...document.querySelectorAll('.ab-edit')].filter(e => !e.hidden).length`), 1);
+    await click(inRow('travel.json', '.ab-full'));
+    ok('full screen', await js(`(() => { const r = document.querySelector('.ab-edit.full').getBoundingClientRect(); return r.width === innerWidth && r.height === innerHeight; })()`));
+    await key('Escape', 27);
+    ok('Esc leaves it', await js(`!document.querySelector('.ab-edit.full')`));
+    await js(`${inRow('travel.json', 'textarea')}.focus()`); await key('Tab', 9);
+    ok('Tab indents', (await js(`${inRow('travel.json', 'textarea')}.value`)).startsWith('  {'));
+    await click(inRow('travel.json', '[data-a=undo]'));
+    same('discarded', await js(`${inRow('travel.json', 'textarea')}.value === ${JSON.stringify(three['travel.json'])}`), true);
+  },
+  async 'saving the config in use'() {
+    await open({ 'home.json': EXAMPLE });
+    await click(inRow('home.json', '[data-a=edit]')); await until(`${inRow('home.json', 'textarea')}.value.length > 100`);
+    same('the button says what it does', await text(inRow('home.json', '[data-a=save]')), '保存并应用');
+    const write = value => js(`(() => { const t = ${inRow('home.json', 'textarea')}; t.value = ${JSON.stringify(value)}; t.oninput(); })()`);
+    await write('[' + EXAMPLE);
+    await click(inRow('home.json', '[data-a=save]'));
+    ok('a syntax error is not saved', (await text(message('home.json'))).startsWith('没有保存，仍在用原来的内容。'), await text(message('home.json')));
+    same('the router was not asked', actions(), ['read']);
+    await write(EXAMPLE + '// check: initialize outbound[1]: missing server\n');
+    await click(inRow('home.json', '[data-a=save]'));
+    ok('nor is one that the core finds', await until(`${message('home.json')}.textContent.includes('没有保存') && ${message('home.json')}.textContent.includes('missing server')`), await text(message('home.json')));
+    same('the old text stays', router.configs.get('home.json').text, EXAMPLE);
+    await write(EXAMPLE.replace('"info"', '"debug"'));
+    await click(inRow('home.json', '[data-a=save]'));
+    ok('applied', await until(`${message('home.json')}.textContent === '已保存并应用' && ${runs}`), await text(message('home.json')));
+    ok('saved', router.configs.get('home.json').text.includes('"debug"'));
+    await write(EXAMPLE + '// fail: start service: port taken\n');
+    await click(inRow('home.json', '[data-a=save]'));
+    ok('saved, but it does not start', await until(`${message('home.json')}.textContent.startsWith('已保存，但启动失败：')`), await text(message('home.json')));
+  },
+  async 'the check button'() {
+    await open({ 'home.json': EXAMPLE });
+    await click(inRow('home.json', '[data-a=edit]')); await until(`${inRow('home.json', 'textarea')}.value.length > 100`);
+    await click(inRow('home.json', '[data-a=check]'));
+    ok('passes', await until(`${message('home.json')}.textContent === '检查通过'`), await text(message('home.json')));
+    await js(`(() => { const t = ${inRow('home.json', 'textarea')}; t.value += '// check: decode config at home.json: no such field: row 3, column 5\\n'; t.oninput(); })()`);
+    await click(inRow('home.json', '[data-a=check]'));
+    ok('the place that the core names', await until(`${message('home.json')}.innerText.includes('第 3 行，第 5 列')`), await text(message('home.json')));
+    same('is selected', await js(`(() => { const t = ${inRow('home.json', 'textarea')}; return t.value.slice(0, t.selectionStart).split('\\n').length; })()`), 3);
+    ok('nothing was saved', !router.configs.get('home.json').text.includes('no such field'));
+  },
+  async 'a switch that fails comes back'() {
+    await open({ 'home.json': EXAMPLE, 'travel.json': EXAMPLE + '// fail: start service: listen tcp 127.0.0.1:2080: bind: address already in use\n' });
+    await click(inRow('travel.json', '.ab-slot button'));
+    ok('says so with the reason', await until(`${inRow('travel.json', '.ab-sub')}.innerText === '启动失败，已换回 home.json：start service: listen tcp 127.0.0.1:2080: bind: address already in use'`), await text(inRow('travel.json', '.ab-sub')));
+    ok('the old one runs', await until(runs) && await using() === 'home.json', await using());
+  },
+  async 'renaming'() {
+    await open(three);
+    await click(inRow('home.json', '.ab-name button'));
+    same('only the base name is selected', await js(`(() => { const i = document.activeElement; return i.value.slice(i.selectionStart, i.selectionEnd); })()`), 'home');
+    await type('家里'); await key('Enter', 13);
+    ok('the extension stays', await until(`[...document.querySelectorAll('#ab-list .ab-name b')][0]?.textContent === '家里.json'`), await names());
+    same('still in use', await using(), '家里.json');
+    same('never restarts', [actions().includes('restart'), (await state()).split('|')[0]], [false, '运行中']);
+    for (const [name, words] of [['travel.json', '已经有同名的配置'], ['a/b', '名字里不能有斜杠'], [' ', '名字不能为空']]) {
+      await click(inRow('家里.json', '.ab-name button')); await js(`document.activeElement.select()`); await type(name); await key('Enter', 13);
+      same(`refused: ${name}`, await text(`document.querySelector('#ab-list>li .ab-sub')`), words);
+      await key('Escape', 27);
+    }
+    same('Esc keeps the old name', (await names()).split(',')[0], '家里.json');
+  },
+  async 'adding and deleting'() {
+    const folder = mkdtempSync(join(tmpdir(), 'airbox-files-'));
+    for (const [name, content] of Object.entries({ 'uploaded.json': EXAMPLE, 'broken.json': '{ "log": { "level": "info" } "x": 1 }', 'big.json': ' '.repeat(1048577), 'notes.txt': '{}' })) writeFileSync(join(folder, name), content);
+    await open({ 'home.json': EXAMPLE });
+    await b.files('#ab-file', [join(folder, 'uploaded.json'), join(folder, 'broken.json')]);
+    ok('two files added', await until(`document.querySelectorAll('#ab-list>li').length === 3`), await names());
+    same('none switched to', await using(), 'home.json');
+    ok('the broken one says where', await until(`${row('broken.json')}?.innerText.includes('检查没通过：第 1 行，第 30 列')`), await text(row('broken.json')));
+    same('as they were', router.configs.get('uploaded.json').text, EXAMPLE);
+    await b.files('#ab-file', [join(folder, 'uploaded.json'), join(folder, 'big.json'), join(folder, 'notes.txt')]);
+    ok('a name that is taken gets a number', await until(`${row('uploaded-2.json')} && ${row('notes.txt.json')}`), await names());
+    same('what is too big is named', await text(`document.querySelector('#ab-tip')`), '没有添加 big.json：文件超过 1 MiB');
+    await click(inRow('uploaded-2.json', '[data-a=more]'));
+    await click(button('.ab-menu', '复制一份'));
+    ok('copied', await until(`${row('uploaded-2-2.json')}`), await names());
+    await click(inRow('uploaded-2.json', '[data-a=more]'));
+    await click(button('.ab-menu', '删除'));
+    ok('asks first', (await text(row('uploaded-2.json'))).includes('删除后无法找回'));
+    same('not yet', router.configs.has('uploaded-2.json'), true);
+    await click(`${row('uploaded-2.json')}.querySelectorAll('.ab-sub button')[0]`);
+    ok('deleted', await until(`!${row('uploaded-2.json')}`) && !router.configs.has('uploaded-2.json'), await names());
+    await click(inRow('home.json', '[data-a=more]'));
+    ok('the one in use cannot be deleted', await js(`${button('.ab-menu', '删除')}.disabled`)); await key('Escape', 27);
+    // Dropping files on the list
+    await js(`(() => { const d = new DataTransfer(); d.items.add(new File(['{}'], '拖进来.json')); for (const type of ['dragenter', 'drop']) document.querySelector('#ab-list').dispatchEvent(new DragEvent(type, { dataTransfer: d, bubbles: true })); })()`);
+    ok('dropped', await until(`${row('拖进来.json')}`), await names());
+    rmSync(folder, { recursive: true });
+  },
+  async 'the first visit'() {
+    await open({}, false);
+    same('state', await state(), '已停止|先添加一份配置');
+    ok('the switch has nothing to start', await js(`document.querySelector('#ab-power').disabled`));
+    await click(`document.querySelector('#ab-new2')`);
+    ok('a config from the example', await until(`document.activeElement?.value === '新配置.json'`));
+    await key('Enter', 13);
+    same('selected', [await using(), router.configs.get('新配置.json').text], ['新配置.json', EXAMPLE]);
+    await click(`document.querySelector('#ab-power')`);
+    ok('started', await until(runs), await state());
+    same('it starts as it is', await text(inRow('新配置.json', '.ab-hints')), '');
+  },
+  async 'the switch'() {
+    await open(three);
+    await click(`document.querySelector('#ab-power')`);
+    ok('says that it stops', await until(`document.querySelector('#ab-st').textContent === '正在停止'`));
+    ok('off', await until(`document.querySelector('#ab-st').textContent === '已停止'`)); same('what that means', (await state()).split('|')[1], '流量按固件原来的方式走');
+    await click(inRow('travel.json', '.ab-slot button'));
+    ok('while off a switch only selects', await until(`${inRow('travel.json', '.ab-slot')}.textContent === '已选用'`) && (await state()).startsWith('已停止'), await state());
+    await click(`document.querySelector('#ab-power')`); ok('on', await until(runs));
+    await click(`document.querySelector('#ab-restart')`); ok('restart', await until(`document.querySelector('#ab-st').textContent === '正在重启'`) && await until(runs));
+    Object.assign(router, { phase: 'retrying', text: 'x' });
+    ok('a core that fails', await until(`document.querySelector('#ab-st').textContent === '核心退出，正在重试'`));
+    ok('can be switched off at any time', !(await js(`document.querySelector('#ab-power').disabled`)));
+    for (const [reason, words] of [['wan', '正在等网络连通'], ['clock', '正在等路由器对好时间']]) { Object.assign(router, { phase: 'waiting', reason }); ok(words, await until(`document.querySelector('#ab-st').textContent === ${JSON.stringify(words)}`)); }
+  },
+  async 'notices'() {
+    await open(three);
+    const cases = [
+      [{ reason: 'config', text: 'decode config at home.json: row 3, column 7' }, 'home.json 有问题，核心没有启动\ndecode config at home.json: row 3, column 7\n改好以后点“再试一次”，或者换一份配置。'],
+      [{ reason: 'conflict', text: 'fancyss' }, 'fancyss 正在运行，Airbox 没有启动\n两个插件同时接管流量会互相影响。先停用它，再回来打开。'],
+      [{ reason: 'start', text: 'start service: port taken' }, '核心连续启动失败，已撤掉全部规则\nstart service: port taken\n现在上网不受影响，但不走代理。处理好以后点“再试一次”，或者换一份配置。'],
+      [{ reason: 'kernel', text: 'addrtype' }, '这台路由器跑不了核心\n内核里缺少 addrtype。']];
+    for (const [set, words] of cases) {
+      Object.assign(router, { phase: 'gaveup', ...set });
+      ok(set.reason, await until(`document.querySelector('#ab-notice p')?.innerText === ${JSON.stringify(words)}`), await text(`document.querySelector('#ab-notice p')`));
+    }
+    same('state', await state(), '已停用代理|网络已恢复成固件默认');
+    same('nothing is in use', await text(inRow('home.json', '.ab-slot')), '已选用');
+    await click(`document.querySelector('#ab-again')`);
+    ok('try again', await until(`${runs} && document.querySelector('#ab-notice').hidden`), await state());
+  },
+  async 'hints'() {
+    const change = (from, to) => { const changed = EXAMPLE.replace(from, to); if (changed === EXAMPLE) throw new Error('the example has changed: ' + from); return changed; };
+    const cases = [
+      ['路由器开着 AiProtection，tun 里要加三行标记，否则直连 UDP 会逐包经过核心，端口转发会失效。', change(/ +"auto_redirect_reset_mark": "0x5"\n/, '').replace('"0x4",', '"0x4"')],
+      ['tun 没写 include_interface，会连路由器自己和访客网络一起接管。', change('"include_interface": ["br0"],', '')],
+      ['tun 没开 auto_redirect，直连流量也会全部经过核心。', change('"auto_redirect": true,', '')],
+      ['没有让内网地址走 bypass，访问其他网段和端口回流可能不通。', change('{ "ip_is_private": true, "action": "bypass" },', '')],
+      ['sniff 写在 bypass 前面，所有 TCP 连接都会先进核心。', change('{ "port": 53,', '{ "action": "sniff" }, { "port": 53,')]];
+    for (const [words, config] of cases) {
+      await open({ 'home.json': config }); router.dpi = true; await b.go(router.url);
+      ok(words, await until(`${row('home.json')} && ${inRow('home.json', '.ab-hints')}.innerText === ${JSON.stringify(words)}`), await text(row('home.json')));
+      ok('does not get in the way', await until(runs));
+    }
+    router.reset({ 'home.json': EXAMPLE }); router.run(); router.dpi = true; router.requests.length = 0; await b.go(router.url);
+    await until(`${runs}`); while (!actions().includes('read')) await sleep(20); await sleep(100);
+    same('the example has none', await text(inRow('home.json', '.ab-hints')), '');
+    await open({ 'home.json': cases[0][1] }); while (!actions().includes('read')) await sleep(20); await sleep(100);
+    same('without AiProtection the marks do not matter', await text(inRow('home.json', '.ab-hints')), '');
+  },
+  async 'replacing the core'() {
+    await open(three); const offer = () => text(`document.querySelector('#ab-offer')`), shows = words => until(`document.querySelector('#ab-offer').innerText.replace(/\\s+/g, '').includes(${JSON.stringify(words.replace(/\s+/g, ''))})`);
+    await choose('channel', 'release'); await click(`document.querySelector('#ab-core-check')`);
+    ok('an empty channel', await shows('Release 通道里还没有 1.15 的版本。可以改选 beta 或 alpha。'), await offer());
+    same('the channel is remembered', router.channel, 'release');
+    router.offers = { beta: '1.15.0-beta.4-r1', alpha: '1.16.0-alpha.1-r1' };
+    await choose('channel', 'beta'); await click(`document.querySelector('#ab-core-check')`);
+    ok('the same', await shows('已经是最新版本。'), await offer());
+    await choose('edition', 'full'); await click(`document.querySelector('#ab-core-check')`);
+    ok('another edition', await shows('可以换成 1.15.0-beta.4-r1 full 需要下载 13.9 MiB，换好后会重启核心。'), await offer());
+    await click(button('#ab-offer', '下载并更换'));
+    ok('progress', await until(`document.querySelector('#ab-offer progress')?.value > 0`), await offer());
+    ok('done', await shows('已换成 1.15.0-beta.4-r1 full。') && await until(`${runs} && document.querySelector('#ab-core-now').textContent.startsWith('1.15.0-beta.4-r1 full')`), await offer());
+    // Older
+    router.core = { id: '1.16.0-alpha.1-r1', edition: 'lite', arch: 'arm64', size: 9363456 }; router.offers = { release: '1.15.0-r1' }; router.channel = 'release'; await b.go(router.url); await until(runs);
+    router.requests.length = 0; await click(`document.querySelector('#ab-core-check')`);
+    ok('an older one', await shows('可以换成 1.15.0-r1 lite，比现在用的 1.16.0-alpha.1-r1 旧。旧核心可能不认配置里的新写法，更换前会先检查。'), await offer());
+    same('nothing happens by itself', actions().includes('core_update'), false);
+    // Rejected
+    router.update = { error: 'rejected', message: 'decode config at home.json: outbounds[0].old: unknown field' };
+    await click(button('#ab-offer', '仍然更换'));
+    ok('rejected', await shows('新核心不接受现在的配置 decode config at home.json: outbounds[0].old: unknown field 更换后代理会停下，改好配置才能恢复。'), await offer());
+    same('still the old one', router.core.id, '1.16.0-alpha.1-r1');
+    await click(button('#ab-offer', '仍然更换'));
+    ok('replaced all the same', await shows('已换成 1.15.0-r1 lite。'), await offer());
+    same('by force', router.requests.at(-1) && router.requests.filter(x => x.params[0] === 'core_update').map(x => x.params.slice(1)), [['release', 'lite'], ['release', 'lite', 'force']]);
+    for (const [update, words] of [[{ error: 'no_space', message: '3072' }, '没有更换核心。存储空间不够，还差 3.0 MiB。'], [{ error: 'no_memory', message: '20480' }, '内存不够，还差 20.0 MiB。'],
+      [{ error: 'bad_signature', message: '' }, '下载的内容没有通过签名校验，没有采用。'], [{ error: 'cannot_run', message: '' }, '在这台路由器上跑不起来，没有更换。'],
+      [{ error: 'start_failed', message: 'start service: x' }, '新核心启动失败，已换回原来的核心 start service: x']]) {
+      router.offers = { release: '1.15.1-r1' }; router.update = update;
+      await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换')); await click(button('#ab-offer', '下载并更换'));
+      ok(update.error, await shows(words), await offer());
+    }
+    router.update = { error: 'offline' }; await click(`document.querySelector('#ab-core-check')`);
+    ok('offline', await shows('没能检查更新。下载失败，GitHub 和镜像都连不上。'), await offer());
+  },
+  async 'the rhythm of requests'() {
+    await open(three); await sleep(400); router.requests.length = 0;
+    // In the page's own time: every 3 seconds, and every second while something is under way.
+    await sleep(1800); const idle = router.requests.length;
+    ok('idle', idle >= 4 && idle <= 7, idle);
+    router.pause = 1500; router.requests.length = 0; await click(`document.querySelector('#ab-restart')`); await sleep(1200);
+    const working = router.requests.length; ok('working', working >= 8 && working <= 13, working); router.pause = 50; await until(runs);
+    await js(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange'))`);
+    await sleep(200); router.requests.length = 0; await sleep(1000);
+    same('hidden', router.requests.length, 0);
+    await js(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); document.dispatchEvent(new Event('visibilitychange'))`);
+    ok('back', await (async () => { for (let k = 0; k < 100 && !router.requests.length; k++) await sleep(10); return router.requests[0]?.params[2] === '1'; })(), router.requests[0]);
+  },
+  async 'a router that cannot be reached'() {
+    await open(three);
+    await click(inRow('travel.json', '[data-a=edit]')); await until(`${inRow('travel.json', 'textarea')}.value.length > 100`);
+    await js(`(() => { const t = ${inRow('travel.json', 'textarea')}; t.value = 'half done'; t.oninput(); })()`);
+    for (let k = 0; k < 3; k++) {
+      router.broken = 'offline'; ok('says so', await until(`document.querySelector('#ab-stx').textContent === '连不上路由器，正在重试…'`), await state());
+      router.broken = ''; ok('recovers', await until(`document.querySelector('#ab-stx').textContent.startsWith('已运行')`), await state());
+    }
+    same('the edit is still there', await js(`${inRow('travel.json', 'textarea')}.value`), 'half done');
+    router.broken = 'offline'; await click(inRow('travel.json', '[data-a=check]'));
+    router.broken = 'login'; ok('login', await until(`document.querySelector('#ab-stx').textContent === '登录已过期，请刷新页面重新登录'`), await state());
+    router.broken = '';
+    ok('a config that changed on the router', await until(`document.querySelector('#ab-stx').textContent.startsWith('已运行')`));
+    router.configs.set('ssh.json', { text: '{}', time: 1797740000 }); await b.go(router.url); ok('is listed', await until(`${row('ssh.json')}`), await names());
+  },
+  async 'odd names and texts'() {
+    const odd = '家里 <img src=x onerror=alert(1)> & "配置".json';
+    await open({ 'home.json': EXAMPLE, [odd]: EXAMPLE });
+    same('a name is only a name', (await names()).split(',')[1], odd);
+    await click(inRow(odd, '.ab-slot button')); ok('switch', await until(`${runs} && ${row(odd)}.classList.contains('on')`), await using());
+    Object.assign(router, { phase: 'gaveup', reason: 'config', text: '<b>x</b>' }); router.say('INFO <i>y</i>');
+    ok('words are only words', await until(`document.querySelector('#ab-notice code')?.textContent === '<b>x</b>' && document.querySelector('#ab-log').textContent.includes('<i>y</i>')`));
+    same('no element came of it', await js(`document.querySelectorAll('#ab img, #ab i:not(.ab-dot), #ab-notice code b').length`), 0);
+  },
+  async 'skins'() {
+    const contrast = `(() => {
+      const parse = c => { let m = /^rgba?\\(([^)]+)\\)/.exec(c); if (m) { const p = m[1].split(/[ ,/]+/).map(Number); return [p[0] / 255, p[1] / 255, p[2] / 255, p[3] ?? 1]; }
+        m = /^color\\(srgb ([^)]+)\\)/.exec(c); const p = m[1].split(/[ /]+/).map(Number); return [p[0], p[1], p[2], p[3] ?? 1]; };
+      const over = (a, b) => [0, 1, 2].map(i => a[i] * a[3] + b[i] * (1 - a[3])).concat(1);
+      const lum = c => { const [r, g, b] = c.map(x => x <= .03928 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b; };
+      const back = e => { const c = parse(getComputedStyle(e).backgroundColor); return c[3] === 1 ? c : over(c, e.parentElement ? back(e.parentElement) : [1, 1, 1, 1]); };
+      const low = [], walker = document.createTreeWalker(document.querySelector('#ab'), NodeFilter.SHOW_TEXT);
+      for (let n; (n = walker.nextNode());) { const e = n.parentElement; if (!n.data.trim() || !e.offsetParent || e.closest('textarea, [disabled], option')) continue;
+        const b = back(e), f = over(parse(getComputedStyle(e).color), b), [x, y] = [lum(f), lum(b)].sort((p, q) => q - p), r = (x + .05) / (y + .05); if (r < 4.5) low.push(e.className + ' ' + n.data.trim().slice(0, 20) + ' ' + r.toFixed(2)); }
+      return low; })()`;
+    for (const skin of ['ASUSWRT', 'ROG', 'TUF', 'TS']) {
+      router.reset({ ...three, 'home.json': EXAMPLE.replace('"include_interface": ["br0"],', '') }); Object.assign(router, { phase: 'gaveup', reason: 'config', text: 'decode config at home.json: x', enabled: true, skin });
+      for (const kind of 'iwec') router.say('WARN line', kind); router.say('FATAL line');
+      // The hint comes a moment after the list and moves the rows below it.
+      await b.go(router.url); await until(`${row('home.json')} && ${inRow('home.json', '.ab-hint')}`);
+      await click(inRow('draft.json', '.ab-slot button')); await until(inRow('draft.json', '.ab-sub button')); await click(inRow('draft.json', '.ab-sub button')); await until(`${inRow('draft.json', '.ab-paint .bad')}`);
+      same(`${skin}: text is readable`, await js(contrast), []);
+      same(`${skin}: its own colors`, await js(`getComputedStyle(document.querySelector('#ab')).getPropertyValue('--accent')`), { ASUSWRT: '#83cfdf', ROG: '#ff7b8d', TUF: '#ffb650', TS: '#4fdfcb' }[skin]);
+      if (shots) { await b.size(1180, 1500); await b.shot(join(shots, `${skin}.png`)); await b.size(1180, 900); }
+    }
+  },
+};
+
+for (const [name, run] of Object.entries(tests)) {
+  if (!name.includes(only)) continue;
+  current = name; const before = failed, began = Date.now();
+  try { await run(); } catch (error) { failed++; console.log(`FAIL ${name}: ${error.message}`); }
+  // Leaving a page with unsaved text asks, and nothing else does.
+  if (b.errors.length) { failed++; console.log(`FAIL ${name}: script errors\n` + b.errors.splice(0).join('\n')); }
+  console.log(`${failed === before ? 'ok  ' : 'FAIL'} ${name} (${((Date.now() - began) / 1000).toFixed(1)} s)`);
+}
+ok('no dialogs of the page', b.dialogs.every(x => x === ''), b.dialogs);
+console.log(failed ? `${failed} failed` : `all ${checks} checks passed`);
+router.close(); b.close();
+process.exitCode = failed ? 1 : 0;
