@@ -199,9 +199,12 @@ register
 if [ "$was" != stopped ]; then
     echo "正在启动核心…"
     umask 077
-    ab_start
-    # Only a core that ran before has to run again.
-    [ "$was" != running ] || ab_started || fail "更新后核心没有启动：$AB_TEXT"
+    # Only a core that ran before has to run again, and at the first attempt.
+    if [ "$was" = running ]; then
+        ab_start try
+        ab_started || fail "更新后核心没有启动：$AB_TEXT"
+    else ab_start
+    fi
 fi
 done=1
 rm -rf "${STAGE:?}"

@@ -291,6 +291,9 @@ class InstallTests(CoreSource):
         self.store("core", {"plans": [{}, {"fail": "start service: no"}]})
         self.service("start")
         self.reach("running")
+        # The installer looks so seldom that it would miss a failure that the next attempt makes up for.
+        usleep = self.bin / "usleep"
+        usleep.write_text(usleep.read_text().replace("\n", "\ncase $(tr '\\0' ' ' </proc/$PPID/cmdline) in *airbox/install.sh*) /opt/busybox/usleep 1500000;; esac\n", 1))
         marker = self.root / "scripts/airbox_lib.sh"
         marker.write_text(marker.read_text() + "# old\n")
         self.assertIn("start service: no", self.install(code=2))
