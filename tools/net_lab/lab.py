@@ -532,9 +532,7 @@ def slow(level="info"):
     before = state()
     service("start")
     until(lambda: phase() == "running", "the first start", 60)
-    if level == "info":
-        expect("it does not count as running before it works", web("www.example.org"), "proxy")
-    until(lambda: web("www.example.org") == "proxy", "the proxy", 30)
+    expect("it does not count as running before it works", web("www.example.org"), "proxy")
     works("after a slow start")
     service("watch")
     whole, first = sorted(jumps()), core()
@@ -555,14 +553,13 @@ def slow(level="info"):
     expect("it got one more signal", signals(), 2)
     service("stop")
     same_state(before, "stopped")
-    if level == "info":
-        (WORK / "delay").write_text("1000")
-        ENV["AIRBOX_START_LIMIT"] = "25"
-        service("start")
-        until(lambda: phase() not in ("waiting", "starting"), "the end of its patience", 60)
-        expect("it counts as a failed start", (RUN / "phase").read_text().rstrip("\n").split("|")[::2], ["retrying", "start"])
-        expect("and says why", (RUN / "phase").read_text().rstrip("\n").split("|")[3], "核心启动了 3 分钟还没完成")
-        same_state(before, "after a start without an end", retrying=True)
+    (WORK / "delay").write_text("1000")
+    ENV["AIRBOX_START_LIMIT"] = "25"
+    service("start")
+    until(lambda: phase() not in ("waiting", "starting"), "the end of its patience", 60)
+    expect("it counts as a failed start", (RUN / "phase").read_text().rstrip("\n").split("|")[::2], ["retrying", "start"])
+    expect("and says why", (RUN / "phase").read_text().rstrip("\n").split("|")[3], "核心启动了 3 分钟还没完成")
+    same_state(before, "after a start without an end", retrying=True)
 
 
 def quiet():
