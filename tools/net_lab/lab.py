@@ -71,8 +71,11 @@ def expect(what, found, wanted):
 # What runs in the peers' namespaces, as "lab.py serve ..." and so on. See HELPERS.
 
 class Who(http.server.BaseHTTPRequestHandler):
+    def body(self):
+        return f"peer={self.client_address[0]}".encode()
+
     def do_GET(self):
-        body = f"peer={self.client_address[0]}".encode()
+        body = self.body()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -80,6 +83,17 @@ class Who(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+
+class Rules(Who):
+    """A rule set with the listed sites. It comes as many seconds after the request as the file "delay" says."""
+    def body(self):
+        time.sleep(float((WORK / "delay").read_text()))
+        return json.dumps({"version": 3, "rules": [{"domain_suffix": ["example.org"]}]}).encode()
+
+
+def rules(port):
+    socketserver.ThreadingTCPServer((PROXY, int(port)), Rules).serve_forever()
 
 
 def serve(port, *addresses):
@@ -158,6 +172,12 @@ def config(marks=True, install=True, **extra):
         for name in ("input", "output", "reset"):
             del value["inbounds"][0][f"auto_redirect_{name}_mark"]
     value["inbounds"] += extra.get("inbounds", [])
+    if "remote" in extra:
+        value["route"]["rule_set"][0] = {"type": "remote", "tag": "proxy-domains", "format": "source", "url": extra["remote"]}
+        value["http_clients"], value["route"]["default_http_client"] = [{"tag": "http"}], "http"
+        # Without the cache file it is fetched again with every start.
+        del value["experimental"]
+        value["log"]["level"] = extra["level"]
     if not install:
         return json.dumps(value, indent=1)
     folder = ROOT / "configs/airbox"
@@ -454,6 +474,44 @@ def giveup():
     expect("everything goes direct", (tcp(LISTED), tcp(DIRECT)), ("direct", "direct"))
 
 
+def slow(level="info"):
+    """A core that waits for a rule set is left alone, at the start and when it reloads. One that waits forever is ended."""
+    build()
+    (WORK / "delay").write_text("22")
+    spawn("wan", sys.executable, __file__, "rules", "8081")
+    config(remote=f"http://{PROXY}:8081/rules.json", level=level)
+    before = state()
+    service("start")
+    until(lambda: phase() == "running", "the first start", 60)
+    if level == "info":
+        expect("it does not count as running before it works", web("www.example.org"), "proxy")
+    until(lambda: web("www.example.org") == "proxy", "the proxy", 30)
+    works("after a slow start")
+    service("watch")
+    whole, first = sorted(jumps()), core()
+    firewall(hook=True)
+    expect("the rebuild took rules along", len(jumps()) < len(whole), True)
+    recovers("after a slow reload", 90)
+    expect("every rule is there, once", sorted(jumps()), whole)
+    expect("it is the same core", core(), first)
+    expect("it got one signal", (RUN / "log").read_text().count("固件重建了防火墙"), 1)
+    service("stop")
+    same_state(before, "stopped")
+    if level == "info":
+        (WORK / "delay").write_text("1000")
+        ENV["AIRBOX_START_LIMIT"] = "25"
+        service("start")
+        until(lambda: phase() not in ("waiting", "starting"), "the end of its patience", 60)
+        expect("it counts as a failed start", (RUN / "phase").read_text().rstrip("\n").split("|")[::2], ["retrying", "start"])
+        expect("and says why", (RUN / "phase").read_text().rstrip("\n").split("|")[3], "核心启动了 3 分钟还没完成")
+        same_state(before, "after a start without an end")
+
+
+def quiet():
+    """The same when the log level hides what the core says about its start."""
+    slow("warn")
+
+
 # A real package. tools/smoke_install.py runs this one.
 
 def api(*params):
@@ -515,9 +573,9 @@ def package(file, model, machine):
     expect("removed: settings as before", json.loads((WORK / "dbus.json").read_text()), dbus_before)
 
 
-HELPERS = {"serve": serve, "packets": packets, "burst": burst}
+HELPERS = {"serve": serve, "packets": packets, "burst": burst, "rules": rules}
 SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "crash": crash, "hang": hang, "rebuild": rebuild,
-             "rule_flush": rule_flush, "stop": stop, "giveup": giveup}
+             "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
 
 
 def main():

@@ -44,7 +44,9 @@ class Router(unittest.TestCase):
         self.network()
         self.env = {"PATH": "/nonexistent", "AIRBOX_PATH": f"{self.bin}:{BUSYBOX}", "AIRBOX_ROOT": str(self.root),
                     "AIRBOX_RUN": str(self.run_dir), "AIRBOX_WEB": str(self.web), "AIRBOX_PROC": str(self.proc),
-                    "AIRBOX_TUN": str(self.dir / "tun"), "AIRBOX_XT": str(self.dir / "xt"), "AIRBOX_FAKES": str(self.dir)}
+                    "AIRBOX_TUN": str(self.dir / "tun"), "AIRBOX_XT": str(self.dir / "xt"), "AIRBOX_FAKES": str(self.dir),
+                    # Every sleep moves the virtual clock, so minutes pass while several scripts wait at the same time.
+                    "AIRBOX_START_LIMIT": "100000"}
         (self.dir / "tun").write_text("")
 
     # The fakes keep their state in JSON files beside the file tree.
@@ -97,6 +99,11 @@ class Router(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(value + "\n")
 
+    def lose(self, table="nat", tool="iptables"):
+        """Empty a table, as a firewall rebuild does."""
+        with self.state_of("net") as net:
+            net[tool][table] = {chain: [] for chain in net[tool][table] if not chain.startswith("sing-box-")}
+
     def fake(self, name):
         fakes.install(self.bin / name)
 
@@ -127,8 +134,14 @@ class Router(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text if text is not None else json.dumps({"inbounds": [{"type": "tun"}], "fake": fake}))
 
+    def speed(self, factor):
+        """Let a usleep take FACTOR times as long on the virtual clock, for waits of minutes."""
+        (self.dir / "speed.new").write_text(f"{factor}\n")
+        (self.dir / "speed.new").replace(self.dir / "speed")
+
     def virtual_time(self):
         """Let sleep and usleep move the router's clock instead of waiting. The file "slept" lists the seconds."""
+        self.speed(1)
         for name in ("sleep", "usleep"):
             (self.bin / name).write_text("""#!/opt/busybox/ash
 exec 8>>"$AIRBOX_FAKES/clock"
@@ -140,7 +153,9 @@ case ${0##*/} in
         [ "$1" -lt 600 ] || exec /opt/busybox/sleep "$1" 8>&-
         add=$(($1 * 100))
         echo "$1" >>"$AIRBOX_FAKES/slept";;
-    *) add=$(($1 / 10000));;
+    *)
+        read -r speed <"$AIRBOX_FAKES/speed"
+        add=$(($1 / 10000 * speed));;
 esac
 total=$((seconds * 100 + ${hundredths#0} + add))
 printf '%d.%02d 0.00\\n' $((total / 100)) $((total % 100)) >"$AIRBOX_PROC/uptime.sleep"

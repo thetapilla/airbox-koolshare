@@ -7,8 +7,13 @@ change one run each:
     fail: TEXT                the start ends with this error
     after: SECONDS, exit: N   it crashes with N after that time on the router's clock
     delay: SECONDS            the start takes that long, in real time
+    slow: [[A, B], ...]       the start, and then each reload, takes A seconds until the queue is there and B
+                              more until the end, on the router's clock; a signal meanwhile ends the core
+    hang: true                it installs its rules and never gets any further
     hup, term: false          it ignores the signal
-A config without a tun installs no rules; the log level "warn" hides the messages about the start.
+A config without a tun installs no rules. At the log level "info" the first words come only after the rule sets,
+which may take their time. Without a level there are more words, and with a higher one, or when the log is off or
+goes to a file, there are none.
 
 main() takes what is true of the program itself: its VERSION, whether it REJECTS every config, and
 whether it FAILS to start.
@@ -46,6 +51,11 @@ def queue(total=0, handled=0, pid=None):
             out.write(f"  100 {pid:6} {total:5} 2 65531     0     0 {total + handled:8}  1\n")
 
 
+def clock():
+    with open(f"{PROC}/uptime") as source:
+        return float(source.read().split()[0])
+
+
 def phase():
     try:
         with open(os.environ["RUN"] + "/phase") as source:
@@ -64,20 +74,35 @@ def run(path, rejects, fails):
     if rejects:
         fatal(f"decode config at {path}: outbounds[0].old: json: unknown field")
     plan = {**config.get("fake", {}), **({"fail": "start service: this core is broken"} if fails else {}), **plan}
-    quiet = config.get("log", {}).get("level") == "warn"
+    log = config.get("log", {})
+    level = "none" if log.get("disabled") or log.get("output") else log.get("level", "trace")
     tun = [inbound for inbound in config.get("inbounds", []) if inbound["type"] == "tun"]
 
     def say(text):
-        if not quiet:
+        if level in ("trace", "debug", "info"):
             print(f"INFO[0000] {text}", flush=True)
 
     if "fail" in plan:
         fatal(plan["fail"])
     numbers = {"redirect": str(100000 + os.getpid())}
+    received, loads = [], list(plan.get("slow", []))
+
+    def load(seconds):
+        end = clock() + seconds
+        while clock() < end:
+            if received:
+                for number in received:
+                    record("core", signal.Signals(number).name)
+                fatal("start service: initialize rule-set[0]: context canceled")
+            time.sleep(0.005)
 
     def begin():
-        say("network: updated default interface ppp0, index 28")
+        if level == "trace":
+            print("TRACE[0000] initialize cache-file completed (0.01s)", flush=True)
         time.sleep(plan.get("delay", 0))
+        before, after = loads.pop(0) if loads else (0, 0)
+        load(before)
+        say("network: updated default interface ppp0, index 28")
         if tun:
             if os.environ.get("DISABLE_NFTABLES") != "1" or subprocess.run(["iptables", "-w", "-t", "nat", "-S"], stdout=subprocess.DEVNULL).returncode:
                 fatal("start service: start inbound/tun[tun-in]: iptables nat table is required")
@@ -87,23 +112,22 @@ def run(path, rejects, fails):
             for name in os.listdir(f"{PROC}/sys/net/ipv4/conf"):
                 with open(f"{PROC}/sys/net/ipv4/conf/{name}/rp_filter", "w") as out:
                     out.write("0\n")
-        say("sing-box started (0.10s)")
+        load(after)
+        if not plan.get("hang"):
+            say("sing-box started (0.10s)")
 
     def end():
         with State("net") as net:
             network.remove(net, **numbers)
         queue()
 
-    received = []
     for number in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(number, lambda number, _: received.append(number))
     begin()
     while True:
         if "exit" in plan and phase() == "running":
-            with open(f"{PROC}/uptime") as source:
-                now = float(source.read().split()[0])
             with open(f"{PROC}/uptime.new", "w") as out:
-                out.write(f"{now + plan['after']:.2f} 0.00\n")
+                out.write(f"{clock() + plan['after']:.2f} 0.00\n")
             os.replace(f"{PROC}/uptime.new", f"{PROC}/uptime")
             sys.exit(plan["exit"])
         while received:
