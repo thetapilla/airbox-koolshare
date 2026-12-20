@@ -5,6 +5,8 @@ const $ = id => document.getElementById('ab-' + id);
 const wait = ms => new Promise(done => setTimeout(done, ms));
 const esc = text => text.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const icon = name => `<svg class="i" aria-hidden="true"><use href="#ab-i-${name}"/></svg>`;
+// Leaves alone what is there already: a button that is pressed or has the focus has to stay the same button.
+const put = (box, html) => { if (box.html !== html) box.innerHTML = box.html = html; };
 const LINE = 20;            // height of a line in the editor
 const PAINTED = 200000;     // longer texts are shown without colors, so that typing stays smooth
 
@@ -303,7 +305,6 @@ function head() {
   $('restart').textContent = p === 'stopped' ? '启动' : '重启';
   notice();
 }
-let noticed = '';
 function notice() {
   const n = $('notice'), shown = S.phase === 'gaveup' && !busy(), name = esc(S.active), words = S.text ? `<code>${esc(S.text)}</code>` : '';
   const say = {
@@ -315,8 +316,7 @@ function notice() {
     start: ['核心连续启动失败，已撤掉全部规则', `${words}现在上网不受影响，但不走代理。处理好以后点“再试一次”，或者换一份配置。`],
   }[S.reason] || ['核心启动失败，已撤掉全部规则', `${words}现在上网不受影响，但不走代理。处理好以后点“再试一次”，或者换一份配置。`];
   const html = shown ? `${icon('warn')}<p><b>${say[0]}</b>${say[1]}</p><div class="ab-acts"><button class="ab-btn" id="ab-again">再试一次</button></div>` : '';
-  if (html === noticed) return;
-  noticed = html; n.innerHTML = html; n.hidden = !shown;
+  put(n, html); n.hidden = !shown;
   if (shown) $('again').onclick = () => act('on');
 }
 // The switch and the buttons beside it.
@@ -364,22 +364,21 @@ function sync(c) {
   }
   const sub = q('.ab-sub'), editing = c.ed && !c.ed.hidden;
   if (!c.asking && !q('.ab-name input')) {
-    if (c.gone) sub.innerHTML = '<span class="bad">路由器上已经没有这份配置，没保存的修改还在编辑框里。</span>';
-    else if (c.say) sub.innerHTML = `<span class="bad">${esc(c.say)}</span>`;
-    else if (c.fail) sub.innerHTML = `<span class="bad">${esc(c.fail)}</span>`;
-    else if (c.err && editing) sub.innerHTML = '<span class="bad">检查没通过</span>';
+    if (c.gone) put(sub, '<span class="bad">路由器上已经没有这份配置，没保存的修改还在编辑框里。</span>');
+    else if (c.say) put(sub, `<span class="bad">${esc(c.say)}</span>`);
+    else if (c.fail) put(sub, `<span class="bad">${esc(c.fail)}</span>`);
+    else if (c.err && editing) put(sub, '<span class="bad">检查没通过</span>');
     else if (c.err) {
-      sub.innerHTML = `<span class="bad">检查没通过：${c.err.row ? where(c.err) : esc(c.err.msg)}。</span> <button>去修改</button>`;
+      put(sub, `<span class="bad">检查没通过：${c.err.row ? where(c.err) : esc(c.err.msg)}。</span> <button>去修改</button>`);
       sub.querySelector('button').onclick = async () => { await open(c); jump(c, c.err); };
-    } else sub.innerHTML = (c.size === null ? '' : `${size(c.size)}，${when(c.time)}`) + (dirty(c) ? '，<span class="warn">有未保存的修改</span>' : '');
+    } else put(sub, (c.size === null ? '' : `${size(c.size)}，${when(c.time)}`) + (dirty(c) ? '，<span class="warn">有未保存的修改</span>' : ''));
   }
-  const found = c.saved === null || c.err ? '' : hints(c.saved, S.dpi).map(text => `<div class="ab-hint">${esc(text)}</div>`).join('');
-  if (q('.ab-hints').innerHTML !== found) q('.ab-hints').innerHTML = found;
+  put(q('.ab-hints'), c.saved === null || c.err ? '' : hints(c.saved, S.dpi).map(text => `<div class="ab-hint">${esc(text)}</div>`).join(''));
   const slot = q('.ab-slot');
-  if (c.slot) slot.innerHTML = `<span class="ab-wait">${c.slot}</span>`;
-  else if (c.gone) slot.innerHTML = '';
-  else if (on) slot.innerHTML = `<span class="ab-using">${S.phase === 'stopped' || S.phase === 'gaveup' ? '已选用' : '使用中'}</span>`;
-  else { slot.innerHTML = `<button class="ab-btn" aria-label="切换到 ${esc(c.name)}">切换</button>`; slot.firstChild.disabled = busy(); slot.firstChild.onclick = () => use(c); }
+  if (c.slot) put(slot, `<span class="ab-wait">${c.slot}</span>`);
+  else if (c.gone) put(slot, '');
+  else if (on) put(slot, `<span class="ab-using">${S.phase === 'stopped' || S.phase === 'gaveup' ? '已选用' : '使用中'}</span>`);
+  else { put(slot, `<button class="ab-btn" aria-label="切换到 ${esc(c.name)}">切换</button>`); slot.firstChild.disabled = busy(); slot.firstChild.onclick = () => use(c); }
 }
 function rows() {
   const ul = $('list');
@@ -417,7 +416,7 @@ function rename(c) {
   const input = box.firstChild; let done = false;
   c.li.dataset.name = ''; c.say = c.fail = '';
   input.value = c.name; input.focus(); input.setSelectionRange(0, dot > 0 ? dot : c.name.length);
-  const object = text => { sub.innerHTML = `<span class="bad">${text}</span>`; done = false; input.disabled = false; input.focus(); };
+  const object = text => { put(sub, `<span class="bad">${text}</span>`); done = false; input.disabled = false; input.focus(); };
   const finish = async keep => {
     if (done) return;
     done = true;
@@ -453,7 +452,7 @@ function menu(c, btn) {
 }
 function remove(c) {
   const sub = c.li.querySelector('.ab-sub'); c.asking = true;
-  sub.innerHTML = '<span class="bad">删除后无法找回。</span> <button>删除</button>&ensp;<button>取消</button>';
+  put(sub, '<span class="bad">删除后无法找回。</span> <button>删除</button>&ensp;<button>取消</button>');
   const [yes, no] = sub.querySelectorAll('button');
   yes.onclick = async () => {
     yes.disabled = true;

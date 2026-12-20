@@ -249,6 +249,33 @@ const tests = {
     router.configs.set('ssh.json', { text: '{}', time: 1797740000 }); await js(`window.dispatchEvent(new Event('focus'))`);
     ok('coming back from another window is enough to see a new file', await until(`${row('ssh.json')}`), await names());
   },
+  async 'a button that is held while the list is refreshed'() {
+    // Coming back to the page by pressing a button refreshes the list, and the answer may be there before the button is let go.
+    await open({ ...three, 'old.json': EXAMPLE, 'count.json': '', 'last.json': EXAMPLE }); await until(runs);
+    const hold = async (what, selector) => {
+      const buttons = `[...document.querySelectorAll(${JSON.stringify(selector)})].filter(x => !x.disabled && x.offsetParent)`, count = await js(`${buttons}.length`), lost = [];
+      for (let k = 0; k < count; k++) {
+        const [x, y, label] = await js(`(() => { const e = window.held = ${buttons}[${k}]; window.clicked = null; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2, e.getAttribute('aria-label') || e.textContent]; })()`);
+        const mouse = type => b.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 }), size = (router.configs.get('count.json').text += ' ').length;
+        await mouse('mousePressed'); await js(`dispatchEvent(new Event('focus'))`);
+        await until(`${inRow('count.json', '.ab-sub')}.textContent.startsWith('${size} B，')`);
+        await mouse('mouseReleased');
+        if (!await js(`window.clicked === window.held`)) lost.push(label);
+      }
+      ok(`${what}: there are some`, count > 0); same(`${what}: all ${count} are clicked`, lost, []);
+    };
+    // As many buttons as the page can show at one time. What they do is for the other tests.
+    router.offers = { beta: '1.15.1-r1' }; await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换'));
+    await click(inRow('draft.json', '.ab-slot button')); await until(inRow('draft.json', '.ab-sub button'));
+    await click(inRow('old.json', '[data-a=more]')); await click(button('.ab-menu', '删除'));
+    await edit('travel.json'); await write('travel.json', EXAMPLE + '//');
+    await js(`addEventListener('click', e => { e.stopImmediatePropagation(); window.clicked = e.target.closest('button'); }, true)`);
+    await hold('the page', '#ab button');
+    Object.assign(router, { phase: 'gaveup', reason: 'start', text: 'x' }); await until(`document.querySelector('#ab-again')`);
+    await hold('the notice', '#ab-notice button');
+    await js(`${inRow('last.json', '[data-a=more]')}.onclick({ stopPropagation() {}, currentTarget: ${inRow('last.json', '[data-a=more]')} })`);
+    await hold('the menu', '.ab-menu button');
+  },
   async 'renaming'() {
     await open(three);
     await click(inRow('home.json', '.ab-name button'));
