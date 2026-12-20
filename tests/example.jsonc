@@ -1,0 +1,53 @@
+{
+  "log": { "level": "info" },
+  "dns": {
+    "servers": [
+      { "type": "https", "tag": "cn", "server": "223.5.5.5" },
+      { "type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15" }
+    ],
+    "rules": [
+      { "rule_set": "proxy-domains", "server": "fake" }
+    ],
+    "final": "cn"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "address": ["172.19.0.1/30"],
+      "auto_route": true,
+      "auto_redirect": true,
+      "include_interface": ["br0"],
+      // 路由器开了 AiProtection 时需要这三行
+      "auto_redirect_input_mark": "0x3",
+      "auto_redirect_output_mark": "0x4",
+      "auto_redirect_reset_mark": "0x5"
+    }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" },
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "example.com",
+      "server_port": 443,
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "tls": { "enabled": true, "server_name": "example.com" }
+    }
+  ],
+  "route": {
+    "rules": [
+      { "port": 53, "action": "hijack-dns" },
+      { "ip_is_private": true, "action": "bypass" },
+      { "rule_set": ["proxy-domains", "proxy-ips"], "outbound": "proxy" },
+      { "network": ["tcp", "udp", "icmp"], "action": "bypass" } // 其余流量留在内核
+    ],
+    "rule_set": [
+      { "type": "inline", "tag": "proxy-domains", "rules": [{ "domain_suffix": ["example.org"] }] },
+      { "type": "inline", "tag": "proxy-ips", "rules": [{ "ip_cidr": ["203.0.113.0/24"] }] }
+    ],
+    "final": "direct",
+    "auto_detect_interface": true,
+    "default_domain_resolver": "cn"
+  },
+  "experimental": { "cache_file": { "enabled": true, "store_fakeip": true } }
+}
