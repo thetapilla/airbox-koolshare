@@ -145,6 +145,17 @@ class CoreTests(Router):
         self.until(lambda: self.reason()[1].startswith("create service"), "the second error")
         self.assertEqual((self.phase(), self.reason()[0], self.core_calls("run")), ("gaveup", "config", 2))
 
+    def test_an_outdated_option_is_named(self):
+        # The core's last line only names a switch that the plugin does not have. The line before tells what is wrong.
+        words = "legacy `download_detour` remote rule-set option is deprecated in sing-box 1.14.0 and will be removed in sing-box 1.16.0."
+        self.config("home.json", check="outdated: " + words)
+        result = self.run_sh('ab_check "$CONF/home.json"')
+        self.assertEqual((result.returncode, result.stdout), (1, words + "\n"))
+        # Some options only show at the start. No further attempt would go better.
+        self.config("home.json", fail="outdated: " + words)
+        self.run_core(phase="gaveup")
+        self.assertEqual((self.reason(), self.core_calls("run")), (("config", words), 1))
+
     def test_a_start_that_never_ends_is_a_failure(self):
         # A rule set that stops halfway through its download, for example.
         del self.env["AIRBOX_START_LIMIT"]

@@ -172,6 +172,7 @@ def config(marks=True, install=True, **extra):
         for name in ("input", "output", "reset"):
             del value["inbounds"][0][f"auto_redirect_{name}_mark"]
     value["inbounds"] += extra.get("inbounds", [])
+    value["route"]["rule_set"] += extra.get("rule_sets", [])
     if "remote" in extra:
         value["route"]["rule_set"][0] = {"type": "remote", "tag": "proxy-domains", "format": "source", "url": extra["remote"]}
         value["http_clients"], value["route"]["default_http_client"] = [{"tag": "http"}], "http"
@@ -472,6 +473,12 @@ def giveup():
     expect("after five attempts", (RUN / "log").read_text().count("FATAL start service"), 5)
     same_state(before, "given up")
     expect("everything goes direct", (tcp(LISTED), tcp(DIRECT)), ("direct", "direct"))
+    # An option from older versions, which only shows at the start.
+    config(rule_sets=[{"type": "remote", "tag": "old", "format": "source", "url": f"http://{PROXY}:8081/rules.json", "download_detour": "direct"}])
+    service("start")
+    until(lambda: "|config|" in (RUN / "phase").read_text(), "the plugin to give up", 60)
+    expect("an outdated option is named", (RUN / "phase").read_text(), lambda text: "`download_detour`" in text and "deprecated" in text)
+    expect("and not tried again", (RUN / "log").read_text().count("this feature, set environment variable"), 1)
 
 
 def slow(level="info"):

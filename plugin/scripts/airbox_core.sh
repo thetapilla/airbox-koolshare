@@ -45,17 +45,20 @@ ab_conflict() {
 }
 
 # Has the core, or AB_PROGRAM when that is set, check FILE. When it objects, its
-# words are printed, with NAME for the file.
+# words are printed, with NAME for the file. About an outdated option the last
+# line only names a variable that would permit it; the line before says which.
 ab_check() {
     local out code
     out=$("${AB_PROGRAM:-$DATA/core/sing-box}" check --disable-color -D "$DATA/work" -c "$1" 2>&1 </dev/null 9>&-)
     code=$?
     [ "$code" != 0 ] || return 0
     printf '%s\n' "$out" | AB_FILE=$1 AB_NAME=${2:-${1##*/}} awk -v code="$code" '
+        /^ERROR/ { error = $0 }
         /^FATAL/ { fatal = 1; text = $0; next }
         !fatal && $0 != "" { text = $0 }
         END {
-            sub(/^FATAL(\[[0-9]+\])? */, "", text)
+            if (text ~ /this feature, set environment variable/ && error != "") text = error
+            sub(/^(FATAL|ERROR)(\[[0-9]+\])? */, "", text)
             if (at = index(text, ENVIRON["AB_FILE"]))
                 text = substr(text, 1, at - 1) ENVIRON["AB_NAME"] substr(text, at + length(ENVIRON["AB_FILE"]))
             print text == "" ? "核心没有说明原因，退出代码 " code : text
@@ -246,7 +249,7 @@ ab_guard_run() {
         ab_core_run
         ab_rules_clear
         ab_net_restore
-        case $AB_TEXT in "read config"*|"decode config"*|"create service"*) ab_give_up config "$AB_TEXT"; return;; esac
+        case $AB_TEXT in "read config"*|"decode config"*|"create service"*|*" is deprecated in sing-box "*) ab_give_up config "$AB_TEXT"; return;; esac
         [ "$AB_TRY" = 0 ] || { ab_give_up try "$AB_TEXT"; return; }
         [ $((AB_UPTIME - AB_BEGAN)) -lt 600 ] || failures=0
         failures=$((failures + 1))

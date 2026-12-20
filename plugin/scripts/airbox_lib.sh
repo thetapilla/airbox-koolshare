@@ -83,8 +83,9 @@ AB_TRIM='tail -c "$2" "$1" | sed 1d >"$1.new" && mv -f "$1.new" "$1" &&
 # Writes the core's output from stdin to the log, without the core's own time
 # and with NAME for the copy of the config that it runs. Three files tell the
 # guard how the start went: "started", "talks" once the core's log level shows
-# such messages at all, and "fatal" with the reason for an exit. This ends a
-# pipeline, and exec saves the shell that would wait there.
+# such messages at all, and "fatal" with the reason for an exit; as in ab_check,
+# an outdated option is in the line before the last one. This ends a pipeline,
+# and exec saves the shell that would wait there.
 ab_logger() {
     AB_NAME=$1 exec awk -v run="$RUN" -v trim="$AB_TRIM" -v max="$AB_LOG_MAX" '
         function trimmed() { system("sh -c \047" trim "\047 sh \047" log_file "\047 " int(max / 2)); size = int(max / 2) }
@@ -102,7 +103,8 @@ ab_logger() {
             gsub(/\t/, " ")
             if (!talks && /^(TRACE|DEBUG|INFO) /) { talks = 1; mark("talks", "") }
             if (/^INFO sing-box started \(/) mark("started", "")
-            if (/^FATAL /) mark("fatal", substr($0, 7))
+            if (/^ERROR /) error = substr($0, 7)
+            if (/^FATAL /) mark("fatal", /this feature, set environment variable/ && error != "" ? error : substr($0, 7))
             line = systime() "\tc\t" $0
             print line >> log_file
             close(log_file)

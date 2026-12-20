@@ -4,7 +4,7 @@ reacts to the same signals.
 The config decides how it behaves, in the member "fake", and so does the state "core", whose "plans"
 change one run each:
     check: TEXT               the check ends with this error
-    fail: TEXT                the start ends with this error
+    fail: TEXT                the start ends with this error; "outdated: TEXT" is an option that the core no longer takes
     after: SECONDS, exit: N   it crashes with N after that time on the router's clock
     delay: SECONDS            the start takes that long, in real time
     slow: [[A, B], ...]       the start, and then each reload, takes A seconds until the queue is there and B
@@ -32,6 +32,9 @@ PROC = os.environ["AIRBOX_PROC"]
 
 
 def fatal(text):
+    if text.startswith("outdated: "):
+        print("ERROR[0000] " + text.removeprefix("outdated: "), flush=True)
+        text = "to continuing using this feature, set environment variable ENABLE_DEPRECATED_SOMETHING=true"
     print(f"FATAL[0000] {text}", flush=True)
     sys.exit(1)
 
