@@ -262,6 +262,18 @@ class InstallTests(CoreSource):
         self.assertIn("登记不了", self.install(code=1))
         self.assertEqual(self.load("dbus"), self.bare["dbus"])
 
+    def test_undo_keeps_what_was_not_touched_yet(self):
+        # A file that only the old version has is the last one to go.
+        self.install()
+        (self.root / "scripts/airbox_retired.sh").write_text("#!/bin/sh\n")
+        self.failing("mv")
+        before = self.state()
+        for name in ("airbox_api", "airbox_retired.sh"):
+            with self.subTest(f"stopped at {name}"):
+                (self.dir / "fail").write_text(f"{self.root}/scripts/{name}\n")
+                self.assertIn("换不掉", self.install(code=2))
+                self.assertEqual(self.state(), before)
+
     def test_failed_install_is_undone_mv(self):
         self.undone("mv", upgrade=False)
 
