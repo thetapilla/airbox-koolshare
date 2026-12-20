@@ -113,9 +113,10 @@ def serve(port, *addresses):
     socketserver.ThreadingTCPServer(("0.0.0.0", int(port)), Who).serve_forever()
 
 
-def packets(address, port, count):
+def packets(address, port, count, source):
     """Send COUNT packets over one flow, each after the answer to the one before, and print the answers."""
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.bind(("", int(source)))
     client.settimeout(1)
     answers = []
     for _ in range(int(count)):
@@ -273,9 +274,9 @@ def tcp(address, ns="lan", port=80):
     return way(sh(f"curl -s --max-time 3 http://{address}:{port}/", ns, check=False))
 
 
-def flow(address, count=1, ns="lan", port=80):
-    """The number of answers to COUNT packets of one UDP flow, and the way that they took."""
-    number, _, peers = sh(f"{sys.executable} {__file__} packets {address} {port} {count}", ns).strip().partition(" ")
+def flow(address, count=1, ns="lan", port=80, source=0):
+    """The number of answers to COUNT packets of one UDP flow, and the way that they took. With a SOURCE port it can go on later."""
+    number, _, peers = sh(f"{sys.executable} {__file__} packets {address} {port} {count} {source}", ns).strip().partition(" ")
     return int(number), way(peers)
 
 
@@ -355,7 +356,7 @@ def works(what):
 
 def loaded():
     """Whether the core is done with its rules, as far as its log level lets it say so. A flow that begins before that may lose a packet."""
-    return (RUN / "started").exists() or not (RUN / "talks").exists()
+    return (RUN / "started").exists() or "quiet" in (RUN / "plan").read_text().split()
 
 
 def recovers(what, timeout=40):
@@ -391,10 +392,21 @@ def udp_flows(what):
     expect(f"{what}: port forwarding answers 10 of 10", flow(WAN_IP, 10, "wan", 5000), (10, f"peer={WAN_GATEWAY}"))
 
 
+def start_amid_flows():
+    """A start while devices have flows open: the core decides about them, too, and each one goes on. One that takes another way may lose a packet."""
+    for address in (LISTED, DIRECT):
+        expect(f"before the start a flow to {address} goes direct", flow(address, 5, source=4000), (5, "direct"))
+    start()
+    for address, ways in ((LISTED, ((4, "proxy"), (5, "proxy"))), (DIRECT, ((5, "direct"),))):
+        before = asked()
+        expect(f"after the start the flow to {address} goes on", flow(address, 5, source=4000), lambda found: found in ways)
+        expect("the core was asked about it once or twice", asked() - before, lambda times: times in (1, 2))
+
+
 def udp_direct():
     """Direct UDP stays in the kernel, and forwarded ports keep working."""
     build()
-    start()
+    start_amid_flows()
     udp_flows("udp")
 
 
@@ -417,7 +429,7 @@ def marks():
     """After some thousand flows AiProtection's numbers reach the bits that Tailscale uses."""
     build(dpi=11000)
     tailscale()
-    start()
+    start_amid_flows()
     works("started after Tailscale")
     tailscale()
     works("Tailscale started again")
@@ -453,6 +465,15 @@ def hang():
     service("watch")
     recovers("after the hang")
     expect("another core runs", core() != stopped, True)
+    # With little traffic only the next look, a minute later, can tell.
+    os.kill(core(), signal.SIGSTOP)
+    expect("the device is cut off again", tcp(DIRECT), "nothing")
+    stopped = core()
+    service("watch")
+    expect("a few packets that wait say nothing yet", core(), stopped)
+    service("watch")
+    recovers("after the hang with little traffic")
+    expect("another core runs again", core() != stopped, True)
 
 
 def rebuild():
@@ -532,9 +553,7 @@ def slow(level="info"):
     before = state()
     service("start")
     until(lambda: phase() == "running", "the first start", 60)
-    if level == "info":
-        expect("it does not count as running before it works", web("www.example.org"), "proxy")
-    until(lambda: web("www.example.org") == "proxy", "the proxy", 30)
+    expect("it does not count as running before it works", web("www.example.org"), "proxy")
     works("after a slow start")
     service("watch")
     whole, first = sorted(jumps()), core()
@@ -555,14 +574,13 @@ def slow(level="info"):
     expect("it got one more signal", signals(), 2)
     service("stop")
     same_state(before, "stopped")
-    if level == "info":
-        (WORK / "delay").write_text("1000")
-        ENV["AIRBOX_START_LIMIT"] = "25"
-        service("start")
-        until(lambda: phase() not in ("waiting", "starting"), "the end of its patience", 60)
-        expect("it counts as a failed start", (RUN / "phase").read_text().rstrip("\n").split("|")[::2], ["retrying", "start"])
-        expect("and says why", (RUN / "phase").read_text().rstrip("\n").split("|")[3], "核心启动了 3 分钟还没完成")
-        same_state(before, "after a start without an end", retrying=True)
+    (WORK / "delay").write_text("1000")
+    ENV["AIRBOX_START_LIMIT"] = "25"
+    service("start")
+    until(lambda: phase() not in ("waiting", "starting"), "the end of its patience", 60)
+    expect("it counts as a failed start", (RUN / "phase").read_text().rstrip("\n").split("|")[::2], ["retrying", "start"])
+    expect("and says why", (RUN / "phase").read_text().rstrip("\n").split("|")[3], "核心启动了 3 分钟还没完成")
+    same_state(before, "after a start without an end", retrying=True)
 
 
 def quiet():

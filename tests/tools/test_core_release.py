@@ -153,6 +153,17 @@ class ReleaseTests(unittest.TestCase):
         plan = self.plan([*TAGS, "1.16.0-alpha.1"])
         self.assertEqual((plan["build"], plan["channels"]["alpha"], plan["channels"]["beta"]), (["1.16.0-alpha.1"], "1.16.0-alpha.1-r1", BETA))
 
+    def test_a_release_that_is_gone_is_made_again(self):
+        self.built("1.15.0-beta.4")
+        self.publish(self.plan(TAGS))
+        del self.github.releases[f"core-v{BETA}"]
+        self.built("1.15.0-beta.4", "once more")
+        plan = self.plan(TAGS)
+        self.assertEqual((plan["build"], plan["publish"]), (["1.15.0-beta.4"], True))
+        self.publish(plan)
+        for core in self.feed()[1]:
+            self.assertEqual(hashlib.sha256(self.github.fetch(core_index.path(core))).hexdigest(), core["sha256"])
+
     # Publishing
 
     def test_release(self):
@@ -239,6 +250,45 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(self.github.releases[f"core-v{BETA}"]["draft"])
         self.assertNotIn("core-feed", self.github.releases)
 
+    def test_a_key_that_the_plugin_does_not_know_publishes_nothing(self):
+        other = self.dir / "other"
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", other], check=True)
+        self.built("1.15.0-beta.4")
+        with self.assertRaises(SystemExit):
+            core_release.publish(self.github, self.plan(TAGS), self.dir / "cores", other, self.public, "main")
+        self.assertEqual((self.github.log, self.github.releases), ([], {}))
+        # Nor does the list change when the cores themselves are already public.
+        self.publish(self.plan(TAGS))
+        feed, done = self.github.fetch("core-feed/index.txt"), list(self.github.log)
+        with self.assertRaises(SystemExit):
+            core_release.publish(self.github, {"channels": {**self.plan(TAGS)["channels"], "alpha": None}, "build": []}, self.dir / "cores", other, self.public, "main")
+        self.assertEqual((self.github.fetch("core-feed/index.txt"), self.github.log), (feed, done))
+
+    def test_the_four_cores_have_one_source(self):
+        for what, other in {"commit": "d" * 40, "go": "1.27.6"}.items():
+            with self.subTest(what):
+                self.built("1.15.0-beta.4")
+                described = self.dir / "cores" / BETA / "full/arm/build.json"
+                described.write_text(json.dumps({**json.loads(described.read_text()), what: other}))
+                with self.assertRaises(SystemExit) as refused:
+                    self.publish(self.plan(TAGS))
+                self.assertIn("the same source", str(refused.exception))
+                self.assertEqual(self.github.log, [])
+
+    def test_the_list_names_only_public_files_that_are_whole(self):
+        self.built("1.15.0-beta.4")
+        self.publish(self.plan(TAGS))
+        feed = self.github.fetch("core-feed/index.txt")
+        files = self.github.releases[f"core-v{BETA}"]["files"]
+        name = f"airbox-core_{BETA}_full_arm"
+        # What the public address delivers is damaged, and an earlier run has stopped at that.
+        files[name] = files[name][::-1]
+        self.built("1.16.0-alpha.1")
+        with self.assertRaises(SystemExit) as refused:
+            self.publish(self.plan([*TAGS, "1.16.0-alpha.1"]))
+        self.assertIn(name, str(refused.exception))
+        self.assertEqual(self.github.fetch("core-feed/index.txt"), feed)
+
     def test_nothing_to_do(self):
         self.built("1.15.0-beta.4")
         self.publish(self.plan(TAGS))
@@ -253,6 +303,11 @@ class ReleaseTests(unittest.TestCase):
         del self.bucket.files[f"core-v{BETA}/airbox-core_{BETA}_lite_arm"]
         self.assertEqual(self.mirror(), [f"core-v{BETA}/airbox-core_{BETA}_lite_arm"])
         self.assertEqual(self.github.log, [])
+        # So is one with another content of the same size, which every router would refuse.
+        damaged = f"core-v{BETA}/airbox-core_{BETA}_full_arm64"
+        self.bucket.files[damaged] = self.bucket.files[damaged][::-1]
+        self.assertEqual(self.mirror(), [damaged])
+        self.assertEqual(self.bucket.files[damaged], self.github.fetch(damaged))
 
     # The mirror
 

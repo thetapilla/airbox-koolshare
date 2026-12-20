@@ -33,8 +33,14 @@ const runs = `document.querySelector('#ab-st').textContent === '运行中'`;
 const message = name => inRow(name, '.ab-msg');
 const choose = (id, value) => js(`(() => { const e = document.querySelector('#ab-${id}'); e.value = ${JSON.stringify(value)}; e.onchange(); })()`);
 const actions = () => router.requests.map(x => x.params[0]).filter(x => x !== 'poll');
+const write = (name, value) => js(`(() => { const t = ${inRow(name, 'textarea')}; t.value = ${JSON.stringify(value)}; t.oninput(); })()`);
+const edit = async name => { await click(inRow(name, '[data-a=edit]')); await until(`${inRow(name, 'textarea')}.value.length > 100`); };
+// Has the page read everything again, as it does when the user comes back to its tab.
+const again = () => js(`document.dispatchEvent(new Event('visibilitychange'))`);
+const asked = async action => { for (let k = 0; k < 500 && !router.requests.some(x => x.params[0] === action); k++) await sleep(10); };
+const over = async () => { for (let k = 0; k < 500 && router.task?.state === 'running'; k++) await sleep(10); await sleep(400); };
 async function open(configs = {}, running = true) {
-  router.reset(configs); if (running) router.run(); router.requests.length = 0; router.skin = 'ASUSWRT'; router.pause = 120; router.late = 0;
+  router.calm(); router.reset(configs); if (running) router.run(); router.requests.length = 0;
   await b.go(router.url); await until(`!document.querySelector('#ab-st').textContent.includes('读取')`);
 }
 const three = { 'home.json': EXAMPLE, 'travel.json': EXAMPLE.replaceAll('example.com', 'travel.example.com'), 'draft.json': BROKEN };
@@ -92,25 +98,25 @@ const tests = {
     ok('Tab indents', (await js(`${inRow('travel.json', 'textarea')}.value`)).startsWith('  {'));
     await click(inRow('travel.json', '[data-a=undo]'));
     same('discarded', await js(`${inRow('travel.json', 'textarea')}.value === ${JSON.stringify(three['travel.json'])}`), true);
+    same('a tab is as wide in the colors as in the text', await js(`[...new Set(['textarea', '.ab-paint'].map(x => getComputedStyle(${row('travel.json')}.querySelector(x)).tabSize))]`), ['2']);
   },
   async 'saving the config in use'() {
     await open({ 'home.json': EXAMPLE });
     await click(inRow('home.json', '[data-a=edit]')); await until(`${inRow('home.json', 'textarea')}.value.length > 100`);
     same('the button says what it does', await text(inRow('home.json', '[data-a=save]')), '保存并应用');
-    const write = value => js(`(() => { const t = ${inRow('home.json', 'textarea')}; t.value = ${JSON.stringify(value)}; t.oninput(); })()`);
-    await write('[' + EXAMPLE);
+    await write('home.json', '[' + EXAMPLE);
     await click(inRow('home.json', '[data-a=save]'));
     ok('a syntax error is not saved', (await text(message('home.json'))).startsWith('没有保存，仍在用原来的内容。'), await text(message('home.json')));
     same('the router was not asked', actions(), ['read']);
-    await write(EXAMPLE + '// check: initialize outbound[1]: missing server\n');
+    await write('home.json', EXAMPLE + '// check: initialize outbound[1]: missing server\n');
     await click(inRow('home.json', '[data-a=save]'));
     ok('nor is one that the core finds', await until(`${message('home.json')}.textContent.includes('没有保存') && ${message('home.json')}.textContent.includes('missing server')`), await text(message('home.json')));
     same('the old text stays', router.configs.get('home.json').text, EXAMPLE);
-    await write(EXAMPLE.replace('"info"', '"debug"'));
+    await write('home.json', EXAMPLE.replace('"info"', '"debug"'));
     await click(inRow('home.json', '[data-a=save]'));
     ok('applied', await until(`${message('home.json')}.textContent === '已保存并应用' && ${runs}`), await text(message('home.json')));
     ok('saved', router.configs.get('home.json').text.includes('"debug"'));
-    await write(EXAMPLE + '// fail: start service: port taken\n');
+    await write('home.json', EXAMPLE + '// fail: start service: port taken\n');
     await click(inRow('home.json', '[data-a=save]'));
     ok('saved, but it does not start', await until(`${message('home.json')}.textContent.startsWith('已保存，但启动失败：')`), await text(message('home.json')));
   },
@@ -134,24 +140,114 @@ const tests = {
   async 'an answer from before the action'() {
     // A poll reads the state, the action begins, and only then the answer arrives. The action goes on for longer.
     const during = async (pause, act) => {
-      Object.assign(router, { late: 500, pause }); const polls = () => router.requests.filter(x => x.params[0] === 'poll').length, before = polls();
+      Object.assign(router, { late: { poll: 500 }, pause }); const polls = () => router.requests.filter(x => x.params[0] === 'poll').length, before = polls();
       while (polls() === before) await sleep(5);
       await act();
     };
     await open({ 'home.json': EXAMPLE, 'travel.json': EXAMPLE + '// check: initialize outbound[1]: missing server\n' }); await until(runs);
     await during(1500, () => click(inRow('travel.json', '.ab-slot button')));
     await sleep(800); same('the switch is still under way', await text(inRow('travel.json', '.ab-slot')), '检查中…');
-    router.late = 0; ok('and its result is shown', await until(`${row('travel.json')}.innerText.includes('missing server')`), await text(row('travel.json')));
+    router.late = {}; ok('and its result is shown', await until(`${row('travel.json')}.innerText.includes('missing server')`), await text(row('travel.json')));
     // A list from before a new name must not cost the text that is being written.
     await open(three); await until(runs); await click(inRow('travel.json', '[data-a=edit]')); await until(`${inRow('travel.json', 'textarea')}.value.length > 100`);
     await js(`(() => { const t = ${inRow('travel.json', 'textarea')}; t.value = 'half done'; t.oninput(); })()`);
     await click(inRow('travel.json', '.ab-name button')); await js(`document.activeElement.select()`); await type('trip');
-    Object.assign(router, { late: 500 }); const before = router.requests.length; await js(`document.dispatchEvent(new Event('visibilitychange'))`);
+    Object.assign(router, { late: { poll: 500 } }); const before = router.requests.length; await again();
     while (!router.requests.slice(before).some(x => x.params[0] === 'poll' && x.params[2] === '1')) await sleep(5);
     await key('Enter', 13); ok('renamed', await until(`${row('trip.json')}`), await names());
-    await sleep(800); router.late = 0; await until(`document.querySelector('#ab-stx').textContent.startsWith('已运行')`);
+    await sleep(800); router.late = {}; await until(`document.querySelector('#ab-stx').textContent.startsWith('已运行')`);
     same('the text is still there', await js(`${inRow('trip.json', 'textarea')}?.value`), 'half done');
     same('every config once', await names(), 'home.json,trip.json,draft.json');
+    // And the other way round: the router has the new name, and its answer takes a while.
+    router.late = { rename: 600 }; router.requests.length = 0;
+    await click(inRow('trip.json', '.ab-name button')); await js(`document.activeElement.select()`); await type('tour'); await key('Enter', 13);
+    await asked('rename'); await again(); await sleep(1000); router.late = {};
+    same('the text is there with the next name', await js(`${inRow('tour.json', 'textarea')}?.value`), 'half done');
+    same('and every config once', await names(), 'home.json,tour.json,draft.json');
+  },
+  async 'a config that is gone'() {
+    await open(three); await until(runs); await edit('travel.json'); await write('travel.json', 'half done');
+    router.configs.delete('travel.json'); router.configs.delete('draft.json'); await again();
+    ok('goes from the list', await until(`!${row('draft.json')}`), await names());
+    same('with unsaved text it stays', [await names(), await js(`${inRow('travel.json', 'textarea')}?.value`)], ['home.json,travel.json', 'half done']);
+    ok('and tells why', (await text(inRow('travel.json', '.ab-sub'))).includes('路由器上已经没有这份配置'), await text(inRow('travel.json', '.ab-sub')));
+    same('there is nothing to switch to', await text(inRow('travel.json', '.ab-slot')), '');
+    await click(inRow('travel.json', '[data-a=undo]')); await again();
+    ok('until the text is given up', await until(`!${row('travel.json')}`), await names());
+  },
+  async 'a switch with unsaved text'() {
+    await open(three); await until(runs); await edit('travel.json'); await write('travel.json', EXAMPLE + '// mine\n');
+    router.full = true; await click(inRow('travel.json', '.ab-slot button')); await asked('save'); await over();
+    same('does not use the text from before', [actions().includes('use'), await using()], [false, 'home.json']);
+    same('says why', await text(inRow('travel.json', '.ab-sub')), '没有切换，因为修改没有保存：写不进去，存储空间可能满了');
+    ok('and keeps the text', (await js(`${inRow('travel.json', 'textarea')}.value`)).endsWith('// mine\n') && !(await js(`${inRow('travel.json', '[data-a=save]')}.disabled`)));
+    router.full = false; await click(inRow('travel.json', '.ab-slot button'));
+    ok('works once there is room', await until(`${runs} && ${row('travel.json')}.classList.contains('on')`), await using());
+    same('with that text', router.configs.get('travel.json').text, EXAMPLE + '// mine\n');
+    for (const [refuse, words] of [[{ error: 'no_space' }, '写不进去，存储空间可能满了'], [{ message: '操作意外中断' }, '操作意外中断']]) {
+      router.refuse = refuse; router.requests.length = 0; await click(inRow('home.json', '.ab-slot button')); await asked('use'); await over();
+      same('what is wrong has nothing to do with the config', await text(inRow('home.json', '.ab-sub')), words);
+    }
+  },
+  async 'a core that was stopped from the command line'() {
+    await open(three); await until(runs); router.phase = 'stopped';
+    ok('what the page says', await until(`document.querySelector('#ab-st').textContent === '已停止'`) && (await state()).split('|')[1] === '开关还开着，重新拨号或重启路由器后会再启动', await state());
+    same('the switch is on', await js(`document.querySelector('#ab-power').getAttribute('aria-checked')`), 'true');
+    await edit('home.json'); same('saving starts it', await text(inRow('home.json', '[data-a=save]')), '保存并应用');
+    await click(`document.querySelector('#ab-power')`); await until(`document.querySelector('#ab-power').getAttribute('aria-checked') === 'false'`);
+    same('it can be switched off', [actions().at(-1), router.enabled, await state()], ['off', false, '已停止|流量按固件原来的方式走']);
+    ok('then there is nothing to start again', await js(`document.querySelector('#ab-restart').hidden`)); same('and saving is only saving', await text(inRow('home.json', '[data-a=save]')), '保存');
+    router.run(); await until(runs); router.phase = 'stopped'; await until(`document.querySelector('#ab-st').textContent === '已停止'`);
+    same('or started', await text(`document.querySelector('#ab-restart')`), '启动');
+    await click(`document.querySelector('#ab-restart')`); ok('which it does', await until(runs), await state());
+    same('and can be started again later', await text(`document.querySelector('#ab-restart')`), '重启');
+  },
+  async 'an action of another page'() {
+    await open(three); await until(runs); await edit('travel.json'); await write('travel.json', EXAMPLE);
+    const blocked = () => js(`[${inRow('draft.json', '.ab-slot button')}?.disabled, ${inRow('travel.json', '[data-a=save]')}.disabled, document.querySelector('#ab-power').disabled].join()`);
+    router.task = { id: '777', kind: 'core_check', state: 'running', message: '', name: '' };
+    ok('keeps the buttons busy', await until(`document.querySelector('#ab-power').disabled && ${inRow('draft.json', '.ab-slot button')}.disabled`), await blocked());
+    router.task = { ...router.task, state: 'ok' };
+    ok('until it is over', await until(`!document.querySelector('#ab-power').disabled && !${inRow('draft.json', '.ab-slot button')}.disabled && !${inRow('travel.json', '[data-a=save]')}.disabled`), await blocked());
+    // One that begins and ends between two polls
+    Object.assign(router, { active: 'travel.json', core: { ...router.core, id: '1.15.1-r1' }, task: { id: '778', kind: 'use', state: 'ok', message: '', name: 'travel.json' } });
+    ok('what it changed is shown', await until(`${row('travel.json')}.classList.contains('on') && document.querySelector('#ab-core-now').textContent.startsWith('1.15.1-r1')`), [await using(), await text(`document.querySelector('#ab-core-now')`)]);
+  },
+  async 'a stop that does not happen'() {
+    await open(three); await until(runs);
+    for (const [refuse, words] of [[{ error: 'busy' }, '没能停止：有操作正在进行，请稍后再试'], [{ message: '操作意外中断' }, '没能停止：操作意外中断']]) {
+      router.refuse = refuse; router.requests.length = 0; await click(`document.querySelector('#ab-power')`); await asked('off'); await over();
+      same('is told', [await text(`document.querySelector('#ab-tip')`), (await state()).split('|')[0]], [words, '运行中']);
+    }
+  },
+  async 'writing on while the router works'() {
+    const bad = EXAMPLE + '// check: decode config at home.json: no such field: row 3, column 5\n', cursor = () => js(`${inRow('home.json', 'textarea')}.selectionStart`);
+    await open(three); await until(runs); await edit('home.json'); router.pause = 600;
+    for (const [action, text_sent, words] of [['check', EXAMPLE, ''], ['check', bad, ''], ['save', bad, '没有保存，仍在用原来的内容。检查没通过：\ndecode config at home.json: no such field: row 3, column 5']]) {
+      router.requests.length = 0; await write('home.json', text_sent + ' '); await click(inRow('home.json', `[data-a=${action}]`)); await asked(action);
+      await write('home.json', text_sent + '  '); await js(`${inRow('home.json', 'textarea')}.setSelectionRange(7, 7)`); await over();
+      same(`${action}: the result is for what was sent`, [await text(message('home.json')), await cursor(), await js(`${row('home.json')}.querySelectorAll('.ab-paint .bad').length`)], [words, 7, 0]);
+    }
+    await write('home.json', EXAMPLE + '// new\n'); router.requests.length = 0; await click(inRow('home.json', '[data-a=save]')); await asked('save');
+    ok('what is being saved cannot be discarded', await js(`${inRow('home.json', '[data-a=undo]')}.disabled`)); await over();
+    same('after that there is nothing to discard', [router.configs.get('home.json').text, await js(`${inRow('home.json', '[data-a=undo]')}.hidden`)], [EXAMPLE + '// new\n', true]);
+    await write('home.json', 'x'); ok('and the next text can be', !(await js(`${inRow('home.json', '[data-a=undo]')}.disabled`)));
+  },
+  async 'what is on the router'() {
+    await open(three); await until(runs); await asked('read'); await sleep(100);
+    const change = (name, text) => router.configs.set(name, { text, time: router.configs.get(name).time + 60 });
+    // Changed from the command line, while the page has read it before
+    await b.send('Browser.setDownloadBehavior', { behavior: 'deny' });
+    await js(`{ const real = URL.createObjectURL; URL.createObjectURL = blob => { blob.text().then(text => { window.given = text; }); return real(blob); }; }`);
+    change('home.json', '{ "changed": 1 }'); await click(inRow('home.json', '[data-a=more]')); await click(button('.ab-menu', '下载'));
+    same('is what a download has', await until(`window.given`), '{ "changed": 1 }');
+    // The file changes while it is being read, and the older reading arrives last.
+    router.reads = [900]; await click(inRow('travel.json', '[data-a=edit]')); router.requests.length = 0; await sleep(100);
+    change('travel.json', '{ "changed": 2 }'); await again(); await asked('read'); await sleep(1200);
+    same('the newer one stays', await js(`${inRow('travel.json', 'textarea')}.value`), '{ "changed": 2 }');
+    ok('and can be edited', !(await js(`${inRow('travel.json', 'textarea')}.readOnly`)) && (await text(message('travel.json'))) === '', await text(message('travel.json')));
+    router.configs.set('ssh.json', { text: '{}', time: 1797740000 }); await js(`window.dispatchEvent(new Event('focus'))`);
+    ok('coming back from another window is enough to see a new file', await until(`${row('ssh.json')}`), await names());
   },
   async 'renaming'() {
     await open(three);
@@ -270,6 +366,12 @@ const tests = {
     await click(button('#ab-offer', '下载并更换'));
     ok('progress', await until(`document.querySelector('#ab-offer progress')?.value > 0`), await offer());
     ok('done', await shows('已换成 1.15.0-beta.4-r1 full。') && await until(`${runs} && document.querySelector('#ab-core-now').textContent.startsWith('1.15.0-beta.4-r1 full')`), await offer());
+    // Another one has taken its place since the page looked.
+    router.offers = { beta: '1.15.1-r1' }; await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换')); router.offers = { beta: '1.15.2-r1' };
+    await click(button('#ab-offer', '下载并更换')); ok('what came instead is named', await shows('已换成 1.15.2-r1 full。'), await offer());
+    // Another choice while the page looks
+    router.requests.length = 0; await click(`document.querySelector('#ab-core-check')`); await asked('core_check'); await choose('edition', 'lite'); await over();
+    same('an answer to the choice from before is no offer', [await offer(), await js(`document.querySelector('#ab-core-check').disabled`)], ['', false]);
     // Older
     router.core = { id: '1.16.0-alpha.1-r1', edition: 'lite', arch: 'arm64', size: 9363456 }; router.offers = { release: '1.15.0-r1' }; router.channel = 'release'; await b.go(router.url); await until(runs);
     router.requests.length = 0; await click(`document.querySelector('#ab-core-check')`);
@@ -283,15 +385,18 @@ const tests = {
     await click(button('#ab-offer', '仍然更换'));
     ok('replaced all the same', await shows('已换成 1.15.0-r1 lite。'), await offer());
     same('by force', router.requests.at(-1) && router.requests.filter(x => x.params[0] === 'core_update').map(x => x.params.slice(1)), [['release', 'lite'], ['release', 'lite', 'force']]);
-    for (const [update, words] of [[{ error: 'no_space', message: '3072' }, '没有更换核心。存储空间不够，还差 3.0 MiB。'], [{ error: 'no_memory', message: '20480' }, '内存不够，还差 20.0 MiB。'],
+    for (const [update, words] of [[{ error: 'no_space', message: '3072' }, '没有更换核心。存储空间不够，还差 3.0 MiB。'], [{ error: 'no_space', message: '0' }, '没有更换核心。写不进去，存储空间可能满了。'],
+      [{ message: '操作意外中断' }, '没有更换核心。操作意外中断。'], [{ error: 'no_memory', message: '20480' }, '内存不够，还差 20.0 MiB。'],
       [{ error: 'bad_signature', message: '' }, '下载的内容没有通过签名校验，没有采用。'], [{ error: 'cannot_run', message: '' }, '在这台路由器上跑不起来，没有更换。'],
       [{ error: 'start_failed', message: 'start service: x' }, '新核心启动失败，已换回原来的核心 start service: x']]) {
       router.offers = { release: '1.15.1-r1' }; router.update = update;
       await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换')); await click(button('#ab-offer', '下载并更换'));
-      ok(update.error, await shows(words), await offer());
+      ok(words, await shows(words), await offer());
     }
     router.update = { error: 'offline' }; await click(`document.querySelector('#ab-core-check')`);
     ok('offline', await shows('没能检查更新。下载失败，GitHub 和镜像都连不上，过几分钟再试。'), await offer());
+    router.refuse = { message: '操作意外中断' }; await click(`document.querySelector('#ab-core-check')`);
+    ok('cut off', await shows('没能检查更新。操作意外中断。'), await offer());
   },
   async 'the rhythm of requests'() {
     // The times between polls, shortest first. A slow machine makes them longer, never shorter.
