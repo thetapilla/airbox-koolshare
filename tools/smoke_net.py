@@ -4,8 +4,8 @@
     python3 tools/smoke_net.py                 every scenario of tools/net_lab/lab.py at the same time
     python3 tools/smoke_net.py crash rebuild
 
-Each scenario has a container of its own. The core is the bundled version's lite
-edition for 64-bit ARM, from tools/core_build.py.
+Each scenario has a container of its own. The core is the lite edition for
+64-bit ARM, from tools/core_build.py.
 """
 import argparse
 from pathlib import Path
@@ -24,10 +24,11 @@ SCENARIOS = re.findall(r'"(\w+)": \w+', re.search(r"SCENARIOS = \{(.*?)\}", (ROO
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("scenarios", nargs="*", metavar="SCENARIO", help=", ".join(SCENARIOS))
+    parser.add_argument("--version", default=BUNDLED["version"], help="upstream version of the core (default: the bundled one)")
     args = parser.parse_args()
     if unknown := set(args.scenarios) - set(SCENARIOS):
         parser.error(f"unknown scenario: {', '.join(sorted(unknown))}")
-    core = CORES / core_id(BUNDLED["version"]) / "lite/arm64"
+    core = CORES / core_id(args.version) / "lite/arm64"
     if not (core / "sing-box").exists():
         sys.exit(f"{core} is missing: run tools/core_build.py --edition lite --arch arm64")
     image = ensure("lab")
