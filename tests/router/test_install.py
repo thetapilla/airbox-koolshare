@@ -68,7 +68,7 @@ class InstallTests(CoreSource):
                 files[name] = oct(path.stat().st_mode & 0o777) + (path.read_bytes().hex() if path.is_file() else "/")
         net = {name: value for name, value in self.load("net").items() if name in ("iptables", "ip6tables", "rules4", "rules6", "routes")}
         kernel = {str(path): path.read_text() for path in (self.proc / "sys").rglob("*") if path.is_file()}
-        found = {"files": files, "dbus": self.load("dbus"), "cru": self.load("cru") if (self.dir / "cru.json").exists() else {}, "net": net, "kernel": kernel,
+        found = {"files": files, "dbus": self.load("dbus"), "cru": self.load("cru"), "net": net, "kernel": kernel,
                  "processes": [line for line in self.processes() if "/airbox/install.sh" not in line]}
         return {name: value for name, value in found.items() if name not in without}
 

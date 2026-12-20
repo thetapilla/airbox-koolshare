@@ -5,7 +5,6 @@ that record how they are called. The scripts run under BusyBox ash with
 nothing else in PATH, as on the router.
 """
 import contextlib
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -49,13 +48,18 @@ class Router(unittest.TestCase):
         (self.dir / "tun").write_text("")
 
     # The fakes keep their state in JSON files beside the file tree.
+    def state_of(self, name):
+        """The state NAME, to change in a "with" block. Fakes that run meanwhile wait."""
+        return fakes.State(name, self.dir)
+
     def store(self, name, value):
-        (self.dir / f"{name}.json").write_text(json.dumps(value))
+        with self.state_of(name) as state:
+            state.clear()
+            state.update(value)
 
     def load(self, name):
-        with open(self.dir / f"{name}.json") as source:
-            fcntl.flock(source, fcntl.LOCK_SH)
-            return json.load(source)
+        with self.state_of(name) as state:
+            return state
 
     def network(self):
         """A router's firewall, policy rules and kernel parameters, with the rules of other plugins."""

@@ -33,8 +33,8 @@ def record(*call):
 class State:
     """One JSON file, locked while it is used."""
 
-    def __init__(self, name):
-        self.path = f"{DIR}/{name}.json"
+    def __init__(self, name, folder=DIR):
+        self.path = f"{folder}/{name}.json"
 
     def __enter__(self):
         self.file = open(self.path, "a+")

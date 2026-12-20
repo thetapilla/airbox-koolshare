@@ -34,7 +34,7 @@ class ApiTests(CoreSource):
         process = self.start('exec "$AIRBOX_ROOT/scripts/airbox_api" "$@"', number, *params)
 
         def answer():
-            replies = self.load("replies").get("list", []) if (self.dir / "replies.json").exists() else []
+            replies = self.load("replies").get("list", [])
             found = [reply["body"] for reply in replies if reply["url"] == f"http://127.0.0.1:3030/_resp/{number}"]
             if not found and process.poll() is not None and process.returncode:
                 self.fail(f"{params}: exit code {process.returncode}\n{process.stderr.read()}")

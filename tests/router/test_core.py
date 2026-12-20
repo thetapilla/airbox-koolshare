@@ -34,11 +34,8 @@ class CoreTests(Router):
 
     def lose(self, table="nat", tool="iptables"):
         """Empty a table, as a firewall rebuild does."""
-        net = self.load("net")
-        for chain in net[tool][table]:
-            net[tool][table][chain] = []
-        net[tool][table] = {chain: rules for chain, rules in net[tool][table].items() if not chain.startswith("sing-box-")}
-        self.store("net", net)
+        with self.state_of("net") as net:
+            net[tool][table] = {chain: [] for chain in net[tool][table] if not chain.startswith("sing-box-")}
 
     def kernel(self):
         return {str(path): path.read_text() for path in (self.proc / "sys").rglob("*") if path.is_file()}

@@ -68,7 +68,7 @@ def expect(what, found, wanted):
         failures.append(what)
 
 
-# The peers, started in their namespaces as "lab.py serve ..." and "lab.py udp ..."
+# What runs in the peers' namespaces, as "lab.py serve ..." and so on. See HELPERS.
 
 class Who(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -97,7 +97,7 @@ def serve(port, *addresses):
     socketserver.ThreadingTCPServer(("0.0.0.0", int(port)), Who).serve_forever()
 
 
-def udp(address, port, count):
+def packets(address, port, count):
     """Send COUNT packets over one flow, each after the answer to the one before, and print the answers."""
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     client.settimeout(1)
@@ -246,7 +246,7 @@ def tcp(address, ns="lan", port=80):
 
 def flow(address, count=1, ns="lan", port=80):
     """The number of answers to COUNT packets of one UDP flow, and the way that they took."""
-    number, _, peers = sh(f"{sys.executable} {__file__} udp {address} {port} {count}", ns).strip().partition(" ")
+    number, _, peers = sh(f"{sys.executable} {__file__} packets {address} {port} {count}", ns).strip().partition(" ")
     return int(number), way(peers)
 
 
@@ -507,13 +507,14 @@ def package(file, model, machine):
     expect("removed: settings as before", json.loads((WORK / "dbus.json").read_text()), dbus_before)
 
 
+HELPERS = {"serve": serve, "packets": packets, "burst": burst}
 SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "crash": crash, "hang": hang, "rebuild": rebuild,
              "rule_flush": rule_flush, "stop": stop, "giveup": giveup}
 
 
 def main():
-    if sys.argv[1] in ("serve", "udp", "burst"):
-        return {"serve": serve, "udp": udp, "burst": burst}[sys.argv[1]](*sys.argv[2:])
+    if sys.argv[1] in HELPERS:
+        return HELPERS[sys.argv[1]](*sys.argv[2:])
     try:
         {**SCENARIOS, "package": package}[sys.argv[1]](*sys.argv[2:])
     except Exception as error:
