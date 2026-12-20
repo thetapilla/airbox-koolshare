@@ -109,7 +109,7 @@ ab_begin() {
     ab_reply "{\"ok\":true,\"task\":\"$AB_TASK\"}"
     case $1 in core_*) return 0;; esac
     ab_lock_wait 90 && return 0
-    ab_task "$AB_KIND" failed "" "$AB_ABOUT" '"error":"busy"'
+    ab_end_with failed "" '"error":"busy"'
     exit 0
 }
 
@@ -123,6 +123,8 @@ ab_end_with() {
         case $row in *[!0-9]*) ;; *) extra="${extra:+$extra,}\"row\":$row,\"column\":$column";; esac;;
     esac
     ab_task "$AB_KIND" "$1" "$2" "$AB_ABOUT" "$extra"
+    # The number of this process goes to another one some day.
+    rm -f "$RUN/job"
 }
 
 # Runs an operation that prints the core's words when it fails, and sets
@@ -171,7 +173,7 @@ ab_restart_by_hand() {
 ab_save_and_tell() {
     local words code saved=false
     ab_active
-    if [ "$1" = "$AB_ACTIVE" ] && ab_enabled; then
+    if [ "$1" = "$AB_ACTIVE" ] && ab_wanted; then
         ab_run ab_apply "$1" "$AB_FILE"
         code=$?
         ! cmp -s "$AB_FILE" "$CONF/$1" || saved=true

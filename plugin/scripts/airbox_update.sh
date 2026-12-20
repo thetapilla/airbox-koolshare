@@ -247,7 +247,7 @@ ab_core_try() {
         return 1
     fi
     ab_stage switch
-    ! ab_enabled || enabled=1
+    ! ab_wanted || enabled=1
     ab_phase
     [ "$AB_PHASE" != running ] || running=1
     [ "$enabled" = 0 ] || ab_stop

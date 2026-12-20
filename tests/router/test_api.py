@@ -190,6 +190,12 @@ class ApiTests(CoreSource):
         self.assertEqual((self.phase(), self.load("dbus")["airbox_enable"]), ("stopped", "0"))
         self.assertIn("已停止，规则已撤掉", (self.run_dir / "log").read_text())
 
+    def test_an_action_that_is_over_leaves_no_number(self):
+        # The number of its process goes to another one some day, perhaps to a request of the page.
+        self.task("on")
+        self.assertFalse((self.run_dir / "job").exists())
+        self.assertEqual(self.call("restart")["ok"], True)
+
     def test_a_start_that_fails(self):
         self.config("home.json", fail="create service: no such outbound")
         task = self.task("on")

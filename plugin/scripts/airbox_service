@@ -13,8 +13,17 @@ case ${1:-} in
         case $AB_PHASE in running|starting|waiting) ! ab_guard || exit 0;; esac
         ab_stop
         ab_start boot;;
-    stop) ab_lock_wait 60 || exit 1; ab_stop; ab_log info "已停止，规则已撤掉";;
-    restart) ab_lock_wait 60 || exit 1; ab_log info "重启"; ab_restart;;
+    stop)
+        ab_lock_wait 60 || exit 1
+        # Half a stop would be made up for by the minute task, as part of a restart.
+        trap '' HUP INT TERM
+        ab_stop
+        ab_log info "已停止，规则已撤掉";;
+    restart)
+        ab_lock_wait 60 || exit 1
+        ab_enabled || { echo "开关关着，没有启动。要启动，先在页面上打开开关。"; exit 1; }
+        ab_log info "重启"
+        ab_restart;;
     start_nat) ab_nat_event;;
     recheck) ab_recheck;;
     watch) ab_lock || exit 0; ab_watch;;

@@ -10,6 +10,14 @@ AB_START_LIMIT=${AIRBOX_START_LIMIT:-180}
 
 ab_enabled() { [ "$(dbus get airbox_enable)" = 1 ]; }
 
+# True when the core is meant to run: the switch is on, or a core is at work
+# all the same, also while the switch cannot be read.
+ab_wanted() {
+    ab_enabled && return 0
+    ab_phase
+    case $AB_PHASE in stopped|gaveup) return 1;; esac
+}
+
 # Sets AB_PID to the process noted in RUN/NAME while its command line has TEXT.
 # The shell's read leaves out the zero bytes between the words, so TEXT has no
 # spaces between them. It names the program's job as well: the numbers of
@@ -280,12 +288,17 @@ ab_give_up() {
 # The guard itself. MODE is "boot" to wait for the network first, "try" to give
 # up after the first failed start, and "now".
 ab_guard_run() {
-    local failures=0 delay
+    local failures=0 delay tries=0 noted=
     AB_PAUSE= AB_TRY=0
     [ "$1" != try ] || AB_TRY=1
     trap '' HUP
     trap '[ -z "$AB_PAUSE" ] || kill "$AB_PAUSE"; exit 0' TERM
-    echo $$ >"$RUN/guard"
+    # Whoever started it notes its number. Another number, or none for a while,
+    # means that another guard has begun since, or that the core was stopped
+    # before this one got going.
+    until [ -s "$RUN/guard" ] || [ "$tries" -ge 50 ]; do usleep 100000; tries=$((tries + 1)); done
+    [ ! -f "$RUN/guard" ] || read -r noted <"$RUN/guard"
+    [ "$noted" = $$ ] || exit 0
     ulimit -n 65536 2>/dev/null
     [ "$1" != boot ] || ab_wait_for_network
     while :; do
@@ -319,17 +332,20 @@ ab_guard_run() {
 # Operations
 
 # Starts the guard and returns once it is at work. ab_started waits for the
-# outcome.
+# outcome. The guard holds neither the lock nor the one for the page's actions.
 ab_start() {
-    local tries=0
+    local tries=0 guard
     rm -f "$RUN/stop" "$RUN/guard"
     ab_phase_set starting
     cru a airbox "* * * * * $KSROOT/scripts/airbox_service watch"
-    "$KSROOT/scripts/airbox_service" run "${1:-now}" </dev/null >/dev/null 2>&1 9>&- &
-    # The guard notes its process itself. It may also have given up already.
-    until ab_guard || [ "$tries" -ge 100 ]; do
+    "$KSROOT/scripts/airbox_service" run "${1:-now}" </dev/null >/dev/null 2>&1 8>&- 9>&- &
+    guard=$!
+    # A stop finds it by this note at once.
+    echo "$guard" >"$RUN/guard"
+    # Its storage may be slow. It may also have given up already.
+    until ab_guard || [ "$tries" -ge 600 ]; do
         ab_phase
-        [ "$AB_PHASE" = starting ] || break
+        [ "$AB_PHASE" = starting ] && kill -0 "$guard" 2>/dev/null || break
         usleep 50000
         tries=$((tries + 1))
     done
@@ -449,7 +465,7 @@ ab_use() {
     old=$AB_ACTIVE
     ab_check_for "$CONF/$1" "$1" "$old" || return 1
     ab_active_set "$1" || return 3
-    ab_enabled || { ab_log info "已选用 $1"; return 0; }
+    ab_wanted || { ab_log info "已选用 $1"; return 0; }
     ab_phase
     # Going back only helps when the old one worked.
     [ "$AB_PHASE" = running ] && [ "$old" != "$1" ] || old=
@@ -458,12 +474,14 @@ ab_use() {
     ab_start ${old:+try}
     ab_started && return 0
     text=$AB_TEXT
-    if [ -n "$old" ]; then
+    if [ -z "$old" ]; then :
+    elif ab_active_set "$old" >/dev/null; then
         ab_stop
-        ab_active_set "$old" >/dev/null
         ab_start
         ab_started
         ab_log warn "$1 启动失败，已换回 $old"
+    else
+        ab_log warn "$1 启动失败，也没能换回 $old"
     fi
     printf '%s\n' "$text"
     return 2
@@ -511,6 +529,8 @@ ab_repair() {
 # The minute task: what no event reports.
 ab_watch() {
     ab_phase
+    # A stop that was cut off leaves its note, whatever the guard wrote since.
+    [ ! -f "$RUN/stop" ] || AB_PHASE=stopping
     case $AB_PHASE in
         stopped|gaveup) cru d airbox; return 0;;
         stopping)
