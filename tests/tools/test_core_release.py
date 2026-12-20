@@ -40,9 +40,9 @@ class GitHub:
         found = self.releases.get(tag)
         return found and {"isDraft": found["draft"]}
 
-    def create(self, tag, title, notes, files, prerelease, target, draft):
+    def create(self, tag, title, notes, files, target, draft):
         self.change("create", tag)
-        self.releases[tag] = {"draft": draft, "files": {file.name: file.read_bytes() for file in files}, "title": title, "notes": notes, "prerelease": prerelease}
+        self.releases[tag] = {"draft": draft, "files": {file.name: file.read_bytes() for file in files}, "title": title, "notes": notes}
 
     def delete(self, tag):
         assert self.releases[tag]["draft"], "a public release is never deleted"
@@ -162,7 +162,7 @@ class ReleaseTests(unittest.TestCase):
         release = self.github.releases[f"core-v{BETA}"]
         names = [f"airbox-core_{BETA}_{edition}_{arch}" for edition in ("full", "lite") for arch in ("arm", "arm64")]
         self.assertEqual(sorted(release["files"]), sorted([*names, "SHA256SUMS", "build-metadata.json", "index.txt"]))
-        self.assertEqual((release["title"], release["prerelease"]), (f"core-{BETA}", True))
+        self.assertEqual(release["title"], f"core-{BETA}")
         self.assertIn("https://github.com/SagerNet/sing-box/commit/" + "c" * 40, release["notes"])
         for name in names:
             self.assertIn(f"{hashlib.sha256(release['files'][name]).hexdigest()}  {name}\n", release["files"]["SHA256SUMS"].decode())
@@ -170,6 +170,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((channels["beta"], channels["release"], len(cores)), (BETA, None, 4))
         for core in cores:
             self.assertEqual(hashlib.sha256(self.github.fetch(core_index.path(core))).hexdigest(), core["sha256"])
+
+    def test_nothing_looks_like_a_release_of_the_plugin(self):
+        calls = []
+
+        class Recorder(core_release.GitHub):
+            def gh(self, *args, missing=False):
+                calls.append(args)
+        Recorder().create("core-feed", "Core feed", "", [], "main", draft=False)
+        self.assertLessEqual({"--prerelease", "--latest=false"}, set(calls[0]))
+        self.assertNotIn("--draft", calls[0])
 
     def test_a_channel_keeps_its_core_when_another_moves_on(self):
         self.built("1.15.0-beta.4")

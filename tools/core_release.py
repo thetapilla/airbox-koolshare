@@ -43,9 +43,10 @@ class GitHub:
         found = self.gh("release", "view", tag, "--json", "isDraft", missing=True)
         return found and json.loads(found)
 
-    def create(self, tag, title, notes, files, prerelease, target, draft):
-        self.gh("release", "create", tag, *files, "--title", title, "--notes", notes, "--target", target, "--latest=false",
-                *(["--prerelease"] if prerelease else []), *(["--draft"] if draft else []))
+    def create(self, tag, title, notes, files, target, draft):
+        # Without another full release GitHub would show a core as the newest release of the plugin.
+        self.gh("release", "create", tag, *files, "--title", title, "--notes", notes, "--target", target, "--prerelease", "--latest=false",
+                *(["--draft"] if draft else []))
 
     def delete(self, tag):
         self.gh("release", "delete", tag, "--yes")
@@ -132,7 +133,7 @@ def release_core(github, version, folder, key, public, target):
                             ("index.txt", core_index.sign(core_index.render(NONE, cores), key))):
             (stage / extra).write_text(text)
             files.append(stage / extra)
-        github.create(tag, f"core-{name}", notes(version, cores[0]), files, "-" in version, target, draft=True)
+        github.create(tag, f"core-{name}", notes(version, cores[0]), files, target, draft=True)
         back = Path(temporary) / "back"
         back.mkdir()
         github.download(tag, back)
@@ -158,7 +159,7 @@ def publish(github, plan, folder, key, public=core_index.PUBLIC_KEY, target="mai
         index = Path(temporary) / "index.txt"
         index.write_text(core_index.sign(text, key))
         if github.release("core-feed") is None:
-            github.create("core-feed", "Core feed", FEED_NOTES, [index], False, target, draft=False)
+            github.create("core-feed", "Core feed", FEED_NOTES, [index], target, draft=False)
         else:
             github.upload("core-feed", index)
     return True
