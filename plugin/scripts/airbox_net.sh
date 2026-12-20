@@ -20,6 +20,12 @@ AB_XT=${AIRBOX_XT:-/tmp/.xt}
 #    given a packet, and the core's policy rule does not know it any more. With
 #    AiProtection, which numbers its flows in these bits, this is most traffic.
 #    So the core's rules go behind the last one of that kind.
+# 5. A packet that the core has decided passes the rules once more. When its
+#    flow is older than the core's start, it meets such a rule with the number
+#    already there, before the core can see its own mark. The core looks for
+#    nothing but that mark, and would ask itself about the packet again, without
+#    an end. So it looks at no other bits than those that it uses in the marks of
+#    connections. Its next rules put the whole mark right.
 ab_wrapper() {
     local tool real wait
     mkdir -p "$RUN/bin"
@@ -32,6 +38,10 @@ ab_wrapper() {
 # The core's way to $real. Airbox writes this file at every start.
 [ -d $AB_XT ] && export XTABLES_LIBDIR=$AB_XT || unset XTABLES_LIBDIR
 [ "\$1" != -w ] || shift
+case " \$* " in
+    ' -t mangle -A '*'-prerouting-prematch -m mark --mark '*'/0xffffffff -j CONNMARK --set-xmark '*)
+        set -- "\$1" "\$2" "\$3" "\$4" "\$5" "\$6" "\$7" "\${8%/*}/\${12#*/}" "\$9" "\${10}" "\${11}" "\${12}";;
+esac
 tries=0
 while :; do
     case " \$* " in

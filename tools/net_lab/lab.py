@@ -113,9 +113,10 @@ def serve(port, *addresses):
     socketserver.ThreadingTCPServer(("0.0.0.0", int(port)), Who).serve_forever()
 
 
-def packets(address, port, count):
+def packets(address, port, count, source):
     """Send COUNT packets over one flow, each after the answer to the one before, and print the answers."""
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.bind(("", int(source)))
     client.settimeout(1)
     answers = []
     for _ in range(int(count)):
@@ -273,9 +274,9 @@ def tcp(address, ns="lan", port=80):
     return way(sh(f"curl -s --max-time 3 http://{address}:{port}/", ns, check=False))
 
 
-def flow(address, count=1, ns="lan", port=80):
-    """The number of answers to COUNT packets of one UDP flow, and the way that they took."""
-    number, _, peers = sh(f"{sys.executable} {__file__} packets {address} {port} {count}", ns).strip().partition(" ")
+def flow(address, count=1, ns="lan", port=80, source=0):
+    """The number of answers to COUNT packets of one UDP flow, and the way that they took. With a SOURCE port it can go on later."""
+    number, _, peers = sh(f"{sys.executable} {__file__} packets {address} {port} {count} {source}", ns).strip().partition(" ")
     return int(number), way(peers)
 
 
@@ -391,10 +392,21 @@ def udp_flows(what):
     expect(f"{what}: port forwarding answers 10 of 10", flow(WAN_IP, 10, "wan", 5000), (10, f"peer={WAN_GATEWAY}"))
 
 
+def start_amid_flows():
+    """A start while devices have flows open: the core decides about them, too, and each one goes on. One that takes another way may lose a packet."""
+    for address in (LISTED, DIRECT):
+        expect(f"before the start a flow to {address} goes direct", flow(address, 5, source=4000), (5, "direct"))
+    start()
+    for address, ways in ((LISTED, ((4, "proxy"), (5, "proxy"))), (DIRECT, ((5, "direct"),))):
+        before = asked()
+        expect(f"after the start the flow to {address} goes on", flow(address, 5, source=4000), lambda found: found in ways)
+        expect("the core was asked about it once or twice", asked() - before, lambda times: times in (1, 2))
+
+
 def udp_direct():
     """Direct UDP stays in the kernel, and forwarded ports keep working."""
     build()
-    start()
+    start_amid_flows()
     udp_flows("udp")
 
 
@@ -417,7 +429,7 @@ def marks():
     """After some thousand flows AiProtection's numbers reach the bits that Tailscale uses."""
     build(dpi=11000)
     tailscale()
-    start()
+    start_amid_flows()
     works("started after Tailscale")
     tailscale()
     works("Tailscale started again")

@@ -80,6 +80,22 @@ class NetTests(Router):
         before = self.load("net")["iptables"]["nat"]["PREROUTING"]
         self.assertEqual(insert("nat", "PREROUTING"), ours + before)
 
+    def test_wrapper_has_the_core_find_its_mark_among_other_bits(self):
+        # A packet of a flow from before the start comes back from the core with its mark, and passes the rule that restores others first.
+        self.sh("ab_wrapper")
+        ours = "-m mark --mark {} -j CONNMARK --set-xmark {}"
+        kept = [ours.format("0x4/0x5", "0x4/0x7"), "-m mark --mark 0x3/0xffffffff -j RETURN", "-m connmark --mark 0x3/0x7 -j MARK --set-xmark 0x3/0xffffffff"]
+        for tool in ("iptables", "ip6tables"):
+            for chain, rules in {"sing-box-prerouting-prematch": {ours.format("0x3/0xffffffff", "0x3/0x7"): ours.format("0x3/0x7", "0x3/0x7"),
+                                                                  ours.format("0x2023/0xffffffff", "0x2023/0x2027"): ours.format("0x2023/0x2027", "0x2023/0x2027")},
+                                 # The router's own packets pass no such rule.
+                                 "sing-box-output-prematch": {ours.format("0x3/0xffffffff", "0x3/0x7"): ours.format("0x3/0xffffffff", "0x3/0x7")}}.items():
+                with self.subTest(f"{tool} {chain}"):
+                    self.sh(f'"$RUN/bin/{tool}" -w -t mangle -N {chain}')
+                    for rule in (*rules, *kept):
+                        self.sh(f'"$RUN/bin/{tool}" -w -t mangle -A {chain} {rule}')
+                    self.assertEqual(self.load("net")[tool]["mangle"][chain], [*rules.values(), *kept])
+
     def test_wrapper_lists_past_a_missing_library(self):
         self.change(lambda net: net.update(missing=["FULLCONENAT"]))
         result = self.wrapped("iptables -w -t nat -S")

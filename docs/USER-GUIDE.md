@@ -16,7 +16,7 @@
 ### 安装前确认
 
 - **固件**：带 Koolshare 软件中心。内核要支持 TUN、策略路由，以及 iptables 的 `addrtype`、`conntrack`、`connmark`、`mark` 匹配和 `NFQUEUE`、`CONNMARK`、`MARK`、`REDIRECT` 目标。安装器会逐项核对，缺哪项就写明哪项并停止。
-- **内存**：运行时 lite 核心占用约 45 MiB，full 约多 18 MiB。
+- **内存**：运行时 lite 核心占用约 45 MiB，full 约多 18 MiB。检查和切换配置的几秒里，还要临时多用这么多。
 - **存储**：JFFS 要有足够的剩余空间，软件中心和安装器都会检查。
 
 | 情况 | 平台安装包 | 通用安装包 |
