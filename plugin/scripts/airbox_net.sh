@@ -334,10 +334,12 @@ ab_hooks() {
 # True when RUN/hooks has what the core installs at the least: for each family
 # that it covers, jumps in each table that it uses and policy rules. A firewall
 # rebuild replaces whole tables, and the firmware clears all policy rules of a
-# family at once.
+# family at once. What strict_route adds to close the family that the tun has
+# no address of covers nothing.
 ab_hooks_whole() {
     awk -v plan="$RUN/plan" '
         BEGIN { while ((getline line < plan) > 0) { if (line ~ /^queue /) redirect = 1; if (line ~ /^rules /) route = 1 } }
+        / -j sing-box-unreachable-| unreachable$/ { next }
         $1 == "iptables" { seen[4, $2] = 1 } $1 == "ip6tables" { seen[6, $2] = 1 } $1 ~ /^[46]$/ { seen[$1, "rules"] = 1 }
         END {
             for (family = 4; family <= 6; family += 2) {

@@ -322,6 +322,23 @@ class NetTests(Router):
         self.assertIn("70000", self.load("net")["routes"])
         self.assertEqual((self.sysctl("ipv4/conf/br0/rp_filter"), self.sysctl("ipv4/ip_forward")), ("0", "0"))
 
+    def test_what_a_whole_list_of_rules_has(self):
+        """What the core always installs, by family: with auto_redirect jumps in every table that it uses, and policy rules."""
+        four = ["iptables nat -A PREROUTING -j sing-box-prerouting", "iptables mangle -A PREROUTING -j sing-box-prerouting-prematch",
+                "iptables filter -A INPUT -j sing-box-input", "4 1 from all lookup"]
+        six = ["ip6tables mangle -A PREROUTING -j sing-box-prerouting-prematch", "ip6tables filter -A INPUT -j sing-box-input", "6 1 from all lookup"]
+        # strict_route closes the family that the tun has no address of.
+        closed = ["ip6tables filter -A OUTPUT -j sing-box-unreachable-output", "6 9000 from all unreachable"]
+        redirect, route = "queue 100\nrule 1\nrule 32768\nrules 9000\n", "rules 9000\n"
+        for plan, hooks, whole in ((redirect, four + six, True), (redirect, four, True), (redirect, four + closed, True), (redirect, four[1:] + six, False),
+                                   (redirect, four[:3] + six, False), (redirect, four + six[1:], False), (redirect, [], False),
+                                   (route, ["4 9000 from all to 172.19.0.0/30 lookup"], True), (route, closed[1:], False), (route, [], False), ("", [], True)):
+            with self.subTest(plan=plan, hooks=hooks):
+                self.sh(":")
+                (self.run_dir / "plan").write_text(plan)
+                (self.run_dir / "hooks").write_text("".join(line + "\n" for line in hooks))
+                self.assertEqual(self.run_sh("ab_hooks_whole").returncode == 0, whole)
+
     def test_clear_twice_is_harmless(self):
         self.before_start()
         self.install_rules()
