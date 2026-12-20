@@ -146,8 +146,8 @@ const tests = {
     await open(three); await until(runs); await click(inRow('travel.json', '[data-a=edit]')); await until(`${inRow('travel.json', 'textarea')}.value.length > 100`);
     await js(`(() => { const t = ${inRow('travel.json', 'textarea')}; t.value = 'half done'; t.oninput(); })()`);
     await click(inRow('travel.json', '.ab-name button')); await js(`document.activeElement.select()`); await type('trip');
-    Object.assign(router, { late: 500 }); await js(`document.dispatchEvent(new Event('visibilitychange'))`);
-    const full = router.requests.length; while (!router.requests.slice(full).some(x => x.params[0] === 'poll' && x.params[2] === '1')) await sleep(5);
+    Object.assign(router, { late: 500 }); const before = router.requests.length; await js(`document.dispatchEvent(new Event('visibilitychange'))`);
+    while (!router.requests.slice(before).some(x => x.params[0] === 'poll' && x.params[2] === '1')) await sleep(5);
     await key('Enter', 13); ok('renamed', await until(`${row('trip.json')}`), await names());
     await sleep(800); router.late = 0; await until(`document.querySelector('#ab-stx').textContent.startsWith('已运行')`);
     same('the text is still there', await js(`${inRow('trip.json', 'textarea')}?.value`), 'half done');
@@ -358,7 +358,10 @@ const tests = {
 for (const [name, run] of Object.entries(tests)) {
   if (!name.includes(only)) continue;
   current = name; const before = failed, began = Date.now();
+  // A wait without an end has a name, too.
+  const stuck = setTimeout(async () => { console.log(`FAIL ${name}: no end after a minute`); await b.close(); process.exit(1); }, 60000);
   try { await run(); } catch (error) { failed++; console.log(`FAIL ${name}: ${error.message}`); }
+  clearTimeout(stuck);
   // Leaving a page with unsaved text asks, and nothing else does.
   if (b.errors.length) { failed++; console.log(`FAIL ${name}: script errors\n` + b.errors.splice(0).join('\n')); }
   console.log(`${failed === before ? 'ok  ' : 'FAIL'} ${name} (${((Date.now() - began) / 1000).toFixed(1)} s)`);

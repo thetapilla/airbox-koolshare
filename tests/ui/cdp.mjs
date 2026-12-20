@@ -59,6 +59,10 @@ export async function browser() {
       await send('DOM.setFileInputFiles', { nodeId, files });
     },
     // Chrome's updater may live longer and keep this pipe, which would keep the test waiting.
-    close: () => { socket.close(); chrome.stderr.destroy(); chrome.kill(); chrome.on('exit', () => rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })); },
+    close: () => new Promise(done => {
+      const clear = () => { rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); done(); };
+      socket.close(); chrome.stderr.destroy();
+      if (chrome.exitCode === null && chrome.signalCode === null) { chrome.on('exit', clear); chrome.kill(); } else clear();
+    }),
   };
 }
