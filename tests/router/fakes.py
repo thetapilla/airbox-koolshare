@@ -157,7 +157,12 @@ def iptables(args):
         elif command == "-A":
             chains[chain].append(rule)
         elif command == "-I":
-            chains[chain].insert(0, rule)
+            place = 1
+            if args[2].isdigit():
+                place, rule = int(args[2]), " ".join(args[3:])
+                if place > len(chains[chain]) + 1:
+                    return fail(1, "Index of insertion too big.")
+            chains[chain].insert(place - 1, rule)
         elif command == "-D":
             if rule not in chains[chain]:
                 return fail(1, "Bad rule (does a matching rule exist in that chain?).")

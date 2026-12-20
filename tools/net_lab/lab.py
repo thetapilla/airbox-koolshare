@@ -103,7 +103,9 @@ def serve(port, *addresses):
         server.bind((address, int(port)))
         while True:
             _, peer = server.recvfrom(2048)
-            server.sendto(f"peer={peer[0]}".encode(), peer)
+            # A packet that left the router with an address of the LAN cannot be answered.
+            with contextlib.suppress(OSError):
+                server.sendto(f"peer={peer[0]}".encode(), peer)
     for address in addresses:
         threading.Thread(target=udp, args=(address,), daemon=True).start()
     # http.server's own class looks its name up first, which takes long without a DNS server.
@@ -139,7 +141,13 @@ def restore(table, rules):
     sh(f"{IPTABLES}/iptables-restore", text=text)
 
 
-def firewall(dpi=False, hook=False):
+def tailscale():
+    """The rule that tailscaled puts first whenever it starts: the bits of a connection's mark that it takes for its own go to the packet."""
+    rule = "PREROUTING {} -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
+    sh(f"{IPTABLES}/iptables -t mangle -D {rule.format('')} 2>/dev/null; {IPTABLES}/iptables -t mangle -I {rule.format(1)}")
+
+
+def firewall(dpi=0, hook=False):
     """Rebuild the firewall as the firmware does: all of a table at once, and the plugins' hook before the last two."""
     sh("for d in /proc/sys/net/ipv4/conf/*; do case ${d##*/} in all) echo -1;; *) echo 1;; esac >$d/rp_filter; done")
     restore("nat", [":VSERVER - [0:0]", f"-A PREROUTING -d {WAN_IP}/32 -j VSERVER",
@@ -150,8 +158,8 @@ def firewall(dpi=False, hook=False):
         sh("/koolshare/init.d/N98airbox.sh start_nat")
         expect("the firewall hook returns at once", time.monotonic() - began, lambda seconds: seconds < 1)
         time.sleep(1)
-    # AiProtection's engine keeps an index in all but three bits of the connection mark of forwarded traffic.
-    restore("mangle", ["-A FORWARD -j CONNMARK --set-xmark 0x1658/0xfffffff8"] if dpi else [])
+    # AiProtection's engine keeps a number for the flow in all but three bits of the connection mark of forwarded traffic.
+    restore("mangle", [f"-A FORWARD -j CONNMARK --set-xmark {dpi << 3:#x}/0xfffffff8"] if dpi else [])
     restore("filter", ["-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A INPUT -i br0 -j ACCEPT", "-A INPUT -i lo -j ACCEPT",
                        "-A INPUT -i br1 -p udp -m udp --dport 53 -j ACCEPT", "-A INPUT -j DROP",
                        "-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A FORWARD -i br0 -j ACCEPT",
@@ -187,7 +195,7 @@ def config(marks=True, install=True, **extra):
     (folder / ".active").write_text("example.jsonc\n")
 
 
-def build(dpi=False, plugin=True):
+def build(dpi=0, plugin=True):
     WORK.mkdir()
     for path in ("/proc/sys",):
         subprocess.run(["mount", "-o", "remount,rw", path], check=True)
@@ -327,13 +335,18 @@ def same_state(before, what):
 
 
 def works(what):
-    expect(f"{what}: listed sites take the proxy", (web("www.example.org"), tcp(LISTED), flow(LISTED)), ("proxy", "proxy", (1, "proxy")))
-    expect(f"{what}: others go direct", (web("www.example.net"), tcp(DIRECT), flow(DIRECT)), ("direct", "direct", (1, "direct")))
+    expect(f"{what}: listed sites take the proxy", (web("www.example.org"), tcp(LISTED), flow(LISTED, 5)), ("proxy", "proxy", (5, "proxy")))
+    expect(f"{what}: others go direct", (web("www.example.net"), tcp(DIRECT), flow(DIRECT, 5)), ("direct", "direct", (5, "direct")))
+
+
+def loaded():
+    """Whether the core is done with its rules, as far as its log level lets it say so. A flow that begins before that may lose a packet."""
+    return (RUN / "started").exists() or not (RUN / "talks").exists()
 
 
 def recovers(what, timeout=40):
     began = time.monotonic()
-    until(lambda: phase() == "running" and web("www.example.org") == "proxy" and flow(LISTED) == (1, "proxy"), f"{what}: the proxy to come back", timeout)
+    until(lambda: phase() == "running" and loaded() and web("www.example.org") == "proxy" and flow(LISTED) == (1, "proxy"), f"{what}: the proxy to come back", timeout)
     print(f"      {what}: back after {time.monotonic() - began:.1f} s", flush=True)
     works(what)
 
@@ -373,7 +386,7 @@ def udp_direct():
 
 def dpi():
     """The same with AiProtection's engine, which takes over most bits of the connection marks."""
-    build(dpi=True)
+    build(dpi=715)
     config(marks=False)
     start()
     before = asked()
@@ -384,6 +397,19 @@ def dpi():
     start()
     udp_flows("with the three marks")
     works("with the three marks")
+
+
+def marks():
+    """After some thousand flows AiProtection's numbers reach the bits that Tailscale uses."""
+    build(dpi=11000)
+    tailscale()
+    start()
+    works("started after Tailscale")
+    tailscale()
+    works("Tailscale started again")
+    firewall(dpi=11000, hook=True)
+    tailscale()
+    recovers("a rebuilt firewall")
 
 
 def crash():
@@ -581,7 +607,7 @@ def package(file, model, machine):
 
 
 HELPERS = {"serve": serve, "packets": packets, "burst": burst, "rules": rules}
-SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "crash": crash, "hang": hang, "rebuild": rebuild,
+SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "crash": crash, "hang": hang, "rebuild": rebuild,
              "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
 
 

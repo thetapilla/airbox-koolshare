@@ -10,36 +10,46 @@ AB_XT=${AIRBOX_XT:-/tmp/.xt}
 [ ! -d "$AB_XT" ] || export XTABLES_LIBDIR=$AB_XT
 
 # Writes the iptables and ip6tables that the core finds first in its PATH. They
-# make up for three differences to the iptables that the core expects:
+# make up for what the core does not expect on these routers:
 # 1. Version 1.4.15 does not know -w.
 # 2. It exits with 4 when another program changed the rules meanwhile.
 # 3. Its listing ends with an error at a target that it has no library for. The
 #    chains come first in a listing, and they are what the core looks for.
+# 4. The core puts its own rules first. A later one that restores the mark of
+#    the connection, as Tailscale's does, adds bits to the mark that the core has
+#    given a packet, and the core's policy rule does not know it any more. With
+#    AiProtection, which numbers its flows in these bits, this is most traffic.
+#    So the core's rules go behind the last one of that kind.
 ab_wrapper() {
     local tool real wait
     mkdir -p "$RUN/bin"
     for tool in iptables ip6tables; do
         real=$(which "$tool") || continue
         "$real" -w -S INPUT >/dev/null 2>&1
-        [ $? = 2 ] && wait='[ "$1" != -w ] || shift' || wait=:
+        [ $? = 2 ] && wait= || wait=-w
         cat >"$RUN/bin/$tool" <<EOT
 #!/bin/sh
 # The core's way to $real. Airbox writes this file at every start.
 [ -d $AB_XT ] && export XTABLES_LIBDIR=$AB_XT || unset XTABLES_LIBDIR
-$wait
+[ "\$1" != -w ] || shift
+if [ "\$1 \$2 \$3 \$4" = '-t mangle -I PREROUTING' ]; then
+    place=\$("\$0" -t mangle -S PREROUTING | awk '/^-A/ { rules++; if (/ -j CONNMARK --restore-mark/) last = rules } END { print last + 1 }')
+    shift 4
+    set -- -t mangle -I PREROUTING "\$place" "\$@"
+fi
 tries=0
 while :; do
     case " \$* " in
         *' -S '*)
             exec 3>&1
-            error=\$($real "\$@" 2>&1 >&3 3>&-)
+            error=\$($real $wait "\$@" 2>&1 >&3 3>&-)
             code=\$?
             case \$error in
                 '') ;;
                 *"Can't find library for "*) exit 0;;
                 *) printf '%s\n' "\$error" >&2;;
             esac;;
-        *) $real "\$@"; code=\$?;;
+        *) $real $wait "\$@"; code=\$?;;
     esac
     [ "\$code" = 4 ] && [ "\$tries" -lt 30 ] || exit "\$code"
     tries=\$((tries + 1))

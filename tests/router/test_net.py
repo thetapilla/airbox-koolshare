@@ -51,6 +51,31 @@ class NetTests(Router):
         self.assertEqual(self.run_sh('"$RUN/bin/iptables" -w -t nat -A NONE -j RETURN').returncode, 1)
         self.assertEqual(len(self.calls("iptables")), count + 1)
 
+    def test_wrapper_puts_the_marks_of_the_core_behind_those_that_others_restore(self):
+        restore = "-m conntrack --ctstate RELATED,ESTABLISHED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
+        ours = ["-j sing-box-prerouting-prematch", "-p udp -j sing-box-prerouting-mark"]
+
+        def insert(table, chain, tool="iptables"):
+            self.sh("ab_wrapper")
+            # The core inserts from the last one to the first.
+            for rule in reversed(ours):
+                self.sh(f'"$RUN/bin/{tool}" -w -t {table} -I {chain} {rule}')
+            return self.load("net")[tool][table][chain]
+        others = self.load("net")["iptables"]["mangle"]["PREROUTING"]
+        self.assertEqual(insert("mangle", "PREROUTING"), ours + others)
+        for tool in ("iptables", "ip6tables"):
+            with self.subTest(tool):
+                self.change(lambda net: net[tool]["mangle"].update(PREROUTING=["-i br0 -j IMQ --todev 0", restore, *others]))
+                self.assertEqual(insert("mangle", "PREROUTING", tool), ["-i br0 -j IMQ --todev 0", restore, *ours, *others])
+        # While another program changes the rules, the place is looked for again.
+        self.change(lambda net: net["iptables"]["mangle"].update(PREROUTING=[restore, *others]))
+        self.change(lambda net: net.update(codes=[4, 0, 4, 0]))
+        self.sh('"$RUN/bin/iptables" -w -t mangle -I PREROUTING -j sing-box-prerouting-prematch 2>/dev/null')
+        self.assertEqual(self.load("net")["iptables"]["mangle"]["PREROUTING"], [restore, ours[0], *others])
+        # Everywhere else the core stays the first.
+        before = self.load("net")["iptables"]["nat"]["PREROUTING"]
+        self.assertEqual(insert("nat", "PREROUTING"), ours + before)
+
     def test_wrapper_lists_past_a_missing_library(self):
         self.change(lambda net: net.update(missing=["FULLCONENAT"]))
         result = self.wrapped("iptables -w -t nat -S")
