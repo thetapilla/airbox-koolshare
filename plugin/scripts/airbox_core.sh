@@ -352,7 +352,7 @@ ab_started() {
 ab_files_clear() {
     local name
     rm -rf "${RUN:?}/bin"
-    for name in config.json core core.exit events fatal hooks plan recheck started stop; do
+    for name in backlog config.json core core.exit events fatal hooks plan recheck started stop; do
         rm -f "${RUN:?}/$name"
     done
 }

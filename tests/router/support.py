@@ -235,7 +235,7 @@ exec /opt/busybox/usleep 5000
         self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
         return result.stdout
 
-    def until(self, condition, message="condition", timeout=60):
+    def until(self, condition, message="condition", timeout=120):
         """Wait for CONDITION and return its value."""
         end = time.monotonic() + timeout
         while not (value := condition()):

@@ -453,6 +453,15 @@ def hang():
     service("watch")
     recovers("after the hang")
     expect("another core runs", core() != stopped, True)
+    # With little traffic only the next look, a minute later, can tell.
+    os.kill(core(), signal.SIGSTOP)
+    expect("the device is cut off again", tcp(DIRECT), "nothing")
+    stopped = core()
+    service("watch")
+    expect("a few packets that wait say nothing yet", core(), stopped)
+    service("watch")
+    recovers("after the hang with little traffic")
+    expect("another core runs again", core() != stopped, True)
 
 
 def rebuild():

@@ -312,16 +312,23 @@ ab_queue() {
     done <"$PROC/net/netlink"
 }
 
-# True when packets pile up and the core has not decided one for 3 seconds. A
-# core that is only busy keeps deciding.
+# True when the core decides nothing any more. Either packets have piled up and
+# none is decided within 3 seconds, or some were waiting at the look before, a
+# minute ago, and none was decided since: with little traffic they pile up
+# slowly. A core that is only busy keeps deciding.
 ab_queue_stuck() {
-    local backlog handled
+    local before= now
     ab_queue
+    [ ! -f "$RUN/backlog" ] || read -r before <"$RUN/backlog"
+    rm -f "$RUN/backlog"
+    [ "$AB_BACKLOG" -gt 0 ] || return 1
+    now=$AB_HANDLED/$AB_LISTENER
+    [ "$before" != "$now" ] || return 0
+    echo "$now" >"$RUN/backlog"
     [ "$AB_BACKLOG" -ge 64 ] || return 1
-    backlog=$AB_BACKLOG handled=$AB_HANDLED
     sleep 3
     ab_queue
-    [ "$AB_BACKLOG" -ge "$backlog" ] && [ "$AB_HANDLED" = "$handled" ]
+    [ "$AB_BACKLOG" -gt 0 ] && [ "$AB_HANDLED/$AB_LISTENER" = "$now" ]
 }
 
 ab_kernel_lacks() {

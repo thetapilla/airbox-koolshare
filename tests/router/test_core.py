@@ -598,6 +598,18 @@ class CoreTests(Router):
         self.assertEqual(set(self.rules().values()), {1})
         self.assertFalse(os.path.exists(f"/proc/{pid}/exe"))
 
+    def test_stuck_core_is_replaced_with_little_traffic(self):
+        self.run_core()
+        queue = self.proc / "net/netfilter/nfnetlink_queue"
+        for number in (1, 2):
+            pid = self.pid()
+            queue.write_text(f"  100 {pid:6}     2 2 65531     0     0       12  1\n")
+            self.service("watch")
+            self.assertEqual((self.core_calls("run"), self.phase()), (number, "running"))
+            self.service("watch")
+            self.until(lambda: self.core_calls("run") == number + 1 and self.phase() == "running", "the next start")
+            self.assertFalse(os.path.exists(f"/proc/{pid}/exe"))
+
     def test_the_minute_task_stays_while_the_core_runs(self):
         # The software center's database does not answer for a moment.
         self.run_core()

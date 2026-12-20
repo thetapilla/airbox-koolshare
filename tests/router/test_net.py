@@ -348,6 +348,10 @@ class NetTests(Router):
         (self.proc / "net/netfilter/nfnetlink_queue").write_text(f"    9   4242     0 2 65531     0     0        7  1\n"
                                                                  f"{number:5}  31337 {total:5} 2 65531     0     0 {sequence:8}  1\n")
 
+    def sockets(self, *sockets):
+        (self.proc / "net/netlink").write_text("sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n" + "".join(
+            f"000000002dca0dc5 {protocol:<3} {port:<10} 00000000 0        0        0     2        0        {inode:<8}\n" for protocol, port, inode in sockets))
+
     def test_the_listener_of_the_queue_is_told_apart(self):
         """Its socket is another one after every reload. The same process has others, and other programs have theirs."""
         self.config()
@@ -355,9 +359,7 @@ class NetTests(Router):
         self.queue(0, 5)
         listener = lambda: self.sh('ab_queue; echo "$AB_BOUND/$AB_LISTENER"').strip()
         self.assertEqual(listener(), "1/")
-        sockets = [(0, 31337, 11), (12, 4242, 22), (12, 31337, 33), (16, 31337, 44), (12, 0, 55)]
-        (self.proc / "net/netlink").write_text("sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n" + "".join(
-            f"000000002dca0dc5 {protocol:<3} {port:<10} 00000000 0        0        0     2        0        {inode:<8}\n" for protocol, port, inode in sockets))
+        self.sockets((0, 31337, 11), (12, 4242, 22), (12, 31337, 33), (16, 31337, 44), (12, 0, 55))
         self.assertEqual(listener(), "1/33")
         (self.proc / "net/netfilter/nfnetlink_queue").write_text("")
         self.assertEqual(listener(), "0/")
@@ -374,6 +376,7 @@ class NetTests(Router):
         self.stand_in.write_text(f'#!/opt/busybox/ash\necho "$1" >>{self.dir}/slept\nexec cat {self.dir}/next >{real}\n')
         self.stand_in.chmod(0o755)
         (self.dir / "slept").write_text("")
+        (self.run_dir / "backlog").unlink(missing_ok=True)
         return self.run_sh("ab_queue_stuck").returncode == 0
 
     def test_stuck_queue(self):
@@ -388,6 +391,27 @@ class NetTests(Router):
         self.assertEqual((self.dir / "slept").read_text(), "")
         (self.proc / "net/netfilter/nfnetlink_queue").unlink()
         self.assertEqual(self.run_sh("ab_queue_stuck").returncode, 1)
+
+    def test_stuck_queue_with_little_traffic(self):
+        """One look a minute, at a queue that never gets long."""
+        self.config()
+        self.sh("ab_net_plan")
+
+        def looks(*samples):
+            (self.run_dir / "backlog").unlink(missing_ok=True)
+            found = []
+            for total, handled, socket in samples:
+                self.queue(total, handled)
+                self.sockets((12, 31337, socket))
+                found.append(self.run_sh("ab_queue_stuck").returncode == 0)
+            return found
+        self.assertEqual(looks((2, 500, 33), (2, 500, 33)), [False, True])
+        # More arrive, and none is decided.
+        self.assertEqual(looks((1, 500, 33), (5, 500, 33)), [False, True])
+        self.assertEqual(looks((1, 500, 33), (1, 501, 33)), [False, False])
+        self.assertEqual(looks((3, 500, 33), (0, 503, 33), (3, 503, 33)), [False] * 3)
+        # After a reload the numbers begin anew.
+        self.assertEqual(looks((1, 0, 33), (1, 0, 44), (1, 0, 44)), [False, False, True])
 
     # The kernel
 
