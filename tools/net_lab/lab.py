@@ -316,14 +316,25 @@ def jumps():
     return lines
 
 
+def processes():
+    """What runs of the plugin, its core and its scripts. There is no ps in the lab."""
+    lines = []
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        with contextlib.suppress(OSError):
+            lines.append(path.read_bytes().replace(b"\0", b" ").decode(errors="replace").strip())
+    return sorted(line for line in lines if re.search(r"/koolshare/(scripts/airbox_|airbox/core/)", line))
+
+
 def state():
     """Everything in the network that a stopped plugin must leave as it was."""
     found = {f"{tool} {table}": sh(f"{IPTABLES}/{tool} -t {table} -S", check=False) for tool in ("iptables", "ip6tables") for table in ("nat", "mangle", "filter", "raw")}
     for name, command in (("rules", "ip rule"), ("rules6", "ip -6 rule"), ("routes", "ip route show table all | sort"), ("routes6", "ip -6 route show table all | sort"),
-                          ("links", "ls /sys/class/net"), ("processes", "ps axo args | grep '[s]ing-box run' | grep -c koolshare"),
+                          ("links", "ls /sys/class/net"),
                           ("parameters", "grep -H . /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv4/conf/*/rp_filter /proc/sys/net/ipv6/conf/*/{forwarding,accept_ra}")):
-        found[name] = sh(command, check=False)
-    return found
+        found[name] = sh(command)
+    if empty := [name for name, listing in found.items() if "tables" in name and "-P " not in listing]:
+        raise RuntimeError(f"cannot list {empty}")
+    return {**found, "processes": "\n".join(processes())}
 
 
 def same_state(before, what):
