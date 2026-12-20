@@ -96,11 +96,11 @@ def mirror(bucket, fetch, public=core_index.PUBLIC_KEY):
     wanted = {core_index.path(core): core for core in core_index.read(feed.decode(), public)[1]}
     present, changed = bucket.list(), []
     for key, core in sorted(wanted.items()):
-        # A core's name never stands for another file, so its size is enough to know it.
-        if present.get(key) == core["size"]:
+        # The listing tells the size. Only a file of the right size is worth a look at its content.
+        if present.get(key) == core["size"] and core_index.fits(core, bucket.get(key) or b""):
             continue
         data = fetch(key)
-        if (len(data), hashlib.sha256(data).hexdigest()) != (core["size"], core["sha256"]):
+        if not core_index.fits(core, data):
             raise SystemExit(f"{key} is not the file that the list describes")
         bucket.put(key, data, "public, max-age=31536000, immutable", "application/octet-stream")
         changed.append(key)

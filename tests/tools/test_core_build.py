@@ -1,11 +1,13 @@
 """The build of the cores: tools/core_build.py."""
+from contextlib import redirect_stdout
+import hashlib
 import io
 import json
-from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -57,6 +59,19 @@ class CoreBuildTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 core_build.check_size(file, "lite")
             core_build.check_size(file, "full")
+
+    def test_a_core_from_before_has_to_fit_as_well(self):
+        plan = {"version": "1.15.0-beta.4", "commit": "c" * 40, "go": "1.27.5"}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(core_build, "CORES", Path(folder)):
+            target = Path(folder) / core_build.core_id(plan["version"]) / "lite/arm64"
+            target.mkdir(parents=True)
+            (target / "sing-box").write_bytes(b"core")
+            info = {"recipe": core_build.fingerprint(plan, "lite"), "sha256": hashlib.sha256(b"core").hexdigest()}
+            (target / "build.json").write_text(json.dumps(info))
+            self.assertEqual(core_build.build(plan, "lite", "arm64"), info)
+            # The recipe allows less now.
+            with mock.patch.dict(core_build.RECIPE["max_size"], lite=3), self.assertRaises(SystemExit):
+                core_build.build(plan, "lite", "arm64")
 
     def test_core_id_names_version_and_build(self):
         self.assertEqual(core_build.core_id("1.15.0-beta.4"), f"1.15.0-beta.4-r{core_build.RECIPE['build']}")

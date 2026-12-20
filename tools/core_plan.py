@@ -41,7 +41,7 @@ def picks(found):
 
 
 def plan(found, github, public=core_index.PUBLIC_KEY):
-    """What the channels should offer, the versions without a release, and whether the list of cores has to change."""
+    """What the channels should offer, the versions without a release, and whether there is anything to publish."""
     chosen = picks(found)
     channels = {name: version and core_id(version) for name, version in chosen.items()}
     wanted = sorted({version for version in chosen.values() if version}, key=key)
@@ -49,9 +49,9 @@ def plan(found, github, public=core_index.PUBLIC_KEY):
     def released(version):
         release = github.release(f"core-v{core_id(version)}")
         return release is not None and not release["isDraft"]
+    build = [version for version in wanted if not released(version)]
     feed = github.fetch("core-feed/index.txt", missing=True)
-    return {"channels": channels, "build": [version for version in wanted if not released(version)],
-            "publish": feed is None or core_index.read(feed.decode(), public)[0] != channels}
+    return {"channels": channels, "build": build, "publish": bool(build) or feed is None or core_index.read(feed.decode(), public)[0] != channels}
 
 
 def main():

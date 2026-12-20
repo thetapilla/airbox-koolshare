@@ -125,15 +125,20 @@ def resolve(version):
 _fetching = threading.Lock()
 
 
+def fingerprint(plan, edition):
+    """Stands for everything that decides what a build produces."""
+    recipe = {"build": RECIPE["build"], "tags": tags(edition), "script": (ROOT / "tools/core_build.sh").read_text(),
+              "builder": RECIPE["builder"] or images.name("builder"), **plan}
+    return hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+
+
 def build(plan, edition, arch):
     """Build one core and return its description."""
     name, target = core_id(plan["version"]), CORES / core_id(plan["version"]) / edition / arch
-    recipe = {"build": RECIPE["build"], "tags": tags(edition), "script": (ROOT / "tools/core_build.sh").read_text(),
-              "builder": RECIPE["builder"] or images.name("builder"), **plan}
-    digest = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
-    described = target / "build.json"
+    digest, described = fingerprint(plan, edition), target / "build.json"
     if described.exists() and (info := json.loads(described.read_text()))["recipe"] == digest:
         if hashlib.sha256((target / "sing-box").read_bytes()).hexdigest() == info["sha256"]:
+            check_size(target / "sing-box", edition)
             return info
     shutil.rmtree(target, ignore_errors=True)
     target.mkdir(parents=True)
