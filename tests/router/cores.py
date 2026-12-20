@@ -3,6 +3,8 @@ import base64
 import contextlib
 import hashlib
 import http.server
+import socket
+import struct
 import subprocess
 import threading
 
@@ -37,13 +39,37 @@ class Source:
 
             def log_message(self, *_):
                 pass
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        test.addCleanup(self.server.server_close)
-        test.addCleanup(self.server.shutdown)
+        self.handler, self.test = Handler, test
+        self.server = self.serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler))
 
-    def url(self, place):
-        return f"http://127.0.0.1:{self.server.server_address[1]}/{place}"
+    def serve(self, server):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.test.addCleanup(server.server_close)
+        self.test.addCleanup(server.shutdown)
+        return server
+
+    def url(self, place, host="127.0.0.1"):
+        return f"http://{host}:{self.server.server_address[1]}/{place}"
+
+    def url_ipv6(self, place):
+        """The same files on an address that only IPv6 reaches."""
+        class Server(http.server.ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+        return f"http://[::1]:{self.serve(Server(('::1', 0), self.handler)).server_address[1]}/{place}"
+
+    def cut_off_ipv6(self):
+        """Let every connection to the same port over IPv6 break as soon as it is there."""
+        listener = socket.create_server(("::1", self.server.server_address[1]), family=socket.AF_INET6)
+        self.test.addCleanup(listener.close)
+
+        def serve():
+            with contextlib.suppress(OSError):
+                while True:
+                    connection, _ = listener.accept()
+                    self.asked.append("ipv6")
+                    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    connection.close()
+        threading.Thread(target=serve, daemon=True).start()
 
 
 class CoreSource(Router):

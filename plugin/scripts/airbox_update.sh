@@ -16,12 +16,19 @@ AB_GITHUB=${AIRBOX_GITHUB:-https://github.com/thetapilla/airbox-koolshare/releas
 AB_MIRROR=${AIRBOX_MIRROR:-https://sbcore.thetapilla.xyz}
 
 # Downloads PATH of SOURCE into FILE, which has at most SIZE bytes. GitHub has
-# to keep a pace that the mirror would surely better.
+# to keep a pace that the mirror would surely better. IPv4 goes first: some
+# lines cut off HTTPS over IPv6, and curl would not try the other one then.
 ab_fetch() {
-    local pace="--speed-limit 1000 --speed-time 30"
+    local way code pace="--speed-limit 1000 --speed-time 30"
     [ "$1" != "$AB_GITHUB" ] || pace="--speed-limit 20000 --speed-time 15"
-    rm -f "$3"
-    curl -fsSL --connect-timeout 10 $pace --max-filesize "$4" -o "$3" "$1/$2" 2>/dev/null </dev/null 9>&-
+    for way in -4 -6; do
+        rm -f "$3"
+        curl "$way" -fsSL --connect-timeout 10 $pace --max-filesize "$4" -o "$3" "$1/$2" 2>/dev/null </dev/null 9>&-
+        code=$?
+        # After an error page (22) or a file that is too large (63) the other way would bring the same.
+        case $code in 0|22|63) break;; esac
+    done
+    return "$code"
 }
 
 # True when FILE is a list with a valid signature. The signature covers all

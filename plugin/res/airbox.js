@@ -603,7 +603,7 @@ function core() {
 let offered = null;
 const offer = html => { const o = $('offer'); o.innerHTML = html; o.hidden = !html; return o.querySelector('button'); };
 const FAILED = {
-  offline: () => '下载失败，GitHub 和镜像都连不上。', bad_signature: () => '下载的内容没有通过签名校验，没有采用。', busy: () => SAY.busy + '。',
+  offline: () => '下载失败，GitHub 和镜像都连不上，过几分钟再试。', bad_signature: () => '下载的内容没有通过签名校验，没有采用。', busy: () => SAY.busy + '。',
   none: () => '这个通道里已经没有可用的核心。', cannot_run: () => '下载的核心在这台路由器上跑不起来，没有更换。',
   no_space: n => `存储空间不够，还差 ${mib(Math.max(1, n) * 1024)} MiB。`, no_memory: n => `内存不够，还差 ${mib(Math.max(1, n) * 1024)} MiB。` };
 async function lookForCore() {

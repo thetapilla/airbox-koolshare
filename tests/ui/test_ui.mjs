@@ -269,7 +269,7 @@ const tests = {
       ok(update.error, await shows(words), await offer());
     }
     router.update = { error: 'offline' }; await click(`document.querySelector('#ab-core-check')`);
-    ok('offline', await shows('没能检查更新。下载失败，GitHub 和镜像都连不上。'), await offer());
+    ok('offline', await shows('没能检查更新。下载失败，GitHub 和镜像都连不上，过几分钟再试。'), await offer());
   },
   async 'the rhythm of requests'() {
     // The times between polls, shortest first. A slow machine makes them longer, never shorter.

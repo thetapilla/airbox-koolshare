@@ -109,6 +109,24 @@ class UpdateTests(CoreSource):
         self.assertEqual(self.update("release", "lite", code=1), "offline")
         self.assertEqual(self.current(), f"{BETA} lite arm64")
 
+    def test_a_line_that_cuts_off_ipv6(self):
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.source.cut_off_ipv6()
+        # The name has an address of both kinds, and GitHub is out of reach.
+        self.env.update(AIRBOX_GITHUB="http://127.0.0.1:9", AIRBOX_MIRROR=self.source.url("mirror", "localhost"))
+        self.assertEqual(self.fetch(), (0, ""))
+        self.assertEqual(self.update("release", "lite"), "")
+        self.assertEqual(self.current(), f"{STABLE} lite arm64")
+        # What only answers over IPv6 is found too.
+        self.env["AIRBOX_MIRROR"] = self.source.url_ipv6("mirror")
+        self.assertEqual(self.fetch(), (0, ""))
+        # An answer that says no is not asked for again.
+        self.env["AIRBOX_MIRROR"] = self.source.url("mirror", "localhost")
+        self.source.broken, self.source.asked[:] = {"mirror": "missing"}, []
+        self.assertEqual(self.fetch(), (1, "offline"))
+        self.assertEqual(self.source.asked, ["/mirror/core-feed/index.txt"])
+
     def test_a_core_must_be_the_one_in_the_index(self):
         self.offer(STABLE)
         self.publish(release=STABLE)
