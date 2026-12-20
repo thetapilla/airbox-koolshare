@@ -10,6 +10,7 @@ tools/run_tests.py:
     python3 tools/test_busybox.py --shard 1/3
 """
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -32,7 +33,8 @@ def main():
     build = ROOT / "build"
     build.mkdir(exist_ok=True)
     runner = ["python3", "/repo/tools/run_tests.py", "-s", "/repo/tests/router", "--profile", "router",
-              "--durations", "/out/test-durations-router.json", *rest]
+              # The runner of a CI job has the table, and its container cannot write here.
+              "--durations", "" if os.environ.get("GITHUB_ACTIONS") == "true" else "/out/test-durations-router.json", *rest]
     if args.shard:
         runner += ["--shard", args.shard]
     result = subprocess.run(["docker", "run", "--rm", "--init", "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",

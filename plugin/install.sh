@@ -1,0 +1,208 @@
+#!/bin/sh
+# Installs Airbox or brings it up to date, from the unpacked package around this
+# file. When a step fails, everything is put back as it was. The software center
+# takes the plugin off its list after exit code 1, so a failed upgrade ends with
+# code 2.
+set -u
+export LC_ALL=C PATH="${AIRBOX_PATH:-/sbin:/bin:/usr/sbin:/usr/bin:/koolshare/bin}"
+PKG=$(cd "$(dirname "$0")" && pwd) || exit 1
+KSROOT=${AIRBOX_ROOT:-/koolshare}
+STAGE=${KSROOT:?}/.airbox-install
+KEYS=softcenter_module_airbox_
+old_version= changed=0 done=0 was=stopped had_run=1 new_core=0
+
+fail() { echo "安装失败：$1"; exit 1; }
+
+# The software center knows the platforms by the model, and so does this.
+check_platform() {
+    local model platform
+    [ -d "$KSROOT/scripts" ] && which dbus nvram >/dev/null 2>&1 || fail "没有找到软件中心"
+    model=$(nvram get odmpid)
+    [ -n "$model" ] || model=$(nvram get productid)
+    case $model in
+        TX-AX6000|TUF-AX4200Q|RT-AX57_Go|GS7|ZenWiFi_BT8P|GS7_Air|GS-BE7200X) platform=mtk;;
+        ZenWiFi_BD4) platform=ipq32;;
+        RT-AX89X) platform=qca;;
+        TUF_6500) fail "TUF-BE6500 的内核缺少核心需要的功能，不能使用 Airbox";;
+        *) platform=hnd;;
+    esac
+    [ "$platform" != hnd ] || ! grep -qx hnd64 "$PKG/.valid" || platform=hnd64
+    grep -qx "$platform" "$PKG/.valid" || fail "这个安装包不适合 $model，请换对应平台的安装包或者通用包"
+    arch=arm
+    [ "$(uname -m)" != aarch64 ] || [ ! -d "$PKG/core/arm64" ] || arch=arm64
+    # Before any program of the package runs: the shell would take a program
+    # that the kernel cannot run for a script.
+    [ -d "$PKG/core/$arch" ] || fail "这个安装包只有 64 位核心，而这台路由器的内核是 32 位，请改用 _hnd 或 _universal 安装包"
+}
+
+# Every file has to be the one that was packed, and there must be no others.
+check_files() {
+    local found
+    found=$(cd "$PKG" && [ -z "$(find . -type l)" ] && find . -type f | grep -vxF ./manifest | sort | xargs openssl dgst -sha256 -r 2>/dev/null | sed 's/ \*/  /')
+    [ -n "$found" ] && [ "$found" = "$(cat "$PKG/manifest" 2>/dev/null)" ] || fail "安装包不完整，请重新下载"
+}
+
+check_programs() {
+    local name missing=
+    for name in awk base64 cmp cru curl cut df find flock grep head ip ip6tables iptables modprobe openssl pidof sed sort tail tr usleep wc; do
+        which "$name" >/dev/null 2>&1 || missing="$missing $name"
+    done
+    [ -z "$missing" ] || fail "固件里缺少这些命令：$missing"
+}
+
+# True when CORE runs on this router. ID is the one that it should have.
+core_runs() {
+    local out
+    case $(head -c 4 "$1" 2>/dev/null | tr -d '\177') in ELF|'#!'*) ;; *) return 1;; esac
+    out=$("$1" version 2>/dev/null </dev/null | head -n 1)
+    [ "${out#sing-box version }" != "$out" ] && { [ -z "${2:-}" ] || [ "$out" = "sing-box version ${2%-r*}" ]; }
+}
+
+# An installed core stays, whatever it is. The one of the package is for a
+# router without a core, or with one that does not run.
+choose_core() {
+    local installed=
+    if [ -f "$DATA/core/info" ]; then read -r _ _ _ installed _ <"$DATA/core/info"; fi
+    if [ -x "$DATA/core/sing-box" ] && { [ "$installed" != arm64 ] || [ "$(uname -m)" = aarch64 ]; } && core_runs "$DATA/core/sing-box"; then return 0; fi
+    new_core=1
+    read -r _ core_id core_edition _ <"$PKG/core/$arch/info"
+    core_runs "$PKG/core/$arch/sing-box" "$core_id" || fail "安装包里的核心在这台路由器上跑不起来"
+}
+
+check_space() {
+    local need free
+    need=$(du -sk "$PKG/scripts" "$PKG/init.d" "$PKG/webs" "$PKG/res" | awk '{ sum += $1 } END { print sum + 2048 }')
+    [ "$new_core" = 0 ] || need=$((need + $(wc -c <"$PKG/core/$arch/sing-box") / 1024))
+    free=$(df -Pk "$KSROOT" | awk 'END { print $4 + 0 }')
+    [ "$free" -ge "$need" ] || fail "存储空间不够，还差 $(((need - free) / 1024 + 1)) MiB"
+}
+
+# Puts copies of package files, all with the same MODE, beside their later place
+# in the folder TO.
+add() {
+    local mode=$1 to=$2 path
+    shift 2
+    mkdir -p "$STAGE/new/$to" && cp "$@" "$STAGE/new/$to/" && chmod "$mode" "$STAGE/new/$to"/* || fail "写不进 $KSROOT"
+    for path in "$@"; do echo "$to/${path##*/}"; done >>"$STAGE/files"
+}
+
+prepare() {
+    local path
+    rm -rf "${STAGE:?}"
+    mkdir -p "$STAGE/old" || fail "写不进 $KSROOT"
+    add 755 scripts "$PKG"/scripts/* "$PKG/uninstall.sh"
+    # The name under which the software center looks for it
+    mv "$STAGE/new/scripts/uninstall.sh" "$STAGE/new/scripts/uninstall_airbox.sh" &&
+        sed -i 's#^scripts/uninstall.sh$#scripts/uninstall_airbox.sh#' "$STAGE/files" || fail "写不进 $KSROOT"
+    add 755 init.d "$PKG"/init.d/*
+    add 644 webs "$PKG"/webs/*
+    add 644 res "$PKG"/res/*
+    add 644 airbox "$PKG/release.pem" "$PKG/version" "$PKG/LICENSE" "$PKG/NOTICE"
+    if [ "$new_core" = 1 ]; then
+        add 644 airbox/core "$PKG/core/$arch"/*
+        chmod 755 "$STAGE/new/airbox/core/sing-box" || fail "写不进 $KSROOT"
+    fi
+    # What an older version had and this one has not.
+    for path in "$KSROOT"/scripts/airbox_* "$KSROOT"/init.d/?98airbox.sh "$KSROOT"/res/airbox.*; do
+        path=${path#"$KSROOT/"}
+        [ ! -f "$KSROOT/$path" ] || grep -qxF "$path" "$STAGE/files" || echo "$path" >>"$STAGE/files"
+    done
+    { dbus list airbox_ && dbus list "$KEYS"; } >"$STAGE/dbus" || fail "读不到软件中心的设置"
+}
+
+# The old files move to STAGE/old, so that going back needs no space.
+replace() {
+    local path folder
+    changed=1
+    for folder in scripts init.d webs res airbox airbox/core; do
+        mkdir -p "$STAGE/old/$folder" || fail "写不进 $KSROOT"
+        [ -d "$KSROOT/$folder" ] || { mkdir "$KSROOT/$folder" && echo "$folder" >>"$STAGE/folders"; } || fail "写不进 $KSROOT"
+    done
+    while read -r path; do
+        [ ! -e "$KSROOT/$path" ] || mv -f "$KSROOT/$path" "$STAGE/old/$path" || fail "换不掉 $KSROOT/$path"
+        [ ! -e "$STAGE/new/$path" ] || mv -f "$STAGE/new/$path" "$KSROOT/$path" || fail "写不进 $KSROOT/$path"
+    done <"$STAGE/files"
+}
+
+register() {
+    local item enable
+    # A setting that cannot be read is not one that is missing.
+    enable=$(dbus get airbox_enable) || fail "读不到插件的设置"
+    [ -n "$enable" ] || dbus set airbox_enable=0 || fail "保存不了设置"
+    for item in name=airbox title=Airbox "version=$(cat "$PKG/version")" "description=一份 sing-box 配置决定分流，直连流量留在内核" \
+            author=thetapilla link=https://github.com/thetapilla/airbox-koolshare install=1; do
+        dbus set "$KEYS$item" || fail "软件中心登记不了插件"
+    done
+}
+
+# Puts everything back.
+undo() {
+    local path line whole=1
+    [ "$changed" = 1 ] || return 0
+    [ "$was" = stopped ] || ab_stop
+    while read -r path; do
+        if [ -e "$STAGE/old/$path" ]; then mv -f "$STAGE/old/$path" "${KSROOT:?}/${path:?}" || whole=0
+        elif [ ! -e "$STAGE/new/$path" ]; then rm -f "${KSROOT:?}/${path:?}"
+        fi
+    done <"$STAGE/files"
+    [ ! -f "$STAGE/folders" ] || sort -r "$STAGE/folders" | while read -r path; do rmdir "${KSROOT:?}/${path:?}" 2>/dev/null; done
+    { dbus list airbox_; dbus list "$KEYS"; } | while IFS= read -r line; do dbus remove "${line%%=*}"; done
+    while IFS= read -r line; do dbus set "$line"; done <"$STAGE/dbus"
+    [ "$whole" = 1 ] || { echo "没能全部恢复，原来的文件在 $STAGE/old"; return 1; }
+}
+
+finish() {
+    local code=$?
+    trap - EXIT HUP INT TERM
+    if [ "$done" = 0 ]; then
+        ! undo || rm -rf "${STAGE:?}"
+        if [ -n "$old_version" ]; then
+            code=2
+            dbus set "${KEYS}version=$old_version"
+            [ "$changed" = 0 ] || echo "已恢复成安装前的样子。"
+        fi
+        if [ "$was" != stopped ] && [ "$changed" = 1 ]; then
+            ab_unlock
+            "$KSROOT/scripts/airbox_service" restart >/dev/null 2>&1
+        fi
+        [ "$had_run" = 1 ] || rm -rf "${RUN:?}"
+    fi
+    exit "$code"
+}
+
+# The version that is installed now, by its own file: the software center has
+# already removed what it knew about it.
+[ ! -f "$KSROOT/airbox/version" ] || read -r old_version <"$KSROOT/airbox/version"
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+check_platform
+check_files
+check_programs
+RUN=${AIRBOX_RUN:-/var/run/airbox}
+[ -d "$RUN" ] || had_run=0
+for lib in lib store net core; do . "$PKG/scripts/airbox_$lib.sh"; done
+ab_init || fail "不能使用 $RUN，它不属于 root 或者是一个链接"
+umask 022
+missing=$(echo $(ab_kernel_missing))
+[ -z "$missing" ] || fail "这台路由器的内核缺少核心需要的功能：$missing"
+ab_lock_wait 60 || fail "插件的另一个操作还没结束，请稍后再装"
+choose_core
+check_space
+prepare
+ab_phase
+was=$AB_PHASE
+case $was in stopped) ;; *) echo "正在停止核心…"; changed=1; ab_stop;; esac
+replace
+register
+if [ "$was" != stopped ]; then
+    echo "正在启动核心…"
+    umask 077
+    ab_start
+    # Only a core that ran before has to run again.
+    [ "$was" != running ] || ab_started || fail "更新后核心没有启动：$AB_TEXT"
+fi
+done=1
+rm -rf "${STAGE:?}"
+if [ "$new_core" = 1 ]; then echo "Airbox $(cat "$PKG/version") 已安装，核心是 $core_id ${core_edition}。"
+else echo "Airbox $(cat "$PKG/version") 已安装，核心和配置保持不变。"
+fi

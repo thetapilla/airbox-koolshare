@@ -70,6 +70,16 @@ def dbus(args):
             print("".join(f"{key}={values[key]}\n" for key in sorted(values) if key.startswith(args[1])), end="")
 
 
+def cru(args):
+    with State("cru") as jobs:
+        if args[0] == "a":
+            jobs[args[1]] = args[2]
+        elif args[0] == "d":
+            jobs.pop(args[1], None)
+        elif args[0] == "l":
+            print("".join(f"{line} #{name}#\n" for name, line in jobs.items()), end="")
+
+
 def curl(args):
     # The reply to the software center. Anything else is a download.
     if "/_resp/" not in args[-1]:
@@ -181,5 +191,5 @@ def ip(args):
 def main():
     name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
     record(name, *args)
-    handler = {"nvram": nvram, "dbus": dbus, "curl": curl, "iptables": iptables, "ip6tables": iptables, "ip": ip}.get(name)
+    handler = {"nvram": nvram, "dbus": dbus, "cru": cru, "curl": curl, "iptables": iptables, "ip6tables": iptables, "ip": ip}.get(name)
     sys.exit(handler(args) if handler else 0)

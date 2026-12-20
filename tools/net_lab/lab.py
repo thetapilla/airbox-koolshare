@@ -9,7 +9,9 @@ It runs inside the lab image; tools/smoke_net.py starts one container for each
 scenario. The router has the firmware's versions of BusyBox and iptables, and
 rules of the same shape as the firmware's.
 """
+import base64
 import contextlib
+import hashlib
 import http.server
 import json
 import os
@@ -147,7 +149,7 @@ def flush_rules():
     sh("ip rule flush; ip rule add from all lookup main pref 32766; ip rule add from all lookup default pref 32767")
 
 
-def config(marks=True, **extra):
+def config(marks=True, install=True, **extra):
     """The example config, with a proxy and a DNS server that exist in the lab."""
     value = json.loads(re.sub(r"(?m)(^|\s)//.*$", "", (REPO / "tests/example.jsonc").read_text()))
     value["outbounds"][1] = {"type": "socks", "tag": "proxy", "server": PROXY, "server_port": 1080}
@@ -156,13 +158,15 @@ def config(marks=True, **extra):
         for name in ("input", "output", "reset"):
             del value["inbounds"][0][f"auto_redirect_{name}_mark"]
     value["inbounds"] += extra.get("inbounds", [])
+    if not install:
+        return json.dumps(value, indent=1)
     folder = ROOT / "configs/airbox"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "example.jsonc").write_text(json.dumps(value, indent=1))
     (folder / ".active").write_text("example.jsonc\n")
 
 
-def build(dpi=False):
+def build(dpi=False, plugin=True):
     WORK.mkdir()
     for path in ("/proc/sys",):
         subprocess.run(["mount", "-o", "remount,rw", path], check=True)
@@ -185,11 +189,15 @@ def build(dpi=False):
         (firmware / name).symlink_to(target)
     (WORK / "nvram.json").write_text(json.dumps({"wan0_state_t": "2", "ntp_ready": "1", "ipv6_service": "disabled"}))
     (WORK / "dbus.json").write_text(json.dumps({"airbox_enable": "1"}))
-    for folder in ("scripts", "init.d"):
-        (ROOT / folder).parent.mkdir(exist_ok=True)
-        (ROOT / folder).symlink_to(REPO / "plugin" / folder)
-    (ROOT / "airbox/core").mkdir(parents=True)
-    (ROOT / "airbox/core/sing-box").symlink_to("/core/sing-box")
+    if plugin:
+        ROOT.mkdir()
+        for folder in ("scripts", "init.d"):
+            (ROOT / folder).symlink_to(REPO / "plugin" / folder)
+        (ROOT / "airbox/core").mkdir(parents=True)
+        (ROOT / "airbox/core/sing-box").symlink_to("/core/sing-box")
+    else:
+        for folder in ("scripts", "init.d", "webs", "res", "configs", "bin"):
+            (ROOT / folder).mkdir(parents=True)
     RUN.parent.mkdir(parents=True, exist_ok=True)
 
     me = [sys.executable, __file__]
@@ -206,7 +214,8 @@ def build(dpi=False):
         "route": {"default_domain_resolver": "hosts"}}))
     spawn("wan", "/core/sing-box", "run", "-D", str(WORK), "-c", str(WORK / "proxy.json"))
     firewall(dpi)
-    config()
+    if plugin:
+        config()
     until(lambda: not sh("ip -6 addr show tentative"), "the IPv6 addresses")
     # All of it has to work before the core starts, so that a later failure is the plugin's.
     for what, probe in (("the internet", lambda: web("www.example.net") == "direct" and web("www.example.org", "guest") == "direct"),
@@ -437,15 +446,76 @@ def giveup():
     expect("everything goes direct", (tcp(LISTED), tcp(DIRECT)), ("direct", "direct"))
 
 
+# A real package. tools/smoke_install.py runs this one.
+
+def api(*params):
+    return json.loads(sh("/koolshare/scripts/airbox_api 0 " + " ".join(params)))
+
+
+def task():
+    return json.loads((RUN / "task").read_text())
+
+
+def files():
+    """Every file that the software center or the plugin keeps, with its mode and content."""
+    return "\n".join(f"{path} {path.stat().st_mode & 0o777:o} " + (hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "")
+                     for top in (ROOT, Path("/tmp/upload"), RUN) for path in [top, *sorted(top.rglob("*"))] if path.exists())
+
+
+def install(package):
+    """What the software center does with an uploaded package."""
+    sh(f"cd /tmp && PATH=$AIRBOX_PATH tar -zxf {package}")
+    valid = {"RT-AX86U_PRO": "hnd", "TX-AX6000": "mtk", "RT-AX89X": "qca", "ZenWiFi_BD4": "ipq32"}[json.loads((WORK / "nvram.json").read_text())["odmpid"]]
+    expect("the software center accepts it", any(valid in line for line in Path("/tmp/airbox/.valid").read_text().splitlines()), True)
+    sh("PATH=$AIRBOX_PATH dbus remove softcenter_module_airbox_version")
+    print("      " + sh("/tmp/airbox/install.sh").strip().replace("\n", "\n      "), flush=True)
+    sh("rm -rf /tmp/airbox")
+
+
+def package(file, model, machine):
+    """Install a package, use the plugin through the page's interface, upgrade it while it runs, and remove it."""
+    arch, native = {"aarch64": "arm64", "armv7l": "arm"}[machine], machine == "aarch64" and not file.endswith("_hnd.tar.gz")
+    build(plugin=False)
+    Path("/tmp/upload").mkdir()
+    (WORK / "dbus.json").write_text("{}")
+    (WORK / "nvram.json").write_text(json.dumps({"wan0_state_t": "2", "ntp_ready": "1", "ipv6_service": "disabled", "odmpid": model}))
+    (Path("/opt/firmware") / "uname").write_text(f"#!/opt/busybox/ash\necho {machine}\n")
+    (Path("/opt/firmware") / "uname").chmod(0o755)
+    (Path("/opt/firmware") / "openssl").symlink_to("/usr/bin/openssl")
+    before, files_before, dbus_before = state(), files(), json.loads((WORK / "dbus.json").read_text())
+    install(file)
+    info = (ROOT / "airbox/core/info").read_text().split()
+    expect("the core is lite and fits the kernel", info[2:4], ["lite", arch if "_hnd.tar" not in file else "arm"])
+    expect("nothing runs after the installation", phase(), "stopped")
+    Path("/tmp/upload/airbox-1.up").write_text(config(install=False))
+    name = base64.urlsafe_b64encode("家里 的.json".encode()).decode().rstrip("=")
+    expect("a config is added", api("add", name, "1"), {"ok": True, "name": "家里 的.json"})
+    api("check", name, "-")
+    expect("the core accepts it", (task()["state"], task()["message"]), ("ok", ""))
+    if native:
+        api("on")
+        expect("switched on", (task()["state"], phase()), ("ok", "running"))
+        works("installed")
+        install(file)
+        expect("it runs after an upgrade", phase(), "running")
+        works("upgraded")
+        api("off")
+        same_state(before, "switched off")
+    sh("/koolshare/scripts/uninstall_airbox.sh")
+    same_state(before, "removed")
+    expect("removed: files as before", files(), files_before)
+    expect("removed: settings as before", json.loads((WORK / "dbus.json").read_text()), dbus_before)
+
+
 SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "crash": crash, "hang": hang, "rebuild": rebuild,
              "rule_flush": rule_flush, "stop": stop, "giveup": giveup}
 
 
 def main():
-    if len(sys.argv) > 2:
+    if sys.argv[1] in ("serve", "udp", "burst"):
         return {"serve": serve, "udp": udp, "burst": burst}[sys.argv[1]](*sys.argv[2:])
     try:
-        SCENARIOS[sys.argv[1]]()
+        {**SCENARIOS, "package": package}[sys.argv[1]](*sys.argv[2:])
     except Exception as error:
         failures.append(str(error))
         print(f"FAIL  {error}", flush=True)

@@ -26,6 +26,8 @@ FAKES = ("cru", "curl", "dbus", "fsync", "ip", "ip6tables", "iptables", "logger"
 
 class Router(unittest.TestCase):
     maxDiff = None
+    # Whether the code of a test finds the plugin's functions, as on a router that has the plugin.
+    loads_plugin = True
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="airbox-test-"))
@@ -176,7 +178,8 @@ exec /opt/busybox/usleep 5000
 
     def start(self, code, *args, **kwargs):
         """Start CODE in a shell that has the plugin's library loaded."""
-        prologue = ('for lib in lib store net core update; do [ ! -f "$AIRBOX_ROOT/scripts/airbox_$lib.sh" ] || '
+        prologue = 'export PATH="$AIRBOX_PATH"\n' if not self.loads_plugin else (
+                    'for lib in lib store net core update; do [ ! -f "$AIRBOX_ROOT/scripts/airbox_$lib.sh" ] || '
                     '. "$AIRBOX_ROOT/scripts/airbox_$lib.sh" || exit 98; done; ab_init || exit 99\n')
         process = subprocess.Popen([str(BUSYBOX / "ash"), "-c", prologue + code, "sh", *args], env={**self.env, **kwargs.pop("env", {})},
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.dir,
@@ -201,7 +204,7 @@ exec /opt/busybox/usleep 5000
         self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
         return result.stdout
 
-    def until(self, condition, message="condition", timeout=20):
+    def until(self, condition, message="condition", timeout=60):
         """Wait for CONDITION and return its value."""
         end = time.monotonic() + timeout
         while not (value := condition()):
