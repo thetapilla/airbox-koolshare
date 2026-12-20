@@ -13,6 +13,7 @@ import base64
 import contextlib
 import hashlib
 import http.server
+import itertools
 import json
 import os
 from pathlib import Path
@@ -259,6 +260,10 @@ def build(dpi=0, plugin=True):
 
 # What the devices see
 
+# The kernel sends a question from a port that was used a moment ago the way of the one before, whatever the rules say now.
+unused = itertools.count(10000)
+
+
 def way(answer):
     return {f"peer={PROXY}": "proxy", f"peer={WAN_IP}": "direct"}.get(answer.strip(), answer.strip() or "nothing")
 
@@ -266,7 +271,7 @@ def way(answer):
 def web(name, ns="lan"):
     """Look a name up at the router and open the site, as a browser does."""
     server = {"lan": ROUTER, "guest": ROUTER_GUEST}[ns]
-    address = sh(f"dig +short +time=1 +tries=1 @{server} {name} A | head -n 1", ns, check=False).strip()
+    address = sh(f"dig -b 0.0.0.0#{next(unused)} +short +time=1 +tries=1 @{server} {name} A | head -n 1", ns, check=False).strip()
     return way(sh(f"curl -s --max-time 3 --resolve {name}:80:{address} http://{name}/", ns, check=False)) if re.fullmatch(r"[\d.]+", address) else "no address"
 
 
@@ -276,7 +281,7 @@ def tcp(address, ns="lan", port=80):
 
 def flow(address, count=1, ns="lan", port=80, source=0):
     """The number of answers to COUNT packets of one UDP flow, and the way that they took. With a SOURCE port it can go on later."""
-    number, _, peers = sh(f"{sys.executable} {__file__} packets {address} {port} {count} {source}", ns).strip().partition(" ")
+    number, _, peers = sh(f"{sys.executable} {__file__} packets {address} {port} {count} {source or next(unused)}", ns).strip().partition(" ")
     return int(number), way(peers)
 
 
