@@ -70,9 +70,10 @@ class NetTests(Router):
             with self.subTest(tool):
                 self.change(lambda net: net[tool]["mangle"].update(PREROUTING=["-i br0 -j IMQ --todev 0", restore, *others]))
                 self.assertEqual(insert("mangle", "PREROUTING", tool), ["-i br0 -j IMQ --todev 0", restore, *ours, *others])
-        # While another program changes the rules, the place is looked for again.
-        self.change(lambda net: net["iptables"]["mangle"].update(PREROUTING=[restore, *others]))
-        self.change(lambda net: net.update(codes=[4, 0, 4, 0]))
+        # While another program changes the rules, the place is looked for again: that may be the very one that restores.
+        self.change(lambda net: net["iptables"]["mangle"].update(PREROUTING=others))
+        table = {**self.load("net")["iptables"]["mangle"], "PREROUTING": [restore, *others]}
+        self.change(lambda net: net.update(codes=[4, 0, 4, 0, 0], later=[2, "iptables", "mangle", table]))
         self.sh('"$RUN/bin/iptables" -w -t mangle -I PREROUTING -j sing-box-prerouting-prematch 2>/dev/null')
         self.assertEqual(self.load("net")["iptables"]["mangle"]["PREROUTING"], [restore, ours[0], *others])
         # Everywhere else the core stays the first.
@@ -137,6 +138,48 @@ class NetTests(Router):
         self.assertIn("111", self.load("net")["routes"])
         self.assertNotIn("main", [call[-1] for call in self.calls("ip") if "flush" in call])
         self.assertNotIn(9003, [rule[0] for rule in self.load("net")["rules4"]])
+
+    def test_a_table_that_somebody_uses_by_now_is_not_flushed(self):
+        self.before_start()
+        self.install_rules()
+        self.change(lambda net: ([net[rules].append([5300, f"from all fwmark 0x8 lookup {TUN_TABLE}"]) for rules in ("rules4", "rules6")],
+                                 net["routes"].update({TUN_TABLE: ["default dev tun13"]})))
+        self.sh("ab_rules_clear")
+        self.assertEqual(self.load("net")["routes"][TUN_TABLE], ["default dev tun13"])
+        self.assertIn([5300, f"from all fwmark 0x8 lookup {TUN_TABLE}"], self.load("net")["rules4"])
+        self.assertNotIn(REDIRECT_TABLE, self.load("net")["routes"])
+
+    def test_rules_that_another_program_brings_back_go_again(self):
+        # It had read the table before and writes it back when the jump is already gone.
+        before = self.load("net")["iptables"]["nat"]
+        for calls in (7, 12, 25):
+            with self.subTest(calls):
+                self.before_start()
+                self.install_rules()
+                self.change(lambda net: net.update(later=[calls, "iptables", "nat", copy.deepcopy(net["iptables"]["nat"])]))
+                self.sh("ab_rules_clear")
+                self.assertNotIn("later", self.load("net"))
+                self.assertEqual(self.load("net")["iptables"]["nat"], before)
+
+    def test_rules_that_stay_are_reported(self):
+        self.before_start()
+        self.install_rules()
+        self.sh('ab_ipt() { case " $* " in *" -S "*) "$@" 2>/dev/null;; esac; }; ab_rules_clear')
+        self.assertIn("\tw\t有规则没能撤掉，重启路由器可以清除\n", (self.run_dir / "log").read_text())
+
+    def test_every_chain_is_looked_at(self):
+        # The listing of a table ends at a target without a library, and jumps of the core may come after it.
+        self.before_start()
+        self.install_rules()
+        before = self.load("net")["iptables"]["nat"]["PREROUTING"][1:]
+        self.change(lambda net: (net["iptables"]["nat"]["PREROUTING"].append("-i ppp0 -j FULLCONENAT"), net["iptables"]["nat"].update({"sing-box-output": ["-j RETURN"]}),
+                                 net["iptables"]["nat"]["OUTPUT"].insert(0, "-j sing-box-output"), net.update(missing=["FULLCONENAT"])))
+        self.sh('ab_hooks >"$RUN/hooks"')
+        self.assertIn("iptables nat -A OUTPUT -j sing-box-output", (self.run_dir / "hooks").read_text().splitlines())
+        self.sh("ab_rules_clear")
+        nat = self.load("net")["iptables"]["nat"]
+        self.assertEqual((nat["PREROUTING"], nat["OUTPUT"]), ([*before, "-i ppp0 -j FULLCONENAT"], []))
+        self.assertFalse([chain for chain in nat if chain.startswith("sing-box-")])
 
     def test_clear_uses_the_numbers_in_the_config(self):
         before = self.load("net")["rules4"]

@@ -115,7 +115,8 @@ BUILT_IN = {"nat": ["PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"], "filter": [
 def iptables(args):
     """iptables and ip6tables 1.4.15. The state "net" holds the rules; its "codes" are exit codes that
     the next calls return without doing anything, "missing" the targets without a library, and "wait"
-    makes it a version that knows -w."""
+    makes it a version that knows -w. "later" is [CALLS, TOOL, TABLE, CHAINS]: after so many calls another
+    program writes this table back as it was when it had read it."""
     tool = os.path.basename(sys.argv[0])
 
     def fail(code, message):
@@ -124,6 +125,12 @@ def iptables(args):
 
     with State("net") as net:
         net["libdir"] = os.environ.get("XTABLES_LIBDIR", "")
+        if net.get("later"):
+            if net["later"][0]:
+                net["later"][0] -= 1
+            else:
+                _, its_tool, its_table, its_chains = net.pop("later")
+                net[its_tool][its_table] = its_chains
         if net["codes"] and (code := net["codes"].pop(0)):
             return fail(code, "Resource temporarily unavailable.")
         if args[0] == "-w":
