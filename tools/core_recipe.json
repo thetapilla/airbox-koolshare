@@ -1,0 +1,11 @@
+{
+  "build": 1,
+  "builder": "ghcr.io/thetapilla/airbox-builder@sha256:af66db0308da78a82d8ad17673335ed917e1599cd1c11549cf651d2c8abc56e6",
+  "tags": {
+    "lite": ["with_quic", "with_dhcp", "with_wireguard", "with_utls", "with_clash_api", "badlinkname", "tfogo_checklinkname0"],
+    "full": ["with_naive_outbound", "with_openvpn", "with_openconnect", "with_ikev2", "with_sstp"],
+    "static": ["with_musl"],
+    "unused": ["with_acme", "with_tailscale", "with_cloudflared", "with_usbip"]
+  },
+  "max_size": {"lite": 12582912, "full": 16777216}
+}

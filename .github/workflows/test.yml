@@ -1,0 +1,103 @@
+name: Plugin checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  # The core release runs these checks for the commit it publishes.
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  tools:
+    name: Build tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build tools
+        run: python3 tools/run_tests.py
+  page:
+    # The runner's own Chrome, against a stand-in for the router.
+    name: Page
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Page
+        run: node tests/ui/test_ui.mjs
+  cores:
+    # The bundled version's lite cores, which the lab and the packages need.
+    name: Cores
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: cores
+        with:
+          path: build/cores
+          key: cores-lite-${{ hashFiles('tools/bundled_core.json', 'tools/core_recipe.json', 'tools/core_build.py', 'tools/core_build.sh') }}
+      - name: Cores
+        if: steps.cores.outputs.cache-hit != 'true'
+        run: python3 tools/core_build.py --edition lite
+  lab:
+    # Real packets through the real core, on routers made of network namespaces.
+    name: ${{ matrix.name }}
+    needs: cores
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Network lab
+            run: python3 tools/smoke_net.py
+          - name: Packages
+            run: python3 tools/package.py --output build/dist && python3 tools/smoke_install.py --dist build/dist
+            qemu: true
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Load the kernel modules that a router has
+        run: >-
+          sudo modprobe -a ip_tables iptable_nat iptable_mangle iptable_filter iptable_raw ip6_tables ip6table_nat ip6table_mangle
+          ip6table_filter ip6table_raw nfnetlink_queue xt_NFQUEUE xt_addrtype xt_conntrack xt_connmark xt_mark xt_REDIRECT xt_MASQUERADE
+          xt_nat ipt_REJECT ip6t_REJECT tun
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: build/cores
+          key: cores-lite-${{ hashFiles('tools/bundled_core.json', 'tools/core_recipe.json', 'tools/core_build.py', 'tools/core_build.sh') }}
+          fail-on-cache-miss: true
+      # The runner's processor has no 32-bit mode.
+      - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+        if: matrix.qemu
+        with:
+          platforms: arm
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.run }}
+  router:
+    # Every test runs in its own process; each slice uses all the runner's CPUs.
+    name: Router scripts ${{ matrix.shard }}/3
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Router scripts
+        run: python3 tools/test_busybox.py --shard ${{ matrix.shard }}/3

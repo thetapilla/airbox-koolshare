@@ -1,0 +1,28 @@
+Airbox
+
+Copyright (C) 2026 thetapilla. Licensed under the GNU General Public License,
+version 3; the text is in LICENSE.
+
+Airbox is an independent plugin. It is not affiliated with, endorsed by or
+supported by the sing-box project or the Koolshare software center.
+
+Core: sing-box, https://github.com/SagerNet/sing-box
+Copyright (C) 2022 by nekohasekai <contact-sagernet@sekai.icu>
+License: GNU General Public License, version 3 or later, with this addition by
+its author: "In addition, no derivative work may use the name or imply
+association with this application without prior consent."
+
+The cores that Airbox installs are compiled from upstream's source without
+changes. A core's name states the upstream version, and its release names the
+upstream commit, the Go version and the build tags. The complete corresponding
+source is that commit, the modules that its go.mod and go.sum list, and the
+build recipe in this repository: tools/core_recipe.json, tools/core_build.py,
+tools/core_build.sh and tools/images/builder/Dockerfile. The licenses of the
+modules remain with their authors.
+
+The full edition also contains NaiveProxy and parts of Chromium's network
+stack, as static libraries that upstream publishes in
+https://github.com/SagerNet/cronet-go.
+
+Cores are compressed with UPX, https://upx.github.io. Its license permits the
+distribution of compressed programs under their own license.

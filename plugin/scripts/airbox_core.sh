@@ -1,0 +1,437 @@
+#!/bin/sh
+# Running the core: start, stop, switch, and recover from failures.
+#
+# The guard, "airbox_service run", starts the core and waits for its end. It
+# takes every end for a failure, so whoever stops the core on purpose ends the
+# guard first. Everybody but the guard holds the lock.
+
+ab_enabled() { [ "$(dbus get airbox_enable)" = 1 ]; }
+
+# Sets AB_PID to the process noted in RUN/NAME while its command line has TEXT.
+# The shell's read leaves out the zero bytes between the words.
+ab_process() {
+    local line=
+    AB_PID=
+    [ -f "$RUN/$1" ] && read -r AB_PID <"$RUN/$1"
+    [ -z "$AB_PID" ] || { read -r line <"/proc/$AB_PID/cmdline"; } 2>/dev/null
+    case $line in *"$2"*) return 0;; esac
+    AB_PID=
+    return 1
+}
+ab_guard() { ab_process guard airbox_service; }
+ab_core() { ab_process core "$DATA/core/sing-box"; }
+
+# Prints every process of the core, noted or not.
+ab_cores() {
+    local path line
+    for path in /proc/[0-9]*; do
+        line=
+        { read -r line <"$path/cmdline"; } 2>/dev/null
+        case $line in *"$DATA/core/sing-box"*) echo "${path#/proc/}";; esac
+    done
+}
+
+# Sets AB_OTHER to another plugin that handles the LAN's traffic now.
+ab_conflict() {
+    AB_OTHER=
+    if [ "$(dbus get ss_basic_enable)" = 1 ]; then AB_OTHER=fancyss
+    elif [ "$(dbus get merlinclash_enable)" = 1 ]; then AB_OTHER=MC2
+    elif [ -n "$(pidof CrashCore)" ]; then AB_OTHER=ShellCrash
+    fi
+    [ -n "$AB_OTHER" ]
+}
+
+# Has the core, or AB_PROGRAM when that is set, check FILE. When it objects, its
+# words are printed, with NAME for the file.
+ab_check() {
+    local out code
+    out=$("${AB_PROGRAM:-$DATA/core/sing-box}" check --disable-color -D "$DATA/work" -c "$1" 2>&1 </dev/null 9>&-)
+    code=$?
+    [ "$code" != 0 ] || return 0
+    printf '%s\n' "$out" | AB_FILE=$1 AB_NAME=${2:-${1##*/}} awk -v code="$code" '
+        /^FATAL/ { fatal = 1; text = $0; next }
+        !fatal && $0 != "" { text = $0 }
+        END {
+            sub(/^FATAL(\[[0-9]+\])? */, "", text)
+            if (at = index(text, ENVIRON["AB_FILE"]))
+                text = substr(text, 1, at - 1) ENVIRON["AB_NAME"] substr(text, at + length(ENVIRON["AB_FILE"]))
+            print text == "" ? "核心没有说明原因，退出代码 " code : text
+        }'
+    return 1
+}
+
+# The firmware rebuilds its firewall now and then. Each time counts as an event.
+ab_events() {
+    AB_EVENTS=0
+    [ ! -f "$RUN/events" ] || read -r AB_EVENTS <"$RUN/events"
+}
+
+# True once the core has started. It says so itself, unless the config's log
+# level hides that. Then a packet queue together with rules that have not
+# changed for 5 seconds tell, or at the latest 20 seconds of life.
+ab_core_ready() {
+    local hooks
+    [ ! -f "$RUN/started" ] || return 0
+    [ ! -f "$RUN/talks" ] || return 1
+    [ $((AB_UPTIME - AB_BEGAN)) -lt 20 ] || return 0
+    # Listing the rules takes several programs: once a second is enough.
+    [ "$AB_BOUND" = 1 ] && [ "$AB_UPTIME" != "$AB_LOOKED" ] || return 1
+    AB_LOOKED=$AB_UPTIME
+    hooks=$(ab_hooks)
+    if [ "$hooks" != "$AB_SEEN" ]; then
+        AB_SEEN=$hooks AB_SEEN_AT=$AB_UPTIME
+        return 1
+    fi
+    [ -n "$hooks" ] && [ $((AB_UPTIME - AB_SEEN_AT)) -ge 5 ]
+}
+
+# Waits until the core has started and notes its rules in RUN/hooks. Fails when
+# it ended instead, or when it has not reacted to a reload within LIMIT seconds.
+ab_settle() {
+    local limit events
+    AB_SEEN= AB_LOOKED=
+    ab_uptime
+    AB_BEGAN=$AB_UPTIME
+    ab_events
+    events=$AB_EVENTS
+    until ab_queue; ab_core_ready; do
+        [ ! -f "$RUN/core.exit" ] || return 1
+        if [ -n "${1:-}" ]; then
+            # Without its queue the core is in the middle of the reload, where
+            # another signal would end it.
+            limit=$1
+            [ "$AB_BOUND" = 1 ] || limit=120
+            [ $((AB_UPTIME - AB_BEGAN)) -lt "$limit" ] || return 1
+        fi
+        usleep 200000
+        ab_uptime
+    done
+    ab_hooks >"$RUN/hooks"
+    # A firewall that was rebuilt meanwhile may have taken rules along. This
+    # line is never found among the rules, so the next check reloads the core.
+    ab_events
+    AB_DISTURBED=0
+    [ "$AB_EVENTS" = "$events" ] || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
+}
+
+# The guard
+
+ab_pause() {
+    sleep "$1" &
+    AB_PAUSE=$!
+    wait "$AB_PAUSE"
+    AB_PAUSE=
+}
+
+# After a boot the core needs the WAN, and TLS needs the right time. Without an
+# answer from a time server it starts after 2 minutes all the same.
+ab_wait_for_network() {
+    local left=120
+    ab_wan_up || { ab_phase_set waiting wan; until ab_wan_up; do ab_pause 3; done; }
+    ab_clock_set && return 0
+    ab_phase_set waiting clock
+    until ab_clock_set; do
+        [ "$left" -gt 0 ] || { ab_log warn "路由器还没对好时间，不再等待"; break; }
+        ab_pause 3
+        left=$((left - 3))
+    done
+}
+
+# Gets everything ready for a start, or sets AB_REASON to what is in the way.
+ab_prepare() {
+    AB_REASON= AB_TEXT=
+    ab_active
+    if [ -z "$AB_ACTIVE" ]; then AB_REASON=no_config
+    elif [ ! -x "$DATA/core/sing-box" ]; then AB_REASON=no_core
+    elif ab_conflict; then AB_REASON=conflict AB_TEXT=$AB_OTHER
+    else
+        AB_TEXT=$(echo $(ab_kernel_missing))
+        [ -z "$AB_TEXT" ] || AB_REASON=kernel
+    fi
+    [ -z "$AB_REASON" ] || return 1
+    mkdir -p "$DATA/work"
+    # The core reads a copy of its own, also when it reloads: editing the file
+    # in the meantime does not change what runs.
+    cat "$CONF/$AB_ACTIVE" >"$RUN/config.json"
+    ab_net_plan
+    ab_wrapper
+    ab_net_save
+}
+
+# Runs the core until it ends and sets AB_TEXT to the reason.
+ab_core_run() {
+    local job code=
+    rm -f "$RUN/core.exit" "$RUN/started" "$RUN/talks" "$RUN/fatal"
+    {
+        PATH="$RUN/bin:$PATH" DISABLE_NFTABLES=1 sh -c '
+            echo $$ >"$RUN/core"
+            [ -f "$RUN/stop" ] || exec "$0" run --disable-color -D "$DATA/work" -c "$RUN/config.json"' "$DATA/core/sing-box"
+        echo $? >"$RUN/core.exit"
+    } 2>&1 | ab_logger "$AB_ACTIVE" &
+    job=$!
+    if ab_settle; then
+        ab_phase_set running
+        AB_TRY=0
+        [ "$AB_DISTURBED" = 0 ] || ab_recheck_later
+    fi
+    wait "$job"
+    ab_uptime
+    if [ -s "$RUN/fatal" ]; then read -r AB_TEXT <"$RUN/fatal"
+    else
+        read -r code <"$RUN/core.exit"
+        AB_TEXT="核心退出，代码 $code"
+    fi
+}
+
+ab_give_up() {
+    ab_files_clear
+    cru d airbox
+    case $1 in
+        config) ab_log error "$AB_ACTIVE 有问题，核心没有启动";;
+        start) ab_log error "核心连续启动失败，已撤掉全部规则";;
+        try) ab_log error "核心启动失败";;
+        conflict) ab_log error "$2 正在运行，没有启动";;
+        kernel) ab_log error "内核缺少 $2，没有启动";;
+        no_core) ab_log error "找不到核心，没有启动";;
+        no_config) ab_log error "没有选用的配置，没有启动";;
+    esac
+    ab_phase_set gaveup "$1" "$2"
+}
+
+# The guard itself. MODE is "boot" to wait for the network first, "try" to give
+# up after the first failed start, and "now".
+ab_guard_run() {
+    local failures=0 delay
+    AB_PAUSE= AB_TRY=0
+    [ "$1" != try ] || AB_TRY=1
+    trap '' HUP
+    trap '[ -z "$AB_PAUSE" ] || kill "$AB_PAUSE"; exit 0' TERM
+    echo $$ >"$RUN/guard"
+    ulimit -n 65536 2>/dev/null
+    [ "$1" != boot ] || ab_wait_for_network
+    while :; do
+        # A guard that was killed leaves the network as it is.
+        [ ! -f "$RUN/net" ] || { ab_rules_clear; ab_net_restore; }
+        ab_phase_set starting
+        ab_prepare || { ab_give_up "$AB_REASON" "$AB_TEXT"; return; }
+        ab_core_run
+        ab_rules_clear
+        ab_net_restore
+        case $AB_TEXT in "read config"*|"decode config"*|"create service"*) ab_give_up config "$AB_TEXT"; return;; esac
+        [ "$AB_TRY" = 0 ] || { ab_give_up try "$AB_TEXT"; return; }
+        [ $((AB_UPTIME - AB_BEGAN)) -lt 600 ] || failures=0
+        failures=$((failures + 1))
+        case $failures in
+            1) delay=5;; 2) delay=15;; 3) delay=60;; 4) delay=300;;
+            *) ab_give_up start "$AB_TEXT"; return;;
+        esac
+        ab_log warn "核心退出，$delay 秒后重试"
+        ab_phase_set retrying start "$AB_TEXT"
+        ab_pause "$delay"
+    done
+}
+
+# Operations
+
+# Starts the guard and returns once it is at work. ab_started waits for the
+# outcome.
+ab_start() {
+    local tries=0
+    rm -f "$RUN/stop" "$RUN/guard"
+    ab_phase_set starting
+    cru a airbox "* * * * * $KSROOT/scripts/airbox_service watch"
+    "$KSROOT/scripts/airbox_service" run "${1:-now}" </dev/null >/dev/null 2>&1 9>&- &
+    # The guard notes its process itself. It may also have given up already.
+    until ab_guard || [ "$tries" -ge 100 ]; do
+        ab_phase
+        [ "$AB_PHASE" = starting ] || break
+        usleep 50000
+        tries=$((tries + 1))
+    done
+}
+
+# True once the core runs. Fails, with AB_REASON and AB_TEXT, when the first
+# attempt failed.
+ab_started() {
+    local tries=0
+    while [ "$tries" -lt 600 ]; do
+        usleep 200000
+        ab_phase
+        case $AB_PHASE in running) return 0;; starting|waiting) ;; *) return 1;; esac
+        # The guard writes its last state just before it ends.
+        ab_guard || { ab_phase; [ "$AB_PHASE" = running ]; return; }
+        tries=$((tries + 1))
+    done
+    return 1
+}
+
+# Removes what belongs to one run of the core. The log, the state and the note
+# about the guard stay: the guard clears up too, and still has to tell why.
+ab_files_clear() {
+    local name
+    rm -rf "${RUN:?}/bin"
+    for name in config.json core core.exit events fatal hooks plan recheck started stop talks; do
+        rm -f "${RUN:?}/$name"
+    done
+}
+
+# Ends processes and waits until they are gone. Those that do not react within
+# SECONDS are killed.
+ab_end() {
+    local seconds=$1 tries=0 pid alive
+    shift
+    [ $# -gt 0 ] || return 0
+    kill -TERM "$@" 2>/dev/null
+    while [ "$tries" -lt $((seconds * 10)) ]; do
+        alive=0
+        for pid in "$@"; do ! kill -0 "$pid" 2>/dev/null || alive=1; done
+        [ "$alive" = 1 ] || return 0
+        usleep 100000
+        tries=$((tries + 1))
+    done
+    kill -KILL "$@" 2>/dev/null
+}
+
+# Stops the core and puts the network back. It works in every state, and twice.
+ab_stop() {
+    ab_phase_set stopping
+    cru d airbox
+    # A core that the guard is just about to start sees this file and ends.
+    : >"$RUN/stop"
+    ! ab_process recheck airbox_service || kill "$AB_PID"
+    ! ab_guard || ab_end 2 "$AB_PID"
+    # The core removes its rules itself and allows itself 10 seconds for it.
+    ab_end 12 $(ab_cores)
+    [ ! -f "$RUN/net" ] || { ab_rules_clear; ab_net_restore; }
+    ab_files_clear
+    rm -f "$RUN/guard"
+    ab_phase_set stopped
+}
+
+# Stops and starts. When that fails it prints the core's words and returns 2, as
+# ab_use and ab_apply do after a check that the core had no objection to.
+ab_restart() {
+    ab_stop
+    ab_start
+    ab_started && return 0
+    printf '%s\n' "$AB_TEXT"
+    return 2
+}
+
+# Checks FILE under the name NAME and logs the outcome. OLD is what stays in
+# use when the core objects. Its words are printed then.
+ab_check_for() {
+    local text
+    if text=$(ab_check "$1" "$2"); then
+        ab_log info "检查 $2：通过"
+        return 0
+    fi
+    ab_log warn "检查 $2：没通过${3:+，继续使用 $3}"
+    ab_log warn "$text"
+    printf '%s\n' "$text"
+    return 1
+}
+
+# Switches to the config NAME. The one in use stays when the core objects to
+# the new one, and comes back when the new one cannot start. Prints the core's
+# words when it fails.
+ab_use() {
+    local old text
+    ab_has "$1" || return 1
+    ab_active
+    old=$AB_ACTIVE
+    ab_check_for "$CONF/$1" "$1" "$old" || return 1
+    ab_active_set "$1"
+    ab_enabled || { ab_log info "已选用 $1"; return 0; }
+    ab_phase
+    # Going back only helps when the old one worked.
+    [ "$AB_PHASE" = running ] && [ "$old" != "$1" ] || old=
+    ab_log info "切换到 $1"
+    ab_stop
+    ab_start ${old:+try}
+    ab_started && return 0
+    text=$AB_TEXT
+    if [ -n "$old" ]; then
+        ab_stop
+        ab_active_set "$old"
+        ab_start
+        ab_started
+        ab_log warn "$1 启动失败，已换回 $old"
+    fi
+    printf '%s\n' "$text"
+    return 2
+}
+
+# Gives the config in use the content of FILE and restarts, unless the core
+# objects to it.
+ab_apply() {
+    ab_has "$1" && ab_fits "$2" && ab_check_for "$2" "$1" "原来的内容" && ab_save "$1" "$2" || return 1
+    ab_log info "保存并应用 $1"
+    ab_restart
+}
+
+# Has a running core install its rules anew when some are missing.
+ab_repair() {
+    local tries=0
+    ab_phase
+    [ "$AB_PHASE" = running ] && ab_core && ab_hooks_lost || return 0
+    while [ "$tries" -lt 3 ]; do
+        tries=$((tries + 1))
+        ab_log warn "固件重建了防火墙，正在补回规则"
+        rm -f "$RUN/started"
+        kill -HUP "$AB_PID"
+        if ab_settle 20; then ab_hooks_lost || return 0; fi
+        # The guard takes care of a core that has ended.
+        ab_core || return 0
+    done
+    ab_log warn "规则补不回来，正在重启核心"
+    ab_stop
+    ab_start
+}
+
+# The minute task: what no event reports.
+ab_watch() {
+    ab_enabled || { cru d airbox; return 0; }
+    ab_phase
+    case $AB_PHASE in stopped|gaveup) cru d airbox; return 0;; esac
+    if ! ab_guard; then
+        ab_log warn "守护脚本不见了，正在重新启动"
+        ab_stop
+        ab_start
+        return 0
+    fi
+    [ "$AB_PHASE" = running ] && ab_core || return 0
+    if ab_queue_stuck; then
+        ab_log warn "核心没有响应，正在重启"
+        echo "核心没有响应" >"$RUN/fatal"
+        kill -KILL "$AB_PID"
+        return 0
+    fi
+    ab_repair
+}
+
+# The firmware rebuilt its firewall. It waits for this hook, so the work goes
+# into the background.
+ab_nat_event() {
+    ab_guard || return 0
+    ab_events
+    echo $((AB_EVENTS + 1)) >"$RUN/events"
+    ab_recheck_later
+}
+
+ab_recheck_later() { "$KSROOT/scripts/airbox_service" recheck </dev/null >/dev/null 2>&1 9>&- & }
+
+# Looks after the rules 2 and 10 seconds after the event: the firmware replaces
+# two of the three tables only after it has called the hook.
+ab_recheck() {
+    local delay newest
+    echo $$ >"$RUN/recheck"
+    for delay in 2 8; do
+        sleep "$delay"
+        # After a newer event there is a newer recheck.
+        [ -f "$RUN/recheck" ] && read -r newest <"$RUN/recheck" && [ "$newest" = $$ ] || return 0
+        ab_lock_wait 60 || continue
+        ab_repair
+        ab_unlock
+    done
+}

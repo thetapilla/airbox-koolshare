@@ -1,0 +1,23 @@
+#!/bin/sh
+# Everything that does not come from the page: the software center's events,
+# the minute task, the guard, and the command line.
+for lib in lib store net core; do
+    . "${AIRBOX_ROOT:-/koolshare}/scripts/airbox_$lib.sh" || exit 1
+done
+ab_init || exit 1
+case ${1:-} in
+    start)
+        # The WAN has connected. A core that runs or is about to needs nothing.
+        ab_enabled && ab_lock_wait 10 || exit 0
+        ab_phase
+        case $AB_PHASE in running|starting|waiting) ! ab_guard || exit 0;; esac
+        ab_stop
+        ab_start boot;;
+    stop) ab_lock_wait 60 || exit 1; ab_stop; ab_log info "已停止，规则已撤掉";;
+    restart) ab_lock_wait 60 || exit 1; ab_log info "重启"; ab_restart;;
+    start_nat) ab_nat_event;;
+    recheck) ab_recheck;;
+    watch) ab_lock || exit 0; ab_watch;;
+    run) ab_guard_run "${2:-now}";;
+    *) echo "usage: ${0##*/} start|stop|restart" >&2; exit 1;;
+esac
