@@ -1,0 +1,265 @@
+#!/bin/sh
+# The network around the core. sing-box installs its firewall and policy rules
+# itself and removes them when it stops. This file adds what the router needs:
+# an adapter for the firmware's iptables, the way back to the state before the
+# start, also after a crash, and the checks that notice a broken rule or queue.
+
+AB_TUN=${AIRBOX_TUN:-/dev/net/tun}
+# The software center's folder of additional iptables libraries.
+AB_XT=${AIRBOX_XT:-/tmp/.xt}
+[ ! -d "$AB_XT" ] || export XTABLES_LIBDIR=$AB_XT
+
+# Writes the iptables and ip6tables that the core finds first in its PATH. They
+# make up for three differences to the iptables that the core expects:
+# 1. Version 1.4.15 does not know -w.
+# 2. It exits with 4 when another program changed the rules meanwhile.
+# 3. Its listing ends with an error at a target that it has no library for. The
+#    chains come first in a listing, and they are what the core looks for.
+ab_wrapper() {
+    local tool real wait
+    mkdir -p "$RUN/bin"
+    for tool in iptables ip6tables; do
+        real=$(which "$tool") || continue
+        "$real" -w -S INPUT >/dev/null 2>&1
+        [ $? = 2 ] && wait='[ "$1" != -w ] || shift' || wait=:
+        cat >"$RUN/bin/$tool" <<EOT
+#!/bin/sh
+# The core's way to $real. Airbox writes this file at every start.
+[ -d $AB_XT ] && export XTABLES_LIBDIR=$AB_XT || unset XTABLES_LIBDIR
+$wait
+tries=0
+while :; do
+    case " \$* " in
+        *' -S '*)
+            exec 3>&1
+            error=\$($real "\$@" 2>&1 >&3 3>&-)
+            code=\$?
+            case \$error in
+                '') ;;
+                *"Can't find library for "*) exit 0;;
+                *) printf '%s\n' "\$error" >&2;;
+            esac;;
+        *) $real "\$@"; code=\$?;;
+    esac
+    [ "\$code" = 4 ] && [ "\$tries" -lt 30 ] || exit "\$code"
+    tries=\$((tries + 1))
+    usleep 100000
+done
+EOT
+        chmod 700 "$RUN/bin/$tool"
+    done
+}
+
+# Runs the plugin's own iptables commands, again while other programs change
+# the rules.
+ab_ipt() {
+    local tries=0 code
+    while :; do
+        "$@" 2>/dev/null
+        code=$?
+        [ "$code" = 4 ] && [ "$tries" -lt 30 ] || return "$code"
+        tries=$((tries + 1))
+        usleep 100000
+    done
+}
+
+# Notes the numbers that a config can change: the packet queue and the
+# priorities of the policy rules.
+ab_net_plan() {
+    awk '
+        {
+            while (match($0, /"(auto_redirect_nfqueue|iproute2_rule_index|auto_redirect_iproute2_fallback_rule_index)"[ \t]*:[ \t]*[0-9]+/)) {
+                key = substr($0, RSTART + 1, RLENGTH - 1)
+                $0 = substr($0, RSTART + RLENGTH)
+                value = key
+                sub(/".*/, "", key)
+                sub(/.*[^0-9]/, "", value)
+                if (value + 0) { print key, value; seen[key] = 1 }
+            }
+        }
+        END {
+            if (!seen["auto_redirect_nfqueue"]) print "auto_redirect_nfqueue 100"
+            if (!seen["iproute2_rule_index"]) print "iproute2_rule_index 9000"
+            if (!seen["auto_redirect_iproute2_fallback_rule_index"]) print "auto_redirect_iproute2_fallback_rule_index 32768"
+        }' "$RUN/config.json" >"$RUN/plan"
+}
+
+# Prints the kernel parameters that the core changes, as "NAME VALUE" lines.
+# The kernel answers only the first read of these files, so the shell's own
+# read, which takes one byte at a time, cannot be used.
+ab_net_values() {
+    (cd "$PROC/sys/net" && grep -sH . ipv4/ip_forward ipv4/conf/*/rp_filter ipv6/conf/all/forwarding ipv6/conf/*/accept_ra) | sed 's/:/ /'
+}
+
+# Saves these parameters and the policy rules that are not the core's. It finds
+# nothing to do until ab_net_restore has run.
+ab_net_save() {
+    [ ! -f "$RUN/net" ] || return 0
+    {
+        ab_net_values
+        echo "ipv6_service $(nvram get ipv6_service)"
+        ip -4 rule 2>/dev/null | sed 's/^/rule4 /; s/[[:space:]]*$//'
+        ip -6 rule 2>/dev/null | sed 's/^/rule6 /; s/[[:space:]]*$//'
+    } >"$RUN/net.new" && mv -f "$RUN/net.new" "$RUN/net"
+}
+
+# Puts the saved parameters back where the core's value still stands. A value
+# that changed since is the firmware's, and so is IPv6 forwarding once the user
+# has switched IPv6 on or off. The core changes accept_ra only together with
+# IPv6 forwarding.
+ab_net_restore() {
+    local name value
+    [ -f "$RUN/net" ] || return 0
+    { echo "ipv6_service $(nvram get ipv6_service)"; ab_net_values; } | awk -v net="$RUN/net" '
+        BEGIN { while ((getline line < net) > 0) { split(line, part, " "); saved[part[1]] = part[2] } }
+        $1 == "ipv6_service" { same = ($2 == saved[$1]); next }
+        !($1 in saved) { next }
+        $1 ~ /rp_filter$/ { if ($2 == 0 && saved[$1] != 0) print $1, saved[$1]; next }
+        $1 == "ipv6/conf/all/forwarding" { ipv6 = same }
+        $1 ~ /forward(ing)?$/ && ($1 !~ /^ipv6/ || ipv6) && $2 == 1 && saved[$1] == 0 { print $1, 0; changed[$1] = 1 }
+        $1 ~ /accept_ra$/ && changed["ipv6/conf/all/forwarding"] && $2 == 2 && saved[$1] == 1 { print $1, 1 }' |
+        while read -r name value; do echo "$value" >"$PROC/sys/net/$name"; done
+    rm -f "$RUN/net"
+}
+
+# Prints the core's chains and the jumps into them, as "iptables nat -N ..."
+# and "iptables nat -A ..." lines.
+ab_core_rules() {
+    local tool table
+    for tool in iptables ip6tables; do
+        for table in nat mangle filter; do
+            echo "# $tool $table"
+            ab_ipt "$tool" -t "$table" -S
+        done
+    done | awk '
+        $1 == "#" { at = $2 " " $3; next }
+        ($1 == "-N" && $2 ~ /^sing-box-/) || ($1 == "-A" && $2 !~ /^sing-box-/ && / -j sing-box-/) { print at, $0 }'
+}
+
+# Prints the core's policy rules as "4 PRIORITY RULE" and "6 PRIORITY RULE"
+# lines. They have its priorities and were not there when ab_net_save ran.
+ab_core_policy() {
+    [ -f "$RUN/net" ] && [ -f "$RUN/plan" ] || return 0
+    { echo "# 4"; ip -4 rule; echo "# 6"; ip -6 rule; } 2>/dev/null | awk -v plan="$RUN/plan" -v net="$RUN/net" '
+        BEGIN {
+            while ((getline line < plan) > 0) {
+                split(line, part, " ")
+                if (part[1] == "iproute2_rule_index") first[part[2]] = 1
+                if (part[1] == "auto_redirect_iproute2_fallback_rule_index") single[part[2]] = 1
+            }
+            single[1] = 1
+            while ((getline line < net) > 0) old[line] = 1
+        }
+        function ours(priority,   start) {
+            for (start in first) if (priority >= start + 0 && priority <= start + 10) return 1
+            return priority in single
+        }
+        $1 == "#" { family = $2; next }
+        {
+            sub(/[ \t]+$/, "")
+            if (("rule" family " " $0) in old) next
+            priority = $1 + 0
+            sub(/^[0-9]+:[ \t]*/, "")
+            gsub(/ \[[a-z]+\]/, "")
+            if (ours(priority)) print family, priority, $0
+        }'
+}
+
+# Removes everything that the core installed, and nothing else.
+ab_rules_clear() {
+    local tool table kind rule family priority
+    ab_core_rules >"$RUN/rules"
+    # The jumps go first: without them traffic takes the firmware's way again.
+    while read -r tool table kind rule; do
+        [ "$kind" != -A ] || ab_ipt "$tool" -t "$table" -D $rule
+    done <"$RUN/rules"
+    ab_core_policy >"$RUN/policy"
+    while read -r family priority rule; do
+        ip "-$family" rule del $rule pref "$priority" 2>/dev/null
+    done <"$RUN/policy"
+    for kind in -F -X; do
+        while read -r tool table family rule; do
+            [ "$family" != -N ] || ab_ipt "$tool" -t "$table" "$kind" "$rule"
+        done <"$RUN/rules"
+    done
+    # The routing tables have random numbers that only the rules know. Tables
+    # with a name, and those that an older rule uses too, are not the core's.
+    awk -v net="$RUN/net" '
+        function table(text) { return match(text, /lookup [0-9]+/) ? substr(text, RSTART + 7, RLENGTH - 7) : "" }
+        BEGIN { while ((getline line < net) > 0) shared[table(line)] = 1 }
+        { number = table($0); if (number + 0 > 255 && !(number in shared) && !seen[$1, number]++) print $1, number }' "$RUN/policy" |
+        while read -r family table; do ip "-$family" route flush table "$table" 2>/dev/null; done
+    rm -f "$RUN/rules" "$RUN/policy"
+}
+
+# Prints what must stay in place while the core runs: the jumps and the policy
+# rules, without the random table numbers.
+ab_hooks() {
+    ab_core_rules | grep ' -A '
+    ab_core_policy | sed 's/lookup [0-9]*/lookup/'
+}
+
+# True when something is missing that ab_hooks printed into RUN/hooks after the
+# start.
+ab_hooks_lost() {
+    ab_hooks | awk -v file="$RUN/hooks" '
+        { present[$0] = 1 }
+        END { while ((getline line < file) > 0) if (!(line in present)) exit 0; exit 1 }'
+}
+
+# Reads the core's packet queue: AB_BOUND is 1 while the core listens,
+# AB_BACKLOG counts the packets that wait, AB_HANDLED those that it has decided.
+ab_queue() {
+    local key value number=100 queue total dropped sequence
+    AB_BOUND=0 AB_BACKLOG=0 AB_HANDLED=0
+    [ ! -f "$RUN/plan" ] || while read -r key value; do [ "$key" != auto_redirect_nfqueue ] || number=$value; done <"$RUN/plan"
+    [ -r "$PROC/net/netfilter/nfnetlink_queue" ] || return 0
+    while read -r queue _ total _ _ _ dropped sequence _; do
+        [ "$queue" = "$number" ] || continue
+        AB_BOUND=1 AB_BACKLOG=$total AB_HANDLED=$((sequence - total - dropped))
+    done <"$PROC/net/netfilter/nfnetlink_queue"
+}
+
+# True when packets pile up and the core has not decided one for 3 seconds. A
+# core that is only busy keeps deciding.
+ab_queue_stuck() {
+    local backlog handled
+    ab_queue
+    [ "$AB_BACKLOG" -ge 64 ] || return 1
+    backlog=$AB_BACKLOG handled=$AB_HANDLED
+    sleep 3
+    ab_queue
+    [ "$AB_BACKLOG" -ge "$backlog" ] && [ "$AB_HANDLED" = "$handled" ]
+}
+
+ab_kernel_lacks() {
+    local name have
+    have=" $(cat "$PROC/net/ip_tables_matches" "$PROC/net/ip_tables_targets" 2>/dev/null | tr '\n' ' ')"
+    for name in addrtype conntrack connmark mark NFQUEUE CONNMARK MARK REDIRECT; do
+        case $have in *" $name "*) ;; *) echo "$name";; esac
+    done
+    [ -e "$PROC/net/netfilter/nfnetlink_queue" ] || echo nfnetlink_queue
+    [ -e "$AB_TUN" ] || echo tun
+    [ -n "$(ip -4 rule 2>/dev/null)" ] || echo ip-rule
+    [ ! -e "$PROC/net/if_inet6" ] || [ -n "$(ip -6 rule 2>/dev/null)" ] || echo ip6-rule
+}
+
+# Loads the kernel modules that the core needs and prints what is still
+# missing, one name per line.
+ab_kernel_missing() {
+    local name tries
+    for name in $(ab_kernel_lacks); do
+        case $name in
+            CONNMARK|MARK) modprobe "xt_$(echo "$name" | tr A-Z a-z)";;
+            REDIRECT) modprobe xt_REDIRECT; modprobe ipt_REDIRECT;;
+            nfnetlink_queue) modprobe nfnetlink_queue;;
+            tun)
+                modprobe tun
+                # The firmware creates the device a moment later.
+                for tries in 1 2 3 4 5; do [ -e "$AB_TUN" ] || sleep 1; done;;
+            ip-rule|ip6-rule) ;;
+            *) modprobe "xt_$name";;
+        esac 2>/dev/null
+    done
+    ab_kernel_lacks
+}

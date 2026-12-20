@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[2]
 BUSYBOX = Path("/opt/busybox")
 FAKE = Path(__file__).resolve().with_name("fakes.py")
 # The firmware's own commands, which are not part of BusyBox.
-FAKES = ("cru", "curl", "dbus", "fsync", "logger", "modprobe", "nvram", "sync")
+FAKES = ("cru", "curl", "dbus", "fsync", "ip", "ip6tables", "iptables", "logger", "modprobe", "nvram", "sync")
 
 
 class Router(unittest.TestCase):
@@ -39,10 +39,12 @@ class Router(unittest.TestCase):
         for name in FAKES:
             self.fake(name)
         self.store("dbus", {})
-        self.store("nvram", {"wan0_state_t": "2", "ntp_ready": "1"})
+        self.store("nvram", {"wan0_state_t": "2", "ntp_ready": "1", "ipv6_service": "disabled"})
+        self.network()
         self.env = {"PATH": "/nonexistent", "AIRBOX_PATH": f"{self.bin}:{BUSYBOX}", "AIRBOX_ROOT": str(self.root),
                     "AIRBOX_RUN": str(self.run_dir), "AIRBOX_WEB": str(self.web), "AIRBOX_PROC": str(self.proc),
-                    "AIRBOX_FAKES": str(self.dir)}
+                    "AIRBOX_TUN": str(self.dir / "tun"), "AIRBOX_XT": str(self.dir / "xt"), "AIRBOX_FAKES": str(self.dir)}
+        (self.dir / "tun").write_text("")
 
     # The fakes keep their state in JSON files beside the file tree.
     def store(self, name, value):
@@ -52,6 +54,40 @@ class Router(unittest.TestCase):
         with open(self.dir / f"{name}.json") as source:
             fcntl.flock(source, fcntl.LOCK_SH)
             return json.load(source)
+
+    def network(self):
+        """A router's firewall, policy rules and kernel parameters, with the rules of other plugins."""
+        tables = {"nat": {"PREROUTING": ["-d 203.0.113.2/32 -j VSERVER"], "INPUT": [], "OUTPUT": [],
+                          "POSTROUTING": ["-o ppp0 -j FULLCONENAT", "! -s 203.0.113.2/32 -o ppp0 -j MASQUERADE"],
+                          "VSERVER": ["-p tcp -m tcp --dport 8443 -j DNAT --to-destination 192.168.50.1:8443"]},
+                  "mangle": {"PREROUTING": ["-i br0 -j my-sing-box"], "INPUT": [], "FORWARD": [], "OUTPUT": [], "POSTROUTING": [],
+                             "my-sing-box": ["-j RETURN"]},
+                  "filter": {"INPUT": ["-i br0 -j ACCEPT", "-j DROP"], "FORWARD": ["-i br0 -j ACCEPT"], "OUTPUT": []}}
+        rules = [[0, "from all lookup local"], [32766, "from all lookup main"], [32767, "from all lookup default"]]
+        other = [[1, "from all lookup 100"], [5270, "from all lookup 52"], [9001, "from all fwmark 0x7 lookup 111"]]
+        self.store("net", {"iptables": tables, "ip6tables": {name: chains for name, chains in tables.items() if name != "nat"},
+                           "rules4": rules + other, "rules6": rules + other[1:], "codes": [], "missing": [], "wait": False,
+                           "routes": {"52": ["100.64.0.0/10 dev tailscale0"], "100": ["default dev wgc1"], "111": ["default dev tun11"]}})
+        for name in ("all", "default", "br0", "ppp0"):
+            self.sysctl(f"ipv4/conf/{name}/rp_filter", "-1" if name == "all" else "1")
+            self.sysctl(f"ipv6/conf/{name}/accept_ra", "1")
+        self.sysctl("ipv4/conf/iptv/rp_filter", "0")
+        self.sysctl("ipv4/ip_forward", "1")
+        self.sysctl("ipv6/conf/all/forwarding", "0")
+        net = self.proc / "net"
+        (net / "netfilter").mkdir(parents=True)
+        (net / "ip_tables_matches").write_text("addrtype\nconntrack\nconnmark\nmark\ntcp\nudp\n")
+        (net / "ip_tables_targets").write_text("NFQUEUE\nCONNMARK\nMARK\nREDIRECT\nREJECT\n")
+        (net / "netfilter/nfnetlink_queue").write_text("")
+        (net / "if_inet6").write_text("")
+
+    def sysctl(self, name, value=None):
+        """Read a kernel parameter below /proc/sys/net, or set it."""
+        path = self.proc / "sys/net" / name
+        if value is None:
+            return path.read_text().strip()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value + "\n")
 
     def fake(self, name):
         target = self.bin / name

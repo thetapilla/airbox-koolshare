@@ -64,8 +64,107 @@ def curl(args):
         replies.setdefault("list", []).append({"url": args[-1], "body": body})
 
 
+BUILT_IN = {"nat": ["PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"], "filter": ["INPUT", "FORWARD", "OUTPUT"],
+            "mangle": ["PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"]}
+
+
+def iptables(args):
+    """iptables and ip6tables 1.4.15. The state "net" holds the rules; its "codes" are exit codes that
+    the next calls return without doing anything, "missing" the targets without a library, and "wait"
+    makes it a version that knows -w."""
+    tool = os.path.basename(sys.argv[0])
+
+    def fail(code, message):
+        print(f"{tool} v1.4.15: {message}", file=sys.stderr)
+        return code
+
+    with State("net") as net:
+        net["libdir"] = os.environ.get("XTABLES_LIBDIR", "")
+        if net["codes"] and (code := net["codes"].pop(0)):
+            return fail(code, "Resource temporarily unavailable.")
+        if args[0] == "-w":
+            if not net["wait"]:
+                return fail(2, 'unknown option "-w"')
+            args = args[1:]
+        table = "filter"
+        if args[0] == "-t":
+            table, args = args[1], args[2:]
+        chains = net[tool].get(table)
+        if chains is None:
+            return fail(3, f"can't initialize {tool} table `{table}': Table does not exist")
+        command, chain, rule = args[0], args[1] if len(args) > 1 else None, " ".join(args[2:])
+        if command == "-S":
+            shown = [chain] if chain else sorted(chains, key=lambda name: (name not in BUILT_IN[table], (BUILT_IN[table] + [name]).index(name), name))
+            for name in shown:
+                print(f"-P {name} ACCEPT" if name in BUILT_IN[table] else f"-N {name}")
+            for name in shown:
+                for text in chains[name]:
+                    for target in net["missing"]:
+                        if text.split(" -j ")[-1].split()[0] == target:
+                            sys.stdout.flush()
+                            return fail(1, f"Can't find library for target `{target}'")
+                    print(f"-A {name} {text}")
+        elif command == "-N":
+            if chain in chains:
+                return fail(1, "Chain already exists.")
+            chains[chain] = []
+        elif chain not in chains:
+            return fail(1, "No chain/target/match by that name.")
+        elif command == "-A":
+            chains[chain].append(rule)
+        elif command == "-I":
+            chains[chain].insert(0, rule)
+        elif command == "-D":
+            if rule not in chains[chain]:
+                return fail(1, "Bad rule (does a matching rule exist in that chain?).")
+            chains[chain].remove(rule)
+        elif command == "-F":
+            chains[chain] = []
+        elif command == "-X":
+            if chains[chain] or any(text.endswith(f"-j {chain}") for rules in chains.values() for text in rules):
+                return fail(1, "Too many links.")
+            del chains[chain]
+        else:
+            return fail(2, f"not in this stand-in: {command}")
+
+
+def ip(args):
+    """iproute2's policy rules and routing tables, in the state "net"."""
+    family = "4"
+    if args[0] in ("-4", "-6"):
+        family, args = args[0][1], args[1:]
+    with State("net") as net:
+        rules, routes = net["rules" + family], net["routes"]
+        what, action = args[0], args[1] if len(args) > 1 else "show"
+        words = args[2:]
+        if what == "rule" and action == "show":
+            for priority, text in sorted(rules, key=lambda rule: rule[0]):
+                print(f"{priority}:\t{text} ")
+        elif what == "rule":
+            priority = None
+            if "pref" in words:
+                at = words.index("pref")
+                priority, words = int(words[at + 1]), words[:at] + words[at + 2:]
+            text = " ".join(words)
+            if action == "add":
+                rules.append([priority, text])
+                return 0
+            found = [rule for rule in rules if rule[0] == priority and text in ("", rule[1])]
+            if not found:
+                print("RTNETLINK answers: No such file or directory", file=sys.stderr)
+                return 2
+            rules.remove(found[0])
+        elif what == "route" and action == "flush" and words[0] == "table":
+            if not routes.pop(words[1], None):
+                print("Flush terminated", file=sys.stderr)
+                return 2
+        else:
+            print(f"not in this stand-in: {args}", file=sys.stderr)
+            return 1
+
+
 def main():
     name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
     record(name, *args)
-    handler = {"nvram": nvram, "dbus": dbus, "curl": curl}.get(name)
+    handler = {"nvram": nvram, "dbus": dbus, "curl": curl, "iptables": iptables, "ip6tables": iptables, "ip": ip}.get(name)
     sys.exit(handler(args) if handler else 0)

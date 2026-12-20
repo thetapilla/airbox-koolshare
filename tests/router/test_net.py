@@ -1,0 +1,288 @@
+"""The network: plugin/scripts/airbox_net.sh."""
+import copy
+from pathlib import Path
+
+from support import Router, main
+
+# What sing-box installs with auto_redirect for a tun that covers br0.
+CHAINS = {"nat": ["prerouting", "cont-6", "local-7"], "mangle": ["prerouting-prematch", "prerouting-mark", "include-3", "cont-1", "local-2"],
+          "filter": ["input", "reset"]}
+JUMPS = {"nat": [("PREROUTING", "-j sing-box-prerouting")],
+         "mangle": [("PREROUTING", "-j sing-box-prerouting-prematch"), ("PREROUTING", "-p udp -j sing-box-prerouting-mark"),
+                    ("PREROUTING", "-p icmp -j sing-box-prerouting-mark")],
+         "filter": [("INPUT", "-j sing-box-input"), ("INPUT", "-j sing-box-reset"), ("OUTPUT", "-j sing-box-reset"), ("FORWARD", "-j sing-box-reset")]}
+REDIRECT_TABLE, TUN_TABLE = "734512", "2022"
+
+
+def policy(start=9000, fallback=32768, redirect=REDIRECT_TABLE):
+    return [[1, f"from all lookup {redirect}"], [start, f"from all fwmark 0x2024/0x2025 goto {start + 2}"],
+            [start + 1, f"from all fwmark 0x2023 lookup {TUN_TABLE}"], [start + 2, "from all nop"],
+            [fallback, f"not from all fwmark 0x2024/0x2025 lookup {TUN_TABLE}"]]
+
+
+class NetTests(Router):
+    def config(self, text="{}"):
+        self.sh(":")
+        (self.run_dir / "config.json").write_text(text)
+
+    def before_start(self, text="{}"):
+        self.config(text)
+        self.sh("ab_net_plan; ab_net_save")
+
+    def install_rules(self, **numbers):
+        """Change the state the way a started core does."""
+        net = self.load("net")
+        for tool, tables in (("iptables", CHAINS), ("ip6tables", {name: CHAINS[name] for name in ("mangle", "filter")})):
+            for table, chains in tables.items():
+                for chain in chains:
+                    net[tool][table]["sing-box-" + chain] = ["-i lo -j RETURN"]
+                net[tool][table]["sing-box-" + chains[0]].append(f"-j sing-box-{chains[-1]}")
+                for chain, rule in reversed(JUMPS[table]):
+                    net[tool][table][chain].insert(0, rule)
+        for family in "46":
+            net["rules" + family] += policy(**numbers)
+        net["routes"][numbers.get("redirect", REDIRECT_TABLE)] = ["local 127.0.0.1 dev br0"]
+        self.store("net", net)
+        for name in ("all", "default", "br0", "ppp0"):
+            self.sysctl(f"ipv4/conf/{name}/rp_filter", "0")
+
+    def change(self, edit):
+        net = self.load("net")
+        edit(net)
+        self.store("net", net)
+
+    # The wrapper
+
+    def wrapped(self, command):
+        return self.run_sh('ab_wrapper; PATH="$RUN/bin:$PATH"; ' + command)
+
+    def test_wrapper_adapts_to_iptables(self):
+        self.assertEqual(self.wrapped("iptables -w -t nat -S").returncode, 0)
+        self.assertEqual(self.calls("iptables")[-1], ["-t", "nat", "-S"])
+        self.change(lambda net: net.update(wait=True))
+        self.assertEqual(self.wrapped("ip6tables -w -t mangle -S").returncode, 0)
+        self.assertEqual(self.calls("ip6tables")[-1], ["-w", "-t", "mangle", "-S"])
+
+    def test_wrapper_tries_again_while_another_program_changes_the_rules(self):
+        self.sh("ab_wrapper")
+        self.change(lambda net: net.update(codes=[4, 4, 0]))
+        self.assertEqual(self.sh('"$RUN/bin/iptables" -w -t nat -A PREROUTING -j RETURN 2>/dev/null; echo $?'), "0\n")
+        self.assertEqual(self.load("net")["iptables"]["nat"]["PREROUTING"][-1], "-j RETURN")
+        # Other failures are final.
+        count = len(self.calls("iptables"))
+        self.assertEqual(self.run_sh('"$RUN/bin/iptables" -w -t nat -A NONE -j RETURN').returncode, 1)
+        self.assertEqual(len(self.calls("iptables")), count + 1)
+
+    def test_wrapper_lists_past_a_missing_library(self):
+        self.change(lambda net: net.update(missing=["FULLCONENAT"]))
+        result = self.wrapped("iptables -w -t nat -S")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout.splitlines(), ["-P PREROUTING ACCEPT", "-P INPUT ACCEPT", "-P OUTPUT ACCEPT", "-P POSTROUTING ACCEPT",
+                                                      "-N VSERVER", "-A PREROUTING -d 203.0.113.2/32 -j VSERVER"])
+        result = self.wrapped("iptables -w -t none -S")
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("Table does not exist", result.stderr)
+
+    def test_wrapper_uses_the_software_centers_library_folder(self):
+        self.wrapped("iptables -w -t nat -S")
+        self.assertEqual(self.load("net")["libdir"], "")
+        (self.dir / "xt").mkdir()
+        self.wrapped("iptables -w -t nat -S")
+        self.assertEqual(self.load("net")["libdir"], str(self.dir / "xt"))
+
+    # Cleaning up
+
+    def test_clear_touches_only_ours(self):
+        before = self.load("net")
+        self.before_start()
+        self.install_rules()
+        self.sh("ab_rules_clear")
+        after = self.load("net")
+        for name in ("iptables", "ip6tables", "rules4", "rules6"):
+            self.assertEqual(after[name], before[name], name)
+
+    def test_clear_flushes_the_table_the_rule_names(self):
+        before = self.load("net")["routes"]
+        self.before_start()
+        self.install_rules()
+        self.assertIn(REDIRECT_TABLE, self.load("net")["routes"])
+        self.sh("ab_rules_clear")
+        self.assertEqual(self.load("net")["routes"], before)
+        flushed = [call[-1] for call in self.calls("ip") if "flush" in call]
+        self.assertEqual(set(flushed), {REDIRECT_TABLE, TUN_TABLE})
+
+    def test_a_table_that_others_use_is_never_flushed(self):
+        self.before_start()
+        self.install_rules()
+        # A config that puts the tun's routes into another plugin's table, and the strict route's rule for main.
+        self.change(lambda net: net["rules4"].extend([[9003, "from all fwmark 0x1 lookup 111"], [9004, "from all lookup main suppress_prefixlength 0"]]))
+        self.sh("ab_rules_clear")
+        self.assertIn("111", self.load("net")["routes"])
+        self.assertNotIn("main", [call[-1] for call in self.calls("ip") if "flush" in call])
+        self.assertNotIn(9003, [rule[0] for rule in self.load("net")["rules4"]])
+
+    def test_clear_uses_the_numbers_in_the_config(self):
+        before = self.load("net")["rules4"]
+        self.before_start('{ "inbounds": [{ "type": "tun",\n"iproute2_rule_index" : 12000, "auto_redirect_iproute2_fallback_rule_index":40000,"auto_redirect_nfqueue": 7 }] }')
+        self.install_rules(start=12000, fallback=40000)
+        self.sh("ab_rules_clear")
+        self.assertEqual(self.load("net")["rules4"], before)
+        self.queue(90, 10, number=7)
+        self.assertEqual(self.sh('ab_queue; echo "$AB_BACKLOG"'), "90\n")
+
+    def test_clear_twice_is_harmless(self):
+        self.before_start()
+        self.install_rules()
+        self.sh("ab_rules_clear")
+        state = self.load("net")
+        self.sh("ab_rules_clear")
+        self.assertEqual(self.load("net"), state)
+
+    def test_clear_waits_for_other_programs(self):
+        self.before_start()
+        self.install_rules()
+        self.change(lambda net: net.update(codes=[4, 0, 4, 4, 0, 0, 4]))
+        self.sh("ab_rules_clear")
+        self.assertFalse([chain for tool in ("iptables", "ip6tables") for chains in self.load("net")[tool].values()
+                          for chain in chains if chain.startswith("sing-box-")])
+
+    # Kernel parameters
+
+    def test_restore_writes_the_saved_values(self):
+        self.before_start()
+        self.install_rules()
+        self.sysctl("ipv6/conf/all/forwarding", "1")
+        self.sysctl("ipv6/conf/ppp0/accept_ra", "2")
+        # A restarted core finds its own values: they must not replace the saved ones.
+        self.sh("ab_net_save; ab_net_restore")
+        self.assertEqual([self.sysctl(f"ipv4/conf/{name}/rp_filter") for name in ("all", "default", "br0", "ppp0", "iptv")], ["-1", "1", "1", "1", "0"])
+        self.assertEqual((self.sysctl("ipv6/conf/all/forwarding"), self.sysctl("ipv6/conf/ppp0/accept_ra")), ("0", "1"))
+        self.assertEqual(self.sysctl("ipv4/ip_forward"), "1")
+        # The next start saves anew.
+        self.sysctl("ipv4/conf/br0/rp_filter", "2")
+        self.sh("ab_net_save")
+        self.sysctl("ipv4/conf/br0/rp_filter", "0")
+        self.sh("ab_net_restore")
+        self.assertEqual(self.sysctl("ipv4/conf/br0/rp_filter"), "2")
+
+    def test_save_reads_the_kernels_own_files(self):
+        # The kernel answers only the first read of such a file, and the shell reads one byte at a time.
+        self.sh("ab_net_save", env={"AIRBOX_PROC": "/proc"})
+        saved = dict(line.split(" ", 1) for line in (self.run_dir / "net").read_text().splitlines() if line.startswith("ipv"))
+        for name in ("ipv4/ip_forward", "ipv4/conf/all/rp_filter", "ipv4/conf/lo/rp_filter"):
+            self.assertEqual(saved.get(name), (Path("/proc/sys/net") / name).read_text().strip(), name)
+
+    def test_restore_keeps_what_the_firmware_set_meanwhile(self):
+        self.before_start()
+        self.install_rules()
+        self.sysctl("ipv4/conf/ppp0/rp_filter", "2")
+        # The user turned IPv6 on: forwarding is now the firmware's own wish.
+        self.store("nvram", {"ipv6_service": "dhcp6"})
+        self.sysctl("ipv6/conf/all/forwarding", "1")
+        self.sysctl("ipv6/conf/ppp0/accept_ra", "2")
+        # And an interface went away.
+        (self.proc / "sys/net/ipv4/conf/br0/rp_filter").unlink()
+        self.sh("ab_net_restore")
+        self.assertEqual(self.sysctl("ipv4/conf/ppp0/rp_filter"), "2")
+        self.assertEqual((self.sysctl("ipv6/conf/all/forwarding"), self.sysctl("ipv6/conf/ppp0/accept_ra")), ("1", "2"))
+        self.assertFalse((self.proc / "sys/net/ipv4/conf/br0/rp_filter").exists())
+
+    # Watching
+
+    def lost(self):
+        return self.run_sh("ab_hooks_lost").returncode == 0
+
+    def test_lost_hooks_are_noticed(self):
+        self.before_start()
+        # A config without a tun installs nothing, so nothing can be lost.
+        self.sh('ab_hooks >"$RUN/hooks"')
+        self.assertFalse(self.lost())
+        self.install_rules()
+        self.sh('ab_hooks >"$RUN/hooks"')
+        whole = self.load("net")
+        self.assertFalse(self.lost())
+
+        def without(tool, table, chain, rule):
+            net = copy.deepcopy(whole)
+            net[tool][table][chain].remove(rule)
+            return net
+        cases = {"nat": without("iptables", "nat", *JUMPS["nat"][0]), "mangle": without("iptables", "mangle", *JUMPS["mangle"][1]),
+                 "ipv6": without("ip6tables", "filter", *JUMPS["filter"][3])}
+        for family in "46":
+            cases["rules" + family] = {**whole, "rules" + family: [rule for rule in whole["rules" + family] if rule[0] != 9002]}
+        for name, net in cases.items():
+            with self.subTest(name):
+                self.store("net", net)
+                self.assertTrue(self.lost())
+        # Another random table number, or another plugin's rule above ours, is no loss.
+        net = copy.deepcopy(whole)
+        net["rules4"] = [[priority, text.replace(REDIRECT_TABLE, "1893")] for priority, text in net["rules4"]]
+        net["iptables"]["nat"]["PREROUTING"].insert(0, "-p udp -j RETURN")
+        self.store("net", net)
+        self.assertFalse(self.lost())
+
+    def queue(self, total, handled, number=100):
+        sequence = total + handled
+        (self.proc / "net/netfilter/nfnetlink_queue").write_text(f"    9   4242     0 2 65531     0     0        7  1\n"
+                                                                 f"{number:5}  31337 {total:5} 2 65531     0     0 {sequence:8}  1\n")
+
+    def stuck(self, *samples):
+        """Whether the queue counts as stuck when it looks like SAMPLES, 3 seconds apart."""
+        self.queue(*samples[0])
+        (self.dir / "next").write_text("")
+        real, self.stand_in = (self.proc / "net/netfilter/nfnetlink_queue"), self.bin / "sleep"
+        first = real.read_text()
+        self.queue(*samples[-1])
+        (self.dir / "next").write_text(real.read_text())
+        real.write_text(first)
+        self.stand_in.write_text(f'#!/opt/busybox/ash\necho "$1" >>{self.dir}/slept\nexec cat {self.dir}/next >{real}\n')
+        self.stand_in.chmod(0o755)
+        (self.dir / "slept").write_text("")
+        return self.run_sh("ab_queue_stuck").returncode == 0
+
+    def test_stuck_queue(self):
+        self.config()
+        self.sh("ab_net_plan")
+        self.assertTrue(self.stuck((80, 500), (95, 500)))
+        self.assertEqual((self.dir / "slept").read_text(), "3\n")
+        self.assertFalse(self.stuck((80, 500), (10, 585)))
+        # As many as before, but the core is working: it is only busy.
+        self.assertFalse(self.stuck((80, 500), (95, 9000)))
+        self.assertFalse(self.stuck((3, 500), (3, 500)))
+        self.assertEqual((self.dir / "slept").read_text(), "")
+        (self.proc / "net/netfilter/nfnetlink_queue").unlink()
+        self.assertEqual(self.run_sh("ab_queue_stuck").returncode, 1)
+
+    # The kernel
+
+    def missing(self):
+        return self.sh("ab_kernel_missing").split()
+
+    def test_missing_kernel_features_are_named(self):
+        self.assertEqual(self.missing(), [])
+        self.assertEqual(self.calls("modprobe"), [])
+        matches = self.proc / "net/ip_tables_matches"
+        matches.write_text("conntrack\nconnmark\nmark\n")
+        self.assertEqual(self.missing(), ["addrtype"])
+        self.assertEqual(self.calls("modprobe"), [["xt_addrtype"]])
+        # A module that can be loaded is not missing.
+        (self.bin / "modprobe").write_text(f'#!/opt/busybox/ash\n[ "$1" != xt_addrtype ] || echo addrtype >>{matches}\n')
+        self.assertEqual(self.missing(), [])
+
+    def test_every_needed_feature_is_checked(self):
+        (self.bin / "sleep").write_text("#!/opt/busybox/ash\n")
+        (self.bin / "sleep").chmod(0o755)
+        for name in ("ip_tables_matches", "ip_tables_targets"):
+            (self.proc / "net" / name).write_text("")
+        (self.proc / "net/netfilter/nfnetlink_queue").unlink()
+        (self.dir / "tun").unlink()
+        self.change(lambda net: net.update(rules4=[], rules6=[]))
+        everything = ["addrtype", "conntrack", "connmark", "mark", "NFQUEUE", "CONNMARK", "MARK", "REDIRECT", "nfnetlink_queue", "tun", "ip-rule"]
+        self.assertEqual(self.missing(), everything + ["ip6-rule"])
+        # Without IPv6 in the kernel its policy rules are not needed.
+        (self.proc / "net/if_inet6").unlink()
+        self.assertEqual(self.missing(), everything)
+
+
+if __name__ == "__main__":
+    main()
