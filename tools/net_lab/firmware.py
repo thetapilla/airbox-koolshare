@@ -8,6 +8,7 @@ programs need an emulator, and that does not pass every call on to the kernel, s
 iptables and ip are this machine's. nvram is a few files.
 """
 import base64
+import contextlib
 import http.client
 import http.server
 import json
@@ -132,12 +133,24 @@ def poll():
     return api("poll", "0:0", "1")
 
 
-def job(*params, timeout=90):
+def job(*params, timeout=90, meanwhile=lambda: None):
     """Start an action that takes longer, and return how it ended."""
     answer = api(*params)
     if not answer.get("task"):
         raise RuntimeError(f"{params}: {answer}")
+    meanwhile()
     return until(lambda: (task := api("poll", "0:0", "0")["task"])["id"] == answer["task"] and task["state"] != "running" and task, f"the end of {params}", timeout)
+
+
+def by_its_path():
+    """install.sh and uninstall.sh find what the page has started by the path of the script."""
+    def scripts():
+        found = []
+        for path in Path("/proc").glob("[0-9]*/cmdline"):
+            with contextlib.suppress(OSError):
+                found.append(path.read_bytes().replace(b"\0", b" ").decode(errors="replace"))
+        return [line for line in found if "airbox_api" in line]
+    expect("the web server starts a script by its path", [line for line in until(scripts, "the script of an action") if "/koolshare/scripts/airbox_api " not in line], [])
 
 
 def send(text):
@@ -211,7 +224,7 @@ def scenario(model):
     expect("another one is chosen", (job("use", wire("home.json"))["state"], poll()["active"]), ("ok", "home.json"))
     expect("the config in use stays", api("remove", wire("home.json")), {"ok": False, "error": "in_use"})
     expect("a config is deleted", (api("remove", wire("大 $(x) '配置'.jsonc")), len(poll()["configs"])), ({"ok": True}, 3))
-    expect("switched on", (job("on")["state"], poll()["phase"], poll()["enabled"]), ("ok", "running", True))
+    expect("switched on", (job("on", meanwhile=by_its_path)["state"], poll()["phase"], poll()["enabled"]), ("ok", "running", True))
     lab.works("on")
     expect("the firmware's timer has the check of every minute", "airbox_service watch #airbox#" in run("cru l"), True)
     expect("switched to another config", (job("use", wire("旅行.json"))["state"], poll()["active"]), ("ok", "旅行.json"))
