@@ -698,14 +698,15 @@ async function replaceCore(force) {
   offer(`<p><b>正在准备 ${name}…</b></p>`); choices.forEach(x => { x.disabled = true; });
   try {
     const task = await operate('core_update', channel, edition, core, ...(force ? ['force'] : [])), words = task.message ? `<code>${esc(task.message)}</code>` : '';
-    // A newer core may have taken the place of the one that was offered.
+    // A newer core may have taken the place of the one that was offered. The user decides about the one that was fetched.
+    if (task.core) adopt(task.core);
     if (task.state === 'ok') {
       await poll_full();
-      offer(`<p><b>已换成 ${S.lost ? name : `${S.core.id} ${S.core.edition}`}${!S.lost && S.enabled && S.phase === 'gaveup' ? '，但核心没有启动，原因见页面顶部' : ''}。</b></p>`);
+      offer(`<p><b>已换成 ${S.lost ? offered.name : `${S.core.id} ${S.core.edition}`}${!S.lost && S.enabled && S.phase === 'gaveup' ? '，但核心没有启动，原因见页面顶部' : ''}。</b></p>`);
     }
     // The list offers another core by now, and an older one than the one in use: the user decides anew.
     else if (task.error === 'changed') again = true;
-    else if (task.error === 'rejected') offer(`<p><b>新核心不接受现在的配置</b>${words}更换后代理会停下，改好配置才能恢复。</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore(true);
+    else if (task.error === 'rejected') offer(`<p><b>新核心${offered.core === core ? '' : ` ${offered.name} `}不接受现在的配置</b>${words}更换后代理会停下，改好配置才能恢复。</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore(true);
     else if (task.error === 'start_failed') offer(`<p><b>新核心启动失败，已换回原来的核心</b>${words}</p>`);
     else if (task.error === 'lost') offer(`<p><b>没能换好核心。</b>${refused(task)}</p>`);
     else offer(`<p><b>没有更换核心。</b>${refused(task)}</p>`);
@@ -713,9 +714,12 @@ async function replaceCore(force) {
   choices.forEach(x => { x.disabled = false; }); rows(); head();
   if (again) await lookForCore();
 }
+// The core that the router fetches instead of the one that was offered.
+const adopt = id => { if (id !== offered.core) offered = { ...offered, core: id, name: `${id} ${offered.edition}` }; };
 // The progress of a replacement, with every poll.
 function step() {
   const t = S.task; if (t.kind !== 'core_update' || !offered) return;
+  if (t.core) adopt(t.core);
   if (t.stage === 'download') offer(`<p><b>正在下载 ${offered.name}</b>，${mib(t.done || 0)} / ${mib(t.size)} MiB<progress max="${t.size}" value="${t.done || 0}"></progress></p>`);
   if (t.stage === 'check') offer('<p>正在核对和检查新核心…</p>');
   if (t.stage === 'switch') offer(`<p>正在换成 ${offered.name}…</p>`);

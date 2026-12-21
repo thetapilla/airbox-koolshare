@@ -114,8 +114,9 @@ ab_index_pick() {
     fi
 }
 
-# Tells the page which step is under way: download, check or switch.
-ab_stage() { [ "$AB_TASK" = 0 ] || ab_task core_update running "" "" "\"stage\":\"$1\",\"size\":${2:-0}"; }
+# Tells the page which step is under way: download, check or switch, and for
+# which core.
+ab_stage() { [ "$AB_TASK" = 0 ] || ab_task core_update running "" "" "\"stage\":\"$1\",\"size\":${2:-0}${AB_OFFER:+,\"core\":\"$AB_OFFER\"}"; }
 
 ab_core_intact() {
     [ -f "$1" ] && [ "$(wc -c <"$1")" = "$2" ] && [ "$(openssl dgst -sha256 -r "$1" | cut -c 1-64)" = "$3" ]
@@ -231,8 +232,9 @@ ab_core_left() {
 # Replaces the core by the one that CHANNEL offers in EDITION. CORE is the one
 # that the user was shown. When the list offers another one by now, that one is
 # taken instead, unless it is older than the installed one: the page asks again
-# then. With "force" as the fourth argument it is taken also when it objects to
-# the config in use, but only the core that the user was shown. The old core
+# then. AB_OFFER names the one that is taken, for the page. With "force" as the
+# fourth argument it is taken also when it objects to the config in use, but
+# only the core that the user was shown. The old core
 # comes back when the new one does not start, if it worked or was about to. The
 # caller does not hold the lock: a download may take long, and what looks after
 # the running core must not wait for it. The page has nothing else to do
@@ -253,6 +255,7 @@ ab_update() {
             [ "$relation" != older ] || { echo changed; return 1; }
             set -- "$1" "$2" "$id"
         fi
+        AB_OFFER=$id
         ab_core_room "$size" "$2" || return 1
         text=$(ab_core_get "core-v$id/airbox-core_${id}_$2_$(echo "$offer" | cut -d ' ' -f 3)" "$size" "$hash" "$end") && break
         # A newer core may have taken its place since the list was read.

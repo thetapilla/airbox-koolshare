@@ -274,6 +274,18 @@ class UpdateTests(CoreSource):
         self.assertEqual(self.update("release", "lite"), "")
         self.assertEqual((self.current(), self.phase(), self.reason()[1]), (f"{STABLE} lite arm64", "gaveup", "start service: port taken"))
 
+    def test_a_core_that_had_failed_does_not_come_back(self):
+        # It waits for another try: going back would bring back a core that does not run either.
+        self.config("home.json", fail="start service: port taken")
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.fetch()
+        self.service("start")
+        self.reach("gaveup")
+        self.sh("ab_phase_set retrying")
+        self.assertEqual(self.update("release", "lite"), "")
+        self.assertEqual((self.current(), self.phase(), self.reason()[1]), (f"{STABLE} lite arm64", "gaveup", "start service: port taken"))
+
     def test_a_file_that_is_no_core_for_this_router(self):
         for what, data in {"does not run": b"\x7fELF not really", "another version": self.program(BETA, "lite", "arm64") + b"#"}.items():
             with self.subTest(what):

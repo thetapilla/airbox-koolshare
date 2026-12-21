@@ -383,8 +383,9 @@ class ApiTests(CoreSource):
         self.lose("nat")
         self.service("watch")
         self.assertEqual((self.core_calls("SIGHUP"), set(network.jumps(self.load("net")).values())), (1, {1}))
-        # For the page it is still the action under way.
-        self.assertEqual(self.poll()["task"]["stage"], "download")
+        # For the page it is still the action under way, about this core.
+        task = self.poll()["task"]
+        self.assertEqual((task["stage"], task.get("core")), ("download", STABLE))
         self.assertEqual(self.call("restart"), {"ok": False, "error": "busy"})
         self.source.held.set()
         task = self.until(lambda: (task := self.poll()["task"])["state"] != "running" and task, "the update")
@@ -422,6 +423,19 @@ class ApiTests(CoreSource):
         for params in (("core_check", "nightly", "lite"), ("core_update", "beta", "huge", STABLE), ("core_update", "beta"), ("core_update", "beta", "lite"),
                        ("core_update", "beta", "lite", "1.15.0;id"), ("core_update", "beta", "lite", STABLE, "now")):
             self.assertEqual(self.call(*params), {"ok": False, "error": "bad_request"}, params)
+
+    def test_the_answer_names_the_core_that_objects(self):
+        # The list offers another core by now, which objects as well. The page asks the user about that one.
+        self.offer(STABLE, rejects=True)
+        self.publish(release=STABLE)
+        self.task("core_check", "release", "lite")
+        self.source.files, self.offers = {}, {}
+        self.offer("1.15.1-r1", rejects=True)
+        self.publish(release="1.15.1-r1")
+        task = self.task("core_update", "release", "lite", STABLE, "force")
+        self.assertEqual((task["state"], task["error"], task.get("core")), ("failed", "rejected", "1.15.1-r1"))
+        task = self.task("core_update", "release", "lite", "1.15.1-r1", "force")
+        self.assertEqual((task["state"], self.current()), ("ok", "1.15.1-r1 lite arm64"))
 
     def test_progress_of_a_download(self):
         # Any process of that name will do as the one that downloads.

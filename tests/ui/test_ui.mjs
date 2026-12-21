@@ -455,6 +455,17 @@ const tests = {
     ok('is offered again', await shows('可以换成 1.14.8-r1 lite，比现在用的'), await offer());
     same('after another look', actions(), ['core_check', 'core_update', 'core_check']);
     router.update = null;
+    // The list offers a newer core by now, which objects as well: the user is asked about that one.
+    router.offers = { release: '1.15.1-r1' }; router.requests.length = 0;
+    await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换'));
+    router.offers = { release: '1.15.2-r1' }; router.update = { error: 'rejected', message: 'decode config at home.json: outbounds[0].new: unknown field' };
+    await click(button('#ab-offer', '下载并更换'));
+    ok('the one that objects is named', await shows('新核心 1.15.2-r1 lite 不接受现在的配置 decode config at home.json: outbounds[0].new: unknown field 更换后代理会停下，改好配置才能恢复。'), await offer());
+    await click(button('#ab-offer', '仍然更换'));
+    ok('and it is the one replaced', await shows('已换成 1.15.2-r1 lite。'), await offer());
+    same('the confirmation names it', router.requests.filter(x => x.params[0] === 'core_update').map(x => x.params.slice(1)),
+      [['release', 'lite', '1.15.1-r1'], ['release', 'lite', '1.15.2-r1', 'force']]);
+    router.update = null; router.core = { ...router.core, id: '1.15.0-r1' }; router.run();
     // A core that does not start
     router.configs.set(router.active, { ...router.configs.get(router.active), text: EXAMPLE + '// fail: start service: port taken\n' }); router.offers = { release: '1.15.1-r1' };
     await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换')); await click(button('#ab-offer', '下载并更换'));

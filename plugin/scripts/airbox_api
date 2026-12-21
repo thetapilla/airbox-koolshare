@@ -199,11 +199,14 @@ ab_core_check() {
     fi
 }
 
+# The answer names the core that was fetched: the list may offer another one by
+# now than the user was shown, and the user decides about that one.
 ab_core_update() {
     local error more
+    AB_OFFER=
     if ab_run ab_update "$@"; then ab_end_with ok ""; return; fi
     error=${AB_WORDS%%[!a-z_]*} more=${AB_WORDS#"$error"}
-    ab_end_with failed "${more#?}" "\"error\":\"$error\""
+    ab_end_with failed "${more#?}" "\"error\":\"$error\"${AB_OFFER:+,\"core\":\"$AB_OFFER\"}"
 }
 
 ab_offer_args() {

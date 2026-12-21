@@ -80,8 +80,10 @@ export class Router {
   async replace(channel, edition, core, force) {
     const offer = this.offers[channel], size = edition === 'full' ? 14600000 : 9363456;
     this.shown = core;
-    for (let k = 0; k <= 4; k++) { this.task = { ...this.task, stage: 'download', size, done: size * k / 4 }; await sleep(this.pause); }
-    if (this.update && !(this.update.error === 'rejected' && force)) return { state: 'failed', ...this.update };
+    // As on the router: the core that the list offers by now is the one that is fetched, and the confirmation is only for the one that was shown.
+    if (offer !== core) force = undefined;
+    for (let k = 0; k <= 4; k++) { this.task = { ...this.task, stage: 'download', size, done: size * k / 4, core: offer }; await sleep(this.pause); }
+    if (this.update && !(this.update.error === 'rejected' && force)) return { state: 'failed', core: offer, ...this.update };
     this.task = { ...this.task, stage: 'switch' }; await sleep(this.pause);
     this.core = { id: offer, edition, arch: 'arm64', size };
     if (this.enabled) { await this.halt(); await this.boot(); }
