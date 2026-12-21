@@ -467,6 +467,8 @@ def ipv6():
         return tcp(DIRECT6, port=8000), flow(DIRECT6, 5, port=8000), tcp(REFUSED6, port=8000), flow(REFUSED6, port=8000), sh(f"curl -s -g --max-time 3 --interface {REFUSED6} http://[{LAN6}]:5000/", "wan", check=False)
     outside = f"peer={REFUSED6}"
     until(lambda: ways() == ("direct", (5, "direct"), "direct", (1, "direct"), outside), "IPv6 without the core")
+    # The modprobe of the lab loads nothing. The kernel loads what the core will need when a rule asks for it.
+    sh(f"{v6} -t mangle -N load; {v6} -t mangle -A load -p tcp -j TPROXY --on-port 1; {v6} -t mangle -F load; {v6} -t mangle -X load")
     before = state()
     value = json.loads(config(install=False))
     value["inbounds"][0]["address"].append("fdfe:dcba:9876::1/126")
