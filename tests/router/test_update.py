@@ -37,6 +37,22 @@ class UpdateTests(CoreSource):
         self.assertEqual(self.fetch(), (0, ""))
         self.assertTrue(self.pick("beta", "full").startswith("different 1.15.0-beta.4-r1 full arm64"))
 
+    def test_update_rechecks_the_index_with_the_current_key(self):
+        self.offer(BETA)
+        self.publish(release=BETA)
+        self.assertEqual(self.fetch(), (0, ""))
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", self.key], check=True)
+        self.trust()
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.source.asked.clear()
+        self.assertEqual(self.update("release", "lite"), "")
+        self.assertEqual([path for path in self.source.asked if path.endswith("index.txt")], ["/github/core-feed/index.txt"])
+        self.assertEqual(self.current(), f"{STABLE} lite arm64")
+        self.source.asked.clear()
+        self.assertEqual(self.update("release", "lite"), "")
+        self.assertEqual(self.source.asked, [])
+
     def test_pick(self):
         for name in (STABLE, "1.15.1-rc.1-r1", "1.16.0-beta.2-r1", "1.16.0-alpha.9-r1"):
             self.offer(name)
@@ -263,6 +279,70 @@ class UpdateTests(CoreSource):
         self.assertEqual(self.update("release", "lite", "force", code=1), "start_failed\nstart service: this core is broken")
         self.assertEqual((self.current(), self.phase()), (f"{BETA} lite arm64", "running"))
 
+    def fail_rename_once(self, source, target):
+        move = self.bin / "mv"
+        move.write_text(f"""#!/opt/busybox/ash
+if [ "$2" = "$DATA/core/{source}" ] && [ "$3" = "$DATA/core/{target}" ] && [ ! -f "$AIRBOX_FAKES/failed" ]; then
+    : >"$AIRBOX_FAKES/failed"
+    exit 1
+fi
+exec /opt/busybox/mv "$@"
+""")
+        move.chmod(0o755)
+
+    def test_a_failed_rollback_is_retried_before_the_next_update(self):
+        self.storage(20000)
+        self.offer(STABLE, fails=True)
+        self.publish(release=STABLE)
+        self.running()
+        folder = self.installed.parent
+        old, line = self.installed.read_bytes(), (folder / "info").read_text()
+        self.fail_rename_once("sing-box.old", "sing-box")
+        self.assertEqual(self.update("release", "lite", code=1), "lost")
+        self.assertEqual((folder / "sing-box.old").read_bytes(), old)
+        self.assertEqual((folder / "info.old").read_text(), line)
+        self.assertEqual(self.update("beta", "lite", code=1), "none")
+        self.assertEqual((self.installed.read_bytes(), (folder / "info").read_text()), (old, line))
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_an_interrupted_trial_brings_the_old_core_back(self):
+        self.offer(BETA)
+        self.publish(beta=BETA)
+        self.fetch()
+        folder = self.installed.parent
+        for kept in (folder / "sing-box.old", self.run_dir / "core.old"):
+            with self.subTest(kept):
+                self.have(BETA, "lite", "arm64")
+                self.installed.replace(kept)
+                (folder / "info").replace(folder / "info.old")
+                self.have(STABLE, "lite", "arm64")
+                self.assertEqual(self.update("beta", "lite", "", BETA), "")
+                self.assertEqual(self.current(), f"{BETA} lite arm64")
+                self.assertFalse(kept.exists())
+
+    def test_a_failed_exchange_keeps_the_note_if_rollback_fails(self):
+        self.store("dbus", {"airbox_enable": "0"})
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        folder = self.installed.parent
+        line = (folder / "info").read_text()
+        stub = 'mv() { case $2 in */info.new|*/sing-box.old) return 1;; esac; /opt/busybox/mv "$@"; }; '
+        result = self.run_sh(stub + f"ab_update release lite {STABLE}")
+        self.assertEqual((result.returncode, result.stdout), (1, "lost\n"))
+        self.assertEqual((folder / "info.old").read_text(), line)
+        self.assertEqual(self.update("beta", "lite", code=1), "none")
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_a_core_that_cannot_be_moved_into_place_is_removed(self):
+        self.store("dbus", {"airbox_enable": "0"})
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        old = self.installed.read_bytes()
+        self.fail_rename_once("sing-box.new", "sing-box")
+        self.assertEqual(self.update("release", "lite", code=1), "no_space 0")
+        self.assertEqual(self.installed.read_bytes(), old)
+        self.assertFalse((self.installed.parent / "sing-box.new").exists())
+
     def test_a_core_that_did_not_run_does_not_come_back(self):
         # The config is what fails, with any core.
         self.config("home.json", fail="start service: port taken")
@@ -467,6 +547,7 @@ class UpdateTests(CoreSource):
         result = self.run_sh(stubs + f"ab_update release lite {STABLE}")
         self.assertEqual((result.returncode, result.stdout.splitlines()[:1]), (1, ["lost"]))
         self.assertTrue((self.run_dir / "core.old").exists())
+        self.assertTrue((self.installed.parent / "info.old").exists())
         self.assertNotIn("已换回原来的核心", (self.run_dir / "log").read_text())
         # Once it can be written, it is back before anything else happens.
         self.source.files = {}
@@ -492,6 +573,19 @@ class UpdateTests(CoreSource):
         (self.installed.parent / "info.new").write_text(self.line(STABLE, "lite", "arm64", data) + "\n")
         self.sh("ab_core_left")
         self.assertEqual(self.current(), f"{STABLE} lite arm64")
+
+    def test_a_matching_note_that_cannot_be_moved_stops_the_update(self):
+        self.offer(BETA)
+        self.publish(beta=BETA)
+        folder = self.installed.parent
+        old = (folder / "info").read_text()
+        data = self.program(STABLE, "lite", "arm64")
+        self.installed.write_bytes(data)
+        new = self.line(STABLE, "lite", "arm64", data) + "\n"
+        (folder / "info.new").write_text(new)
+        self.fail_rename_once("info.new", "info")
+        self.assertEqual(self.update("beta", "lite", code=1), "lost")
+        self.assertEqual(((folder / "info.new").read_text(), (folder / "info").read_text()), (new, old))
 
     def test_what_an_update_left_waits_for_the_lock(self):
         # An installation, which decides about the core, holds it meanwhile.

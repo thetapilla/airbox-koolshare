@@ -183,7 +183,7 @@ ab_core_write() {
 ab_core_place() {
     { printf '%s\n' "$2" >"$DATA/core/info.new"; } 2>/dev/null && ab_flush "$DATA/core/info.new" &&
         mv -f "$1" "$DATA/core/sing-box" && mv -f "$DATA/core/info.new" "$DATA/core/info" && return 0
-    rm -f "$DATA/core/info.new"
+    rm -f "$1" "$DATA/core/info.new"
     return 1
 }
 
@@ -227,21 +227,37 @@ ab_core_back() {
         "$DATA"/*) mv -f "$AB_KEEP" "$DATA/core/sing-box" || return 1;;
         *)
             rm -f "$DATA/core/sing-box"
-            ab_core_write "$AB_KEEP" && mv -f "$DATA/core/sing-box.new" "$DATA/core/sing-box" || { ab_core_note_back "$1"; return 1; }
+            # The note at info.old tells ab_core_left to try again.
+            ab_core_write "$AB_KEEP" && mv -f "$DATA/core/sing-box.new" "$DATA/core/sing-box" || {
+                [ -f "$DATA/core/info.old" ] || ab_core_note_back "$1"
+                return 1
+            }
             rm -f "$AB_KEEP";;
     esac
     ab_core_note_back "$1"
 }
 
-# Clears up after an update that was cut off. The caller holds the lock. After a
-# power cut between a core and its note, the note that fits the core counts.
-# When no core is in place, the old one goes back first.
+# Clears up after an update that was cut off, and fails when that cannot be
+# done: what is needed for it stays. The caller holds the lock. After a power
+# cut between a core and its note, the note that fits the core counts. A note
+# at info.old means that the exchange did not come to its end, or that the new
+# core did not start and the old one could not be put back: the old one goes
+# back. When no core is in place, the old one goes back too.
 ab_core_left() {
     local core=$DATA/core/sing-box info=$DATA/core/info note sha
     if [ -f "$core" ] && { [ -f "$info.new" ] || [ -f "$info.old" ]; }; then
         sha=$(openssl dgst -sha256 -r "$core" | cut -c 1-64)
         for note in "$info.new" "$info.old"; do
-            [ -f "$note" ] && [ "$(cut -d ' ' -f 6 "$note" 2>/dev/null)" = "$sha" ] && mv -f "$note" "$info" && break
+            [ -f "$note" ] && [ "$(cut -d ' ' -f 6 "$note" 2>/dev/null)" = "$sha" ] || continue
+            mv -f "$note" "$info" || return 1
+            break
+        done
+    fi
+    if [ -f "$info.old" ]; then
+        for AB_KEEP in "$core.old" "$RUN/core.old"; do
+            [ -f "$AB_KEEP" ] || continue
+            ab_core_back "$(cat "$info.old")" || return 1
+            break
         done
     fi
     for AB_KEEP in "$core.old" "$RUN/core.old"; do
@@ -267,14 +283,15 @@ ab_update() {
     local offer relation id size hash info text refreshed= code end held=$AB_LOCKED
     # An installation decides about the core as well.
     ab_lock_wait 90 || { echo busy; return 1; }
-    ab_core_left
+    ab_core_left || { [ "$held" = 1 ] || ab_unlock; echo lost; return 1; }
     ab_core_info
     [ "$held" = 1 ] || ab_unlock
     # Another page has replaced the core since this one looked: the user decides anew.
     [ -z "${5:-}" ] || [ "$5" = "${AB_ID:--}" ] || { echo changed; return 1; }
     ab_uptime
     end=$((AB_UPTIME + 900))
-    [ -f "$RUN/index" ] || ab_index_fetch "$end" || return 1
+    # A plugin with another key may have come since the list was fetched.
+    ab_index_good "$RUN/index" || ab_index_fetch "$end" || return 1
     while :; do
         offer=$(ab_index_pick "$1" "$2")
         relation=${offer%% *} offer=${offer#* }
@@ -325,8 +342,9 @@ ab_core_try() {
     old=$(cat "$DATA/core/info" 2>/dev/null)
     if ! ab_core_exchange "$3"; then
         ab_core_back "$old" && text="no_space 0" || text=lost
-        # The note about the old core is in its place again, or never left it.
-        rm -f "$DATA/core/info.old"
+        # The note about the old core is in its place again, or never left it. When the
+        # old core could not be put back, it tells ab_core_left to try again.
+        [ "$text" = lost ] || rm -f "$DATA/core/info.old"
         [ "$enabled" = 0 ] || ab_start
         echo "$text"
         return 1
