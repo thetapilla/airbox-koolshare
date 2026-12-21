@@ -90,6 +90,7 @@ class Router(unittest.TestCase):
         (net / "netfilter").mkdir(parents=True)
         (net / "ip_tables_matches").write_text("addrtype\nconntrack\nconnmark\nmark\ntcp\nudp\n")
         (net / "ip_tables_targets").write_text("NFQUEUE\nCONNMARK\nMARK\nREDIRECT\nREJECT\n")
+        (net / "ip6_tables_targets").write_text("NFQUEUE\nCONNMARK\nMARK\nREJECT\nTPROXY\n")
         (net / "netfilter/nfnetlink_queue").write_text("")
         (net / "if_inet6").write_text("")
 

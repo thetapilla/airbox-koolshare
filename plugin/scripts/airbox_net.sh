@@ -539,6 +539,19 @@ ab_kernel_lacks() {
     [ ! -e "$PROC/net/if_inet6" ] || [ -n "$(ip -6 rule 2>/dev/null)" ] || echo ip6-rule
 }
 
+# Prints what a tun with IPv6 addresses needs beyond the rest and the kernel does
+# not have: the core takes the devices' IPv6 connections over with it, and the
+# firmware does not load its module by itself. The plan tells about the tun.
+ab_kernel_ipv6() {
+    local tries
+    grep -q '^queue ' "$RUN/plan" && grep -qx 'family 6' "$RUN/plan" || return 0
+    for tries in 1 2; do
+        grep -qx TPROXY "$PROC/net/ip6_tables_targets" 2>/dev/null && return 0
+        [ "$tries" = 2 ] || modprobe xt_TPROXY 2>/dev/null
+    done
+    echo TPROXY
+}
+
 # Loads the kernel modules that the core needs and prints what is still
 # missing, one name per line.
 ab_kernel_missing() {

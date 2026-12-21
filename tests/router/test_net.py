@@ -727,6 +727,23 @@ class NetTests(Router):
         (self.proc / "net/if_inet6").unlink()
         self.assertEqual(self.missing(), everything)
 
+    def test_a_tun_with_ipv6_addresses_needs_one_more_feature(self):
+        # The core takes the devices' IPv6 connections over with TPROXY. No firmware loads its module by itself.
+        targets, both = self.proc / "net/ip6_tables_targets", "queue 100\nrules 9000\nfamily 4\nfamily 6\n"
+        targets.write_text("NFQUEUE\nMARK\n")
+
+        def lacks(plan):
+            (self.run_dir / "plan").write_text(plan)
+            return self.sh("ab_kernel_ipv6")
+        self.sh("ab_init")
+        # Not without IPv6 addresses, nor when nothing is redirected.
+        self.assertEqual([lacks("queue 100\nrules 9000\nfamily 4\n"), lacks("rules 9000\nfamily 4\nfamily 6\n")], ["", ""])
+        self.assertEqual(self.calls("modprobe"), [])
+        self.assertEqual(lacks(both), "TPROXY\n")
+        self.assertEqual(self.calls("modprobe"), [["xt_TPROXY"]])
+        (self.bin / "modprobe").write_text(f'#!/opt/busybox/ash\n[ "$1" != xt_TPROXY ] || echo TPROXY >>{targets}\n')
+        self.assertEqual((lacks(both), targets.read_text()), ("", "NFQUEUE\nMARK\nTPROXY\n"))
+
 
 if __name__ == "__main__":
     main()

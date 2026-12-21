@@ -244,6 +244,7 @@ ab_prepare() {
     [ -z "$AB_REASON" ] || return 1
     mkdir -p "$DATA/work"
     ab_net_plan || { AB_TEXT="读不出配置里的网络设置"; return 1; }
+    [ -z "$(ab_kernel_ipv6)" ] || { AB_REASON=kernel AB_TEXT="TPROXY，tun 有 IPv6 地址时要用到它"; return 1; }
     ab_wrapper
     ab_net_save || { AB_TEXT="读不到路由器现在的网络设置"; return 1; }
 }
