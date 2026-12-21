@@ -28,8 +28,9 @@ ab_poll() {
     done
     ab_phase
     ab_uptime
-    # Rules of the core that could not be taken away
-    case $AB_PHASE in stopped|gaveup) [ ! -f "$RUN/net" ] || left=true;; esac
+    # Rules of the core that could not be taken away. While a core starts, the
+    # notes about the start are there anyway.
+    case $AB_PHASE in stopped|gaveup|retrying|waiting) [ ! -f "$RUN/net" ] || left=true;; esac
     if [ "$AB_PHASE" = running ] && ab_core; then
         while read -r item value _; do [ "$item" != VmRSS: ] || { memory=$value; break; }; done <"/proc/$AB_PID/status"
     fi
@@ -132,8 +133,8 @@ ab_end_with() {
     local words=${2#*"$AB_ABOUT"} row column extra=${3:-}
     case $words in *"row "[1-9]*", column "[1-9]*)
         column=${words##*, column } row=${words%, column *}
-        row=${row##*row } column=${column%%[!0-9]*}
-        case $row,$column in [1-9]*,[1-9]*) case $row in *[!0-9]*) ;; *) extra="${extra:+$extra,}\"row\":$row,\"column\":$column";; esac;; esac;;
+        row=${row##*row }
+        case $row,$column in [1-9]*,[1-9]*) case $row$column in *[!0-9]*) ;; *) extra="${extra:+$extra,}\"row\":$row,\"column\":$column";; esac;; esac;;
     esac
     ab_task "$AB_KIND" "$1" "$2" "$AB_ABOUT" "$extra"
     # The number of this process goes to another one some day.
@@ -213,13 +214,19 @@ ab_save_and_tell() {
     fi
 }
 
+# Compares what CHANNEL offers in EDITION with the installed core, after what an
+# update that was cut off left has been cleared up. The answer names that core.
 ab_core_check() {
-    local error
+    local error extra
     error=$(ab_index_fetch) || { ab_end_with failed "" "\"error\":\"$error\""; return; }
+    ab_lock_wait 90 || { ab_end_with failed "" '"error":"busy"'; return; }
+    ab_core_left || { ab_unlock; ab_end_with failed "" '"error":"lost"'; return; }
+    ab_core_info
     set -- $(ab_index_pick "$1" "$2")
-    if [ "$1" = none ]; then ab_end_with ok "" '"relation":"none"'
-    else ab_end_with ok "" "\"relation\":\"$1\",\"core\":\"$2\",\"edition\":\"$3\",\"arch\":\"$4\",\"size\":$5"
-    fi
+    ab_unlock
+    extra="\"relation\":\"$1\",\"installed\":$(ab_quote "${AB_ID:--}")"
+    [ "$1" = none ] || extra="$extra,\"core\":\"$2\",\"edition\":\"$3\",\"arch\":\"$4\",\"size\":$5"
+    ab_end_with ok "" "$extra"
 }
 
 # The answer names the core that was fetched: the list may offer another one by

@@ -128,7 +128,7 @@ async function operate(...params) {
 
 function parse(src) {
   let i = 0; const n = src.length;
-  const fail = (msg, at = i) => { const before = src.slice(0, at); throw { msg, row: before.split('\n').length, col: at - before.lastIndexOf('\n') }; };
+  const fail = (msg, at = i) => { throw { msg, at }; };
   const here = () => i >= n ? fail('unexpected end of JSON input', n - 1) : `'${src[i]}'`;
   const skip = () => { for (;;) {
     if (i < n && /\s/.test(src[i])) i++;
@@ -138,21 +138,26 @@ function parse(src) {
   const string = () => { const start = i++;
     while (src[i] !== '"') { if (i >= n) fail('unexpected end of JSON input', n - 1); if (src[i] === '\n') fail("invalid character '\\n' in string literal"); i += src[i] === '\\' ? 2 : 1; }
     i++;
-    try { return JSON.parse(src.slice(start, i)); } catch { fail('invalid string literal', start); } };
+    try { return JSON.parse(src.slice(start, i)); } catch (error) { if (error instanceof RangeError) throw error; fail('invalid string literal', start); } };
   const items = (end, one, after) => { i++; skip(); if (src[i] === end) { i++; return; }
     for (;;) { skip(); one(); skip(); if (src[i] === ',') { i++; skip(); if (src[i] !== end) continue; } if (src[i] === end) { i++; return; } fail(`invalid character ${here()} after ${after}`); } };
-  const value = () => { skip(); const c = src[i];
+  // As deep as the core's decoder goes. A browser's stack may end before, and that counts the same.
+  const value = (depth = 0) => { skip(); const c = src[i];
+    if (depth >= 10000 && (c === '{' || c === '[')) fail('exceeded max depth');
     if (c === '{') { const found = {};
       items('}', () => { if (src[i] !== '"') fail(`invalid character ${here()} looking for beginning of object key string`);
-        const key = string(); skip(); if (src[i] !== ':') fail(`invalid character ${here()} after object key`); i++; found[key] = value(); }, 'object key:value pair');
+        const key = string(); skip(); if (src[i] !== ':') fail(`invalid character ${here()} after object key`); i++; found[key] = value(depth + 1); }, 'object key:value pair');
       return found; }
-    if (c === '[') { const found = []; items(']', () => found.push(value()), 'array element'); return found; }
+    if (c === '[') { const found = []; items(']', () => found.push(value(depth + 1)), 'array element'); return found; }
     if (c === '"') return string();
     const m = /^(true|false|null|-?\d+(\.\d+)?([eE][+-]?\d+)?)/.exec(src.slice(i, i + 40));
     if (!m) fail(`invalid character ${here()} looking for beginning of value`);
     i += m[0].length; return JSON.parse(m[0]); };
   try { const found = value(); skip(); if (i < n) fail(`invalid character ${here()} after top-level value`); return { value: found, error: null }; }
-  catch (error) { if (error && error.msg) return { value: null, error }; throw error; }
+  catch (error) {
+    const at = error.at ?? i, before = src.slice(0, at), msg = error.msg || (error instanceof RangeError ? 'exceeded max depth' : error.message);
+    return { value: null, error: { msg, row: before.split('\n').length, col: at - before.lastIndexOf('\n') } };
+  }
 }
 
 // What works, but differently from what most people expect. Nothing is blocked or changed because of it.
@@ -247,8 +252,11 @@ function take(answer, whole) {
     core();
     S.ready = true;
   }
-  if (busy()) step(); else {
-    for (const [id, done] of open_tasks) { open_tasks.delete(id); done(answer.task && answer.task.id === id ? answer.task : { state: 'lost' }); full = true; }
+  if (busy()) step();
+  // The router keeps the latest action only: once another one is there, the result of this page's is gone.
+  for (const [id, done] of open_tasks) {
+    if (busy() && S.task.id === id) continue;
+    open_tasks.delete(id); done(S.task?.id === id ? S.task : { state: 'lost' }); full = true;
   }
   if (whole || phase !== S.phase || worked !== busy()) rows();
 }
@@ -260,9 +268,9 @@ function reconcile(configs) {
     const c = known.get(name) || cfg(name);
     known.delete(name);
     if ((c.size !== size || c.time !== time) && c.size !== null && c.fresh !== size) {
-      // A draft that is back to the saved text is no change. A reading that has not come back yet is from before, and so
-      // is what a check of the old text found.
-      if (!dirty(c)) c.draft = null;
+      // A draft that is back to the saved text is no change, unless it was changed back while the page saves another text. A
+      // reading that has not come back yet is from before, and so is what a check of the old text found.
+      if (!c.storing && !dirty(c)) c.draft = null;
       c.saved = c.loading = c.err = null; c.bad = 0;
       if (c.ed && !c.ed.hidden && !dirty(c)) load(c);
     }
@@ -287,7 +295,8 @@ function load(c) {
     c.loading = null;
     if (text === null) return;
     c.saved = text;
-    if (c.ed && c.draft === null) { const t = c.ed.querySelector('textarea'); if (t.value !== text) t.value = text; t.readOnly = false; show(c); foot(c); }
+    // What was said about another text is gone with it.
+    if (c.ed && c.draft === null) { const t = c.ed.querySelector('textarea'); if (t.value !== text) { t.value = text; c.bad = 0; say(c); } t.readOnly = false; show(c); foot(c); }
     sync(c);
   });
   return mine;
@@ -304,7 +313,8 @@ function head() {
     : { starting: '正在启动', stopping: '正在停止', retrying: '核心退出，正在重试', waiting: S.reason === 'clock' ? '正在等路由器对好时间' : '正在等网络连通' }[p] || own || '正在启动';
   $('top').dataset.phase = S.ready ? working ? 'busy' : p : 'stopped';
   $('st').textContent = !S.ready ? S.lost ? '' : '正在读取…' : working ? text : { running: '运行中', stopped: '已停止', gaveup: '已停用代理' }[p];
-  $('stx').textContent = S.lost ? S.lost : !S.ready || working ? ''
+  $('stx').textContent = S.lost ? S.lost : !S.ready ? ''
+    : working ? S.left && (p === 'retrying' || p === 'waiting') ? LEFT : ''
     : p === 'running' ? (up < 1 ? '刚刚启动' : `已运行 ${up >= 60 ? Math.floor(up / 60) + ' 小时 ' : ''}${up % 60} 分钟`) + (S.memory ? `，占用内存 ${Math.round(S.memory / 1024)} MiB` : '')
     : S.left ? LEFT
     : p === 'stopped' ? (!c ? '先添加一份配置' : S.enabled ? '开关还开着，重新拨号或重启路由器后会再启动' : '流量按固件原来的方式走') : '网络已恢复成固件默认';
@@ -392,7 +402,7 @@ function sync(c) {
   if (c.slot) put(slot, `<span class="ab-wait">${c.slot}</span>`);
   else if (c.gone) put(slot, '');
   else if (on) put(slot, `<span class="ab-using">${S.phase === 'stopped' || S.phase === 'gaveup' ? '已选用' : '使用中'}</span>`);
-  else { put(slot, `<button class="ab-btn" aria-label="切换到 ${esc(c.name)}">切换</button>`); slot.firstChild.disabled = busy(); slot.firstChild.onclick = () => use(c); }
+  else { put(slot, `<button class="ab-btn" aria-label="切换到 ${esc(c.name)}">切换</button>`); slot.firstChild.disabled = busy() || c.working || !!c.storing; slot.firstChild.onclick = () => use(c); }
 }
 function rows() {
   const ul = $('list');
@@ -403,7 +413,7 @@ function rows() {
 }
 
 async function use(c) {
-  if (busy()) return;
+  if (busy() || c.working || c.storing) return;
   const old = S.active;
   S.list.forEach(x => { x.fail = x.say = ''; });
   // Saving meanwhile waits: two saves of the same config would come back in any order.
@@ -594,7 +604,7 @@ const typed = c => c.ed.querySelector('textarea').value;
 async function look(c) {
   const text = typed(c), e = parse(text).error;
   if (e) { jump(c, e); return; }
-  c.bad = 0; show(c); say(c, '正在检查…'); c.working = true; foot(c);
+  c.bad = 0; show(c); say(c, '正在检查…'); c.working = true; foot(c); sync(c);
   try {
     const task = await operate('check', wire(c.name), await upload(text));
     // The result is about what was sent, and says nothing about a text that has changed since.
@@ -621,7 +631,7 @@ async function keep(c) {
   if (!dirty(c) || busy() || c.working || c.storing) return;
   const on = live(c), text = c.draft, e = parse(text).error;
   if (on && e) { jump(c, e, REFUSED); return; }   // otherwise the next boot would fail
-  c.working = true; c.fail = ''; c.bad = 0; show(c); foot(c); say(c, on ? '正在检查…' : '正在保存…');
+  c.working = true; c.fail = ''; c.bad = 0; show(c); foot(c); sync(c); say(c, on ? '正在检查…' : '正在保存…');
   try {
     const task = await store(c), found = trouble(task);
     // A place in what was sent is none in a text that has changed since.
@@ -679,7 +689,7 @@ const FAILED = {
   offline: () => '下载失败，GitHub 和镜像都连不上，过几分钟再试。', bad_signature: () => '下载的内容没有通过签名校验，没有采用。', busy: () => SAY.busy + '。',
   none: () => '这个通道里已经没有可用的核心。', cannot_run: () => '下载的核心在这台路由器上跑不起来，没有更换。',
   no_space: n => n ? `存储空间不够，还差 ${mib(n * 1024)} MiB。` : SAY.no_space + '。', no_memory: n => `内存不够，还差 ${mib(n * 1024)} MiB。`,
-  lost: () => '原来的核心没能放回去，存储空间可能满了。腾出空间后再点一次更换，它会先回到原处。' };
+  lost: () => '原来的核心没能放回去，存储空间可能满了。腾出空间后再检查一次更新，它会先回到原处。' };
 const refused = task => FAILED[task.error] ? FAILED[task.error](Number(task.message)) : esc(why(task)) + '。';
 async function lookForCore() {
   const b = $('core-check'), edition = $('edition').value, channel = $('channel').value;
@@ -696,7 +706,7 @@ async function lookForCore() {
 function propose(task, channel, edition) {
   const name = `${task.core} ${edition}`, get = `需要下载 ${mib(task.size || 0)} MiB，换好后会重启核心。`;
   // The installed core that the user decides against: another page may replace it meanwhile.
-  offered = { channel, edition, name, size: task.size, core: task.core, seen: S.core?.id || '-' };
+  offered = { channel, edition, name, size: task.size, core: task.core, seen: task.installed || '-' };
   if (task.state !== 'ok') offer(`<p><b>没能检查更新。</b>${refused(task)}</p>`);
   else if (task.relation === 'none') offer(`<p><b>${CHANNELS[channel]} 通道里还没有 1.15 的版本。</b>${channel === 'alpha' ? '' : '可以改选 ' + (channel === 'beta' ? 'alpha' : 'beta 或 alpha') + '。'}</p>`);
   else if (task.relation === 'same') offer('<p><b>已经是最新版本。</b></p>');
@@ -730,9 +740,9 @@ async function replaceCore(force) {
 }
 // The core that the router fetches instead of the one that was offered.
 const adopt = id => { if (id !== offered.core) offered = { ...offered, core: id, name: `${id} ${offered.edition}` }; };
-// The progress of this page's own replacement, with every poll.
+// The progress of this page's own replacement, with every poll, and of no other page's.
 function step() {
-  const t = S.task; if (t.kind !== 'core_update' || !offered || !replacing) return;
+  const t = S.task; if (t.kind !== 'core_update' || !open_tasks.has(t.id) || !offered || !replacing) return;
   if (t.core) adopt(t.core);
   if (t.stage === 'download') offer(`<p><b>正在下载 ${offered.name}</b>，${mib(t.done || 0)} / ${mib(t.size)} MiB<progress max="${t.size}" value="${t.done || 0}"></progress></p>`);
   if (t.stage === 'check') offer('<p>正在核对和检查新核心…</p>');

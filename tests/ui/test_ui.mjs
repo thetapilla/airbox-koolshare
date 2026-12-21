@@ -138,6 +138,21 @@ const tests = {
     same('is selected', await js(`(() => { const t = ${inRow('home.json', 'textarea')}; return t.value.slice(0, t.selectionStart).split('\\n').length; })()`), 3);
     ok('nothing was saved', !router.configs.get('home.json').text.includes('no such field'));
   },
+  async 'a new text from the router clears the check result'() {
+    await open(three); await edit('travel.json');
+    const change = async text => {
+      router.configs.set('travel.json', { text, time: router.stamp() }); await js(`window.dispatchEvent(new Event('focus'))`);
+      ok('the editor has the new text', await until(`${inRow('travel.json', 'textarea')}.value === ${JSON.stringify(text)}`));
+    };
+    await click(inRow('travel.json', '[data-a=check]'));
+    ok('passes', await until(`${message('travel.json')}.textContent === '检查通过'`));
+    await change('{');
+    same('the old result is gone', await text(message('travel.json')), '');
+    await click(inRow('travel.json', '[data-a=check]'));
+    ok('a bad line is marked', await until(inRow('travel.json', '.ab-paint .bad')));
+    await change('{}');
+    same('the error and the mark are gone', [await text(message('travel.json')), await js(`!!${inRow('travel.json', '.ab-paint .bad')}`)], ['', false]);
+  },
   async 'a switch that fails comes back'() {
     await open({ 'home.json': EXAMPLE, 'travel.json': EXAMPLE + '// fail: start service: listen tcp 127.0.0.1:2080: bind: address already in use\n' });
     await click(inRow('travel.json', '.ab-slot button'));
@@ -253,6 +268,35 @@ const tests = {
     same('the switch saved what it found', router.configs.get('travel.json').text, first);
     same('the newer text stays, not saved', [await js(`${inRow('travel.json', 'textarea')}.value`), await js(`!${inRow('travel.json', '[data-a=undo]')}.hidden`)], [second, true]);
     same('and was not sent', actions().filter(x => x === 'save').length, 1);
+  },
+  async 'the switch is disabled while a config is being saved or checked'() {
+    await open(three); await edit('travel.json');
+    const first = EXAMPLE, second = EXAMPLE.replace('"info"', '"debug"'), to = inRow('travel.json', '.ab-slot button');
+    const sent = () => actions().filter(x => x === 'save' || x === 'use');
+    await write('travel.json', first); router.uploads_late = [1500, 0];
+    await click(inRow('travel.json', '[data-a=save]'));
+    same('disabled during the upload', await js(`${to}.disabled`), true);
+    await write('travel.json', second); await click(to); await sleep(300);
+    same('nothing overtakes the upload', sent(), []);
+    ok('the save ends', await until(`${message('travel.json')}.textContent === '已保存'`));
+    same('only the first text was saved', [sent(), router.active, router.configs.get('travel.json').text], [['save'], 'home.json', first]);
+    same('the second is still a draft', [await js(`${inRow('travel.json', 'textarea')}.value`), await js(`${inRow('travel.json', '[data-a=undo]')}.hidden`)], [second, false]);
+    same('enabled after saving', await js(`${to}?.disabled`), false);
+    router.uploads_late = [500]; await click(inRow('travel.json', '[data-a=check]'));
+    same('disabled while the check uploads', await js(`${to}?.disabled`), true);
+    ok('the check ends', await until(`${message('travel.json')}.textContent === '检查通过'`));
+    same('enabled after checking', await js(`${to}?.disabled`), false);
+  },
+  async 'a refresh during a save keeps a draft changed back to the old text'() {
+    await open(three); await edit('travel.json');
+    const was = three['travel.json'], written = Promise.withResolvers(), end = Promise.withResolvers();
+    router.finish = async task => { written.resolve(); await end.promise; return task; };
+    await write('travel.json', '{}'); await click(inRow('travel.json', '[data-a=save]')); await written.promise;
+    await write('travel.json', was); await js(`window.dispatchEvent(new Event('focus'))`);
+    ok('the page sees the new file before the save ends', await until(`${inRow('travel.json', '.ab-sub')}.textContent.startsWith('2 B，')`));
+    end.resolve(); await over();
+    same('the saved text and the draft', [router.configs.get('travel.json').text, await js(`${inRow('travel.json', 'textarea')}.value`)], ['{}', was]);
+    ok('the draft is unsaved', (await text(inRow('travel.json', '.ab-sub'))).includes('有未保存的修改'));
   },
   async 'an editor and a file that changes on the router'() {
     // The page reads the config in use first.
@@ -394,6 +438,18 @@ const tests = {
     ok('dropped', await until(`${row('拖进来.json')}`), await names());
     rmSync(folder, { recursive: true });
   },
+  async 'polling continues after adding a deeply nested config'() {
+    await open({ 'home.json': EXAMPLE });
+    await js(`(() => { const d = new DataTransfer(); d.items.add(new File(['['.repeat(5000) + ']'.repeat(5000)], 'deep.json'));
+      document.querySelector('#ab-list').dispatchEvent(new DragEvent('drop', { dataTransfer: d, bubbles: true })); })()`);
+    ok('listed', await until(`${row('deep.json')}`), await names());
+    same('no failure adding it', await js(`document.querySelector('#ab-tip').classList.contains('bad')`), false);
+    router.say('after the upload'); await again();
+    ok('the list can be refreshed', await until(`document.querySelector('#ab-log').textContent.includes('after the upload')`));
+    router.say('next poll');
+    ok('polling continues', await until(`document.querySelector('#ab-log').textContent.includes('next poll')`));
+    ok('still connected', (await state()).split('|')[1].startsWith('已运行'), await state());
+  },
   async 'the first visit'() {
     await open({}, false);
     same('state', await state(), '已停止|先添加一份配置');
@@ -419,6 +475,16 @@ const tests = {
     ok('a core that fails', await until(`document.querySelector('#ab-st').textContent === '核心退出，正在重试'`));
     ok('can be switched off at any time', !(await js(`document.querySelector('#ab-power').disabled`)));
     for (const [reason, words] of [['wan', '正在等网络连通'], ['clock', '正在等路由器对好时间']]) { Object.assign(router, { phase: 'waiting', reason }); ok(words, await until(`document.querySelector('#ab-st').textContent === ${JSON.stringify(words)}`)); }
+  },
+  async 'rules left behind are shown while retrying or waiting'() {
+    await open(three);
+    for (const [phase, words] of [['retrying', '核心退出，正在重试'], ['waiting', '正在等网络连通']]) {
+      Object.assign(router, { phase, reason: phase === 'waiting' ? 'wan' : '', left: true });
+      await until(`document.querySelector('#ab-st').textContent === '${words}'`);
+      same(phase, await state(), words + '|有规则没能撤掉，重启路由器可以清除');
+      router.left = false;
+      ok('cleared when no rules remain', await until(`document.querySelector('#ab-stx').textContent === ''`), await state());
+    }
   },
   async 'notices'() {
     await open(three);
@@ -462,6 +528,29 @@ const tests = {
     same('the example has none', await text(inRow('home.json', '.ab-hints')), '');
     await open({ 'home.json': cases[0][1] }); while (!actions().includes('read')) await sleep(20); await sleep(100);
     same('without AiProtection the marks do not matter', await text(inRow('home.json', '.ab-hints')), '');
+  },
+  async 'a core update names the installed core used for the comparison'() {
+    await open(three); router.core.id = 'A'; router.offers = { beta: 'B' };
+    router.finish = task => { router.core.id = 'C'; return task; };
+    await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换'));
+    same('the comparison came before the change', [router.task.relation, router.task.installed], ['newer', 'A']);
+    ok('the page already shows C', (await text(`document.querySelector('#ab-core-now')`)).startsWith('C '));
+    await click(button('#ab-offer', '下载并更换')); await asked('core_update');
+    same('the update still says A', router.requests.find(x => x.params[0] === 'core_update').params.slice(1), ['beta', 'lite', 'B', 'A']);
+    ok('the new comparison warns about the older core', await until(button('#ab-offer', '仍然更换')), await text(`document.querySelector('#ab-offer')`));
+    same('checked again without replacing C', [actions().filter(x => x.startsWith('core_')), router.core.id], [['core_check', 'core_update', 'core_check'], 'C']);
+  },
+  async 'a core update loses its result as soon as another update takes its place'() {
+    await open(three); router.offers = { beta: '1.15.1-r1' };
+    await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换'));
+    router.finish = () => ({ id: 'other', kind: 'core_update', state: 'running', message: '', name: '', stage: 'download', core: '1.16.0-r1', size: 9363456, done: 1234567 });
+    await js(`{ const o = document.querySelector('#ab-offer'); window.other = false;
+      new MutationObserver(() => { if (o.textContent.includes('1.16.0-r1') || o.querySelector('progress')?.value === 1234567) window.other = true; }).observe(o, { childList: true }); }`);
+    await click(button('#ab-offer', '下载并更换'));
+    ok('the result is lost', await until(`document.querySelector('#ab-offer').textContent.includes('没等到结果，请刷新页面看看')`), await text(`document.querySelector('#ab-offer')`));
+    same('the other download is still running', [router.task.id, router.task.state], ['other', 'running']);
+    same('none of its progress or core was shown', await js(`window.other`), false);
+    same('this replacement has ended', await js(`document.querySelector('#ab-edition').disabled`), false);
   },
   async 'replacing the core'() {
     await open(three); const offer = () => text(`document.querySelector('#ab-offer')`), shows = words => until(`document.querySelector('#ab-offer').innerText.replace(/\\s+/g, '').includes(${JSON.stringify(words.replace(/\s+/g, ''))})`);
@@ -540,7 +629,7 @@ const tests = {
       [{ message: '操作意外中断' }, '没有更换核心。操作意外中断。'], [{ error: 'no_memory', message: '20480' }, '内存不够，还差 20.0 MiB。'],
       [{ error: 'bad_signature', message: '' }, '下载的内容没有通过签名校验，没有采用。'], [{ error: 'cannot_run', message: '' }, '在这台路由器上跑不起来，没有更换。'],
       [{ error: 'start_failed', message: 'start service: x' }, '新核心启动失败，已换回原来的核心 start service: x'],
-      [{ error: 'lost', message: '' }, '原来的核心没能放回去，存储空间可能满了。腾出空间后再点一次更换，它会先回到原处。']]) {
+      [{ error: 'lost', message: '' }, '原来的核心没能放回去，存储空间可能满了。腾出空间后再检查一次更新，它会先回到原处。']]) {
       router.offers = { release: '1.15.1-r1' }; router.update = update;
       await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换')); await click(button('#ab-offer', '下载并更换'));
       ok(words, await shows(words), await offer());

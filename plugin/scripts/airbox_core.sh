@@ -7,15 +7,21 @@
 
 # The seconds that a start may take
 AB_START_LIMIT=${AIRBOX_START_LIMIT:-180}
+# The shell that becomes the core, unless a stop has begun. It notes its number
+# before it looks for the stop file. All of it is on one line: the shell's read
+# of a command line ends at the first line's end.
+AB_LAUNCH='echo $$ >"$RUN/core"; [ -f "$RUN/stop" ] || exec "$0" run --disable-color -D "$DATA/work" -c "$RUN/config.json"'
 
 ab_enabled() { [ "$(dbus get airbox_enable)" = 1 ]; }
 
 # True when the core is meant to run: the switch is on, or a core is at work
-# all the same, also while the switch cannot be read.
+# all the same, also while the switch cannot be read. A stop that was cut off
+# leaves its note, whatever the guard wrote since.
 ab_wanted() {
     ab_enabled && return 0
+    [ ! -f "$RUN/stop" ] || return 1
     ab_phase
-    case $AB_PHASE in stopped|gaveup) return 1;; esac
+    case $AB_PHASE in stopped|gaveup|stopping) return 1;; esac
 }
 
 # Sets AB_PID to the process noted in RUN/NAME while its command line has TEXT.
@@ -71,13 +77,13 @@ ab_processes() {
 }
 
 # Prints every process of the running core, noted or not, and the shell that
-# is just about to become the core: it notes its number before it looks for the
-# stop file.
+# is just about to become the core (see AB_LAUNCH). The noted one may become the
+# core between the two looks, so it may be printed twice.
 ab_cores() {
     local pid= line=
     ab_processes "$DATA/core/sing-boxrun"
     { read -r pid <"$RUN/core"; read -r line <"/proc/$pid/cmdline"; } 2>/dev/null
-    case $line in *"$DATA/core/sing-boxrun"*) ;; *"$DATA/core/sing-box") echo "$pid";; esac
+    case $line in *"$DATA/core/sing-boxrun"*|*"$DATA/core/sing-box") echo "$pid";; esac
 }
 
 # Sets AB_OTHER to another plugin that handles the LAN's traffic now.
@@ -148,11 +154,12 @@ ab_core_ready() {
     [ "$AB_QUEUED" != 0 ] || grep -qx disturbed "$RUN/hooks" || ! ab_hooks_lost
 }
 
-# Waits up to LIMIT seconds until the core has started, and fails when it has
-# ended or the time is over. After the signal to reload QUEUED tells whether the
-# core had its packet queue then, and LISTENER with which socket. Once the queue
-# is missing or has another one, AB_LOADING is 1: the core has reacted, but
-# another signal would end it now, so it gets 2 minutes.
+# Waits up to LIMIT seconds until the core of the run AB_RUN has started, and
+# fails when it has ended or was left behind, or the time is over. After the
+# signal to reload QUEUED tells whether the core had its packet queue then, and
+# LISTENER with which socket. Once the queue is missing or has another one,
+# AB_LOADING is 1: the core has reacted, but another signal would end it now, so
+# it gets 2 minutes.
 ab_settle() {
     local limit=$1 listener=${3:-} kind
     AB_QUEUED=${2:-} AB_LOADING=0 AB_LOOKED= AB_SEEN= AB_INSTALLS=0 AB_LISTENS=0 AB_QUIET=0
@@ -166,7 +173,7 @@ ab_settle() {
             [ -z "${2:-}" ] || limit=120
         fi
         ! ab_core_ready || return 0
-        [ ! -f "$RUN/core.exit" ] && [ $((AB_UPTIME - AB_BEGAN)) -lt "$limit" ] || return 1
+        [ ! -f "$RUN/exit.$AB_RUN" ] && [ -z "$AB_LEFT" ] && [ $((AB_UPTIME - AB_BEGAN)) -lt "$limit" ] || return 1
         usleep 200000
         ab_uptime
     done
@@ -241,18 +248,13 @@ ab_prepare() {
     ab_net_save || { AB_TEXT="读不到路由器现在的网络设置"; return 1; }
 }
 
-# Notes CODE as the exit code of the core of the run RUN, unless another run, of
-# this guard or of another one, has begun since: a core that hung in the kernel
-# ends only after the guard has gone on.
-ab_core_ended() {
-    local now=
-    { read -r now <"$RUN/run"; } 2>/dev/null
-    [ "$now" != "$2" ] || echo "$1" >"$RUN/core.exit"
-}
+# Notes CODE as the exit code of the core of the run RUN. Each run has a file of
+# its own: a core that hung in the kernel ends only after the guard has gone on.
+ab_core_ended() { echo "$1" >"$RUN/exit.$2"; }
 
-# Lets the guard go on when the output of the core does not end. The guard
-# waits for its reader, and puts the network back afterwards. A core that hangs
-# in the kernel cannot be ended, and its output stays open then.
+# Ends the logger of the run of the core when it is still there 2 seconds after
+# a stop has ended the core: it must not mark anything for the next run. It ends
+# by itself after the core, unless that hangs in the kernel.
 ab_release() {
     local pid= line tries=0
     { read -r pid <"$RUN/logger"; } 2>/dev/null
@@ -268,22 +270,28 @@ ab_release() {
 }
 
 # Runs the core until it ends and sets AB_TEXT to the reason. One that does not
-# get its start done is ended.
+# get its start done is ended. The guard waits for the logger, which ends after
+# the core: the shell that waited for the core prints a line that nothing else
+# can print, also while another process keeps the output open. A core that
+# hangs in the kernel ends neither, and is left behind (AB_LEFT): when a signal
+# cannot end it at its start, or when the minute task tells by USR1.
 ab_core_run() {
-    local job events code= late= run
+    local job events code= late= run end=
     AB_RUNS=$((AB_RUNS + 1))
-    run=$$.$AB_RUNS
+    run=$$.$AB_RUNS AB_LEFT=
+    AB_RUN=$run
     echo "$run" >"$RUN/run"
     # What the last core installed tells nothing about this one.
-    rm -f "$RUN/core.exit" "$RUN/started" "$RUN/fatal" "$RUN/hooks"
+    rm -f "$RUN/started" "$RUN/fatal" "$RUN/hooks" "$RUN"/exit.*
+    { read -r end </proc/sys/kernel/random/uuid; } 2>/dev/null
+    end="$run $end"
     ab_events
     events=$AB_EVENTS
     {
-        PATH="$RUN/bin:$PATH" DISABLE_NFTABLES=1 sh -c '
-            echo $$ >"$RUN/core"
-            [ -f "$RUN/stop" ] || exec "$0" run --disable-color -D "$DATA/work" -c "$RUN/config.json"' "$DATA/core/sing-box"
+        PATH="$RUN/bin:$PATH" DISABLE_NFTABLES=1 sh -c "$AB_LAUNCH" "$DATA/core/sing-box"
         ab_core_ended $? "$run"
-    } 2>&1 | ab_logger "$AB_ACTIVE" &
+        echo "$end"
+    } 2>&1 | ab_logger "$AB_ACTIVE" "$end" &
     job=$!
     echo "$job" >"$RUN/logger"
     if ab_settle "$AB_START_LIMIT"; then
@@ -292,18 +300,22 @@ ab_core_run() {
         AB_BEGAN=$AB_UPTIME
         AB_TRY=0
         [ "$AB_DISTURBED" = 0 ] || ab_recheck_later
-    elif [ ! -f "$RUN/core.exit" ]; then
+    elif [ ! -f "$RUN/exit.$run" ] && [ -z "$AB_LEFT" ]; then
         late="核心启动了 3 分钟还没完成"
         ab_log warn "$late，正在结束它"
         ab_end 12 $(ab_cores)
-        ab_release
+        ! ab_core || AB_LEFT=1
     fi
-    wait "$job"
+    [ -n "$AB_LEFT" ] || wait "$job"
+    if [ -n "$AB_LEFT" ]; then
+        kill "$job" 2>/dev/null
+        ab_log warn "核心结束不了，不再等它"
+    fi
     ab_uptime
     if [ -n "$late" ]; then AB_TEXT=$late
     elif [ -s "$RUN/fatal" ]; then read -r AB_TEXT <"$RUN/fatal"
     else
-        read -r code <"$RUN/core.exit"
+        { read -r code <"$RUN/exit.$run"; } 2>/dev/null
         AB_TEXT="核心退出，代码 $code"
     fi
 }
@@ -334,6 +346,7 @@ ab_guard_run() {
     [ "$1" != try ] || AB_TRY=1
     trap '' HUP
     trap '[ -z "$AB_PAUSE" ] || kill "$AB_PAUSE"; exit 0' TERM
+    trap 'AB_LEFT=1' USR1
     # Whoever started it notes its number. Another number, or none for a while,
     # means that another guard has begun since, or that the core was stopped
     # before this one got going.
@@ -355,7 +368,8 @@ ab_guard_run() {
             ab_uptime
             AB_BEGAN=$AB_UPTIME
         fi
-        ab_net_back
+        # Without the notes about the start no core of this run has installed anything.
+        [ ! -f "$RUN/net" ] || ab_net_back
         case $AB_TEXT in "read config"*|"decode config"*|"create service"*|*" is deprecated in sing-box "*) ab_give_up config "$AB_TEXT"; return;; esac
         [ "$AB_TRY" = 0 ] || { ab_give_up try "$AB_TEXT"; return; }
         [ $((AB_UPTIME - AB_BEGAN)) -lt 600 ] || failures=0
@@ -428,10 +442,11 @@ ab_started() {
 ab_files_clear() {
     local name
     rm -rf "${RUN:?}/bin"
-    for name in backlog config.json core core.exit events fatal hooks.new logger recheck run started stop; do
+    for name in backlog config.json core events fatal hooks.new logger recheck run started stop; do
         rm -f "${RUN:?}/$name"
     done
-    [ -f "$RUN/net" ] || rm -f "$RUN/plan" "$RUN/plan.old" "$RUN/hooks"
+    rm -f "${RUN:?}"/exit.*
+    [ -f "$RUN/net" ] || rm -f "$RUN/plan" "$RUN/plan.old" "$RUN/hooks" "$RUN/hooks.old"
 }
 
 # Ends processes and waits until they are gone. Those that do not react within
@@ -476,6 +491,7 @@ ab_stop() {
     ! ab_guard || ab_end 2 "$AB_PID"
     # The core removes its rules itself and allows itself 10 seconds for it.
     ab_end 12 $(ab_cores)
+    ab_release
     [ ! -f "$RUN/net" ] || ab_net_back
     ab_files_clear
     rm -f "$RUN/guard"
@@ -561,6 +577,7 @@ ab_apply() {
 # Has a running core install its rules anew when some are missing.
 ab_repair() {
     local tries=0 events
+    { read -r AB_RUN <"$RUN/run"; } 2>/dev/null
     ab_phase
     [ "$AB_PHASE" = running ] && ab_core && ab_hooks_lost || return 0
     while [ "$tries" -lt 3 ]; do
@@ -589,6 +606,7 @@ ab_repair() {
 
 # The minute task: what no event reports.
 ab_watch() {
+    local tries=0
     ab_phase
     # A stop that was cut off leaves its note, whatever the guard wrote since.
     [ ! -f "$RUN/stop" ] || AB_PHASE=stopping
@@ -615,10 +633,24 @@ ab_watch() {
         ab_log warn "核心没有响应，正在重启"
         echo "核心没有响应" >"$RUN/fatal"
         kill -KILL "$AB_PID"
-        ab_release
+        # A core that hangs in the kernel takes no signal: the guard leaves it behind.
+        while ab_core && [ "$tries" -lt 20 ]; do
+            usleep 100000
+            tries=$((tries + 1))
+        done
+        ! ab_core || ! ab_guard || kill -USR1 "$AB_PID"
         return 0
     fi
     ab_repair
+}
+
+# The WAN has connected. A core that runs or is about to needs nothing.
+ab_wan_event() {
+    ab_enabled || return 0
+    ab_phase
+    case $AB_PHASE in running|starting|waiting) ! ab_guard || return 0;; esac
+    ab_stop
+    ab_start boot
 }
 
 # The firmware rebuilt its firewall. It waits for this hook, so the work goes

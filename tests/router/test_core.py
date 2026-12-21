@@ -1,4 +1,5 @@
 """Starting, stopping, switching and recovering: plugin/scripts/airbox_core.sh and airbox_service."""
+import copy
 import fcntl
 import json
 import os
@@ -8,7 +9,7 @@ import subprocess
 import time
 
 import network
-from support import BUSYBOX, Router, TUN, main
+from support import BUSYBOX, REPO, Router, TUN, main
 
 
 class CoreTests(Router):
@@ -173,9 +174,12 @@ class CoreTests(Router):
         self.service("stop")
         self.service("start")
         self.reach("running")
+        run = (self.run_dir / "run").read_text().strip()
         os.kill(waits, signal.SIGCONT)
         self.until(lambda: not os.path.exists(f"/proc/{waits}/exe"), "the end of the old shell")
-        self.assertFalse((self.run_dir / "core.exit").exists())
+        self.assertEqual((self.run_dir / f"exit.{run}").exists(), False)
+        self.sh("sleep 1")
+        self.assertEqual(self.phase(), "running")
 
     def test_a_number_that_another_process_has_now_means_nothing(self):
         # The files with the numbers outlive their processes, and the numbers are used again.
@@ -192,6 +196,14 @@ class CoreTests(Router):
         self.store("dbus", {"airbox_enable": "0"})
         self.service("start")
         self.assertEqual((self.phase(), self.core_calls("run")), ("stopped", 0))
+
+    def test_a_stop_that_was_cut_off_keeps_the_switch_off(self):
+        # A page switched off, and its stop was cut off after the core had ended. Another page asks for a restart.
+        self.store("dbus", {"airbox_enable": "0"})
+        self.sh('ab_phase_set stopping; : >"$RUN/stop"')
+        self.sh('exec "$AIRBOX_ROOT/scripts/airbox_api" 0 restart')
+        self.assertEqual(json.loads((self.run_dir / "task").read_text())["error"], "off")
+        self.assertEqual(self.core_calls("run"), 0)
 
     def test_what_is_missing_is_named(self):
         (self.root / "configs/airbox/home.json").unlink()
@@ -304,6 +316,19 @@ class CoreTests(Router):
         self.service("stop")
         self.assertEqual(self.load("net")["rules4"], before)
 
+    def test_a_start_that_could_not_note_the_network_touches_nothing(self):
+        # Another sing-box, with auto_redirect, that this plugin does not run. The list of policy rules always breaks off.
+        net = self.load("net")
+        network.install(net, redirect="70001")
+        net["rules4"] = [rule for rule in net["rules4"] if rule[0] != 0]
+        self.store("net", net)
+        before = {tool: copy.deepcopy(net[tool]) for tool in ("iptables", "ip6tables")}
+        self.service("start")
+        self.reach("gaveup")
+        self.assertEqual(self.core_calls("run"), 0)
+        after = self.load("net")
+        self.assertEqual({tool: after[tool] for tool in ("iptables", "ip6tables")}, before)
+
     def test_a_plan_that_cannot_be_made_stops_the_start(self):
         # Without it the core's queue and rules would not be known.
         self.assertEqual(self.sh('ab_net_plan() { return 1; }; ab_prepare; echo "$? $AB_REASON|$AB_TEXT"'), "1 |读不出配置里的网络设置\n")
@@ -393,18 +418,77 @@ class CoreTests(Router):
         self.assertEqual(len([call for call in self.calls("cru") if call[0] == "a"]), 2)
 
     def test_the_end_of_a_core_of_another_run_counts_not(self):
-        # A core that hung in the kernel ends only after the guard has gone on.
-        self.sh('echo 7.2 >"$RUN/run"; ab_core_ended 1 7.1')
-        self.assertFalse((self.run_dir / "core.exit").exists())
-        self.sh('ab_core_ended 1 7.2')
-        self.assertEqual((self.run_dir / "core.exit").read_text(), "1\n")
+        # A core that hung in the kernel ends only after the guard has gone on. The shell that waited for it had read the
+        # number of its run before the next one began.
+        self.store("core", {"plans": [{"slow": [[30, 0]]}]})
+        self.service("start")
+        self.until(lambda: self.core_calls("run") == 1, "the start")
+        self.sh('read -r now <"$RUN/run"; echo 7.1 >"$RUN/run"; ab_core_ended 1 7.1; echo "$now" >"$RUN/run"')
+        self.reach("running")
+        self.assertEqual(self.core_calls("run"), 1)
 
     def test_a_core_that_is_about_to_start_is_stopped_too(self):
-        # The shell has noted its number and found no stop file, but has not become the core yet.
-        shell = self.start('echo $$ >"$RUN/core"; exec sh -c "echo ready; while :; do sleep 1; done" "$DATA/core/sing-box"')
-        self.assertEqual(shell.stdout.readline(), "ready\n")
+        # The shell has noted its number and found no stop file, but has not become the core yet. This one stays a shell:
+        # where it notes its number, it waits for a reader.
+        (self.dir / "other").mkdir()
+        os.mkfifo(self.dir / "other/core")
+        shell = self.start(f'RUN={self.dir}/other exec sh -c "$AB_LAUNCH" "$DATA/core/sing-box"')
+        self.until(lambda: Path(f"/proc/{shell.pid}/cmdline").read_bytes().startswith(b"sh\0-c\0"), "the shell")
+        (self.run_dir / "core").write_text(f"{shell.pid}\n")
         self.service("stop")
         self.until(lambda: shell.poll() is not None, "the end of the shell", 10)
+
+    def test_a_core_that_has_just_started_is_stopped_too(self):
+        # It became the core after the look at all processes, and before the look at the number that it noted.
+        self.run_core()
+        self.assertIn(str(self.pid()), self.sh("ab_processes() { :; }; ab_cores").split())
+
+    def unkillable(self):
+        """Let no signal of the plugin's reach the core, as with one that hangs in the kernel."""
+        script = self.root / "scripts/airbox_core.sh"
+        script.unlink()
+        script.write_text(f'. "{REPO}/plugin/scripts/airbox_core.sh"\n' + """kill() {
+    local signal= pid core= rest=
+    case $1 in -*) signal=$1; shift;; esac
+    [ "$signal" = -0 ] || [ ! -f "$RUN/core" ] || read -r core <"$RUN/core"
+    for pid; do [ "$pid" = "$core" ] || rest="$rest $pid"; done
+    [ -z "$rest" ] || /opt/busybox/kill $signal $rest
+}
+""")
+
+    def test_a_core_that_cannot_be_ended_is_left_behind_when_its_start_does_not_end(self):
+        # Neither the core nor the shell that waits for it ends.
+        self.unkillable()
+        del self.env["AIRBOX_START_LIMIT"]
+        self.level("info")
+        self.store("core", {"plans": [{"slow": [[100000, 0]]}]})
+        self.speed(5)
+        self.assertEqual(self.locked("ab_start try").returncode, 0)
+        self.until(lambda: self.phase() == "gaveup", "the guard to give up", 60)
+        self.assertEqual(self.reason(), ("try", "核心启动了 3 分钟还没完成"))
+        self.assertFalse([line for line in self.commands() if line.startswith("awk ")])
+
+    def test_a_stuck_core_that_cannot_be_ended_is_left_behind(self):
+        self.unkillable()
+        self.store("core", {"plans": [{"hang": True}]})
+        self.service("start")
+        self.until(lambda: self.rules(), "the rules")
+        pid = self.pid()
+        (self.proc / "net/netfilter/nfnetlink_queue").write_text(f"  100 {pid:6}   900 2 65531     0     0     1000  1\n")
+        self.service("watch")
+        self.until(lambda: self.core_calls("run") == 2 and self.phase() == "running", "the second start", 60)
+        self.assertTrue(os.path.exists(f"/proc/{pid}/exe"))
+        self.assertIn("\tw\t核心结束不了，不再等它\n", (self.run_dir / "log").read_text())
+
+    def test_a_core_that_ends_while_its_output_stays_open_is_noticed(self):
+        self.run_core({"after": 0, "exit": 2, "linger": True})
+        self.until(lambda: self.core_calls("run") == 2 and self.phase() == "running", "the second start", 60)
+
+    def test_a_stop_leaves_no_logger_of_the_run_behind(self):
+        # A process of the core keeps its output open. The logger would mark the start of the next run.
+        self.run_core({"linger": True})
+        self.service("stop")
+        self.assertFalse([line for line in self.commands() if line.startswith("awk ")])
 
     def test_a_core_that_hangs_halfway_through_its_start_is_replaced(self):
         # It has installed its rules, so the devices wait for it.
@@ -470,6 +554,16 @@ class CoreTests(Router):
         self.service("start")
         self.reach("running")
         self.assertEqual(self.core_calls("run"), 3)
+
+    def test_a_wan_event_waits_for_a_long_operation(self):
+        # The command line stopped the core and kept the switch on, so only an event starts it again. Meanwhile an update
+        # holds the lock for longer than the firmware may wait.
+        self.run_core()
+        self.service("stop")
+        with open(self.run_dir / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.service("start"), "")
+        self.until(lambda: self.core_calls("run") == 2 and self.phase() == "running", "the start after the operation", 60)
 
     def test_switching_off_wins_over_a_wan_event(self):
         self.sh(":")
