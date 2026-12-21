@@ -15,7 +15,7 @@ const EXAMPLE = `{
   "dns": {
     "servers": [
       { "type": "https", "tag": "cn", "server": "223.5.5.5" },
-      { "type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15" }
+      { "type": "fakeip", "tag": "fake", "inet4_range": "198.19.0.0/16" }
     ],
     "rules": [
       { "rule_set": "proxy-domains", "server": "fake" }

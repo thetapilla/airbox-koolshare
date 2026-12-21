@@ -34,6 +34,8 @@ LAN, GUEST, ROUTER, ROUTER_GUEST = "192.168.50.100", "192.168.60.100", "192.168.
 WAN_IP, WAN_GATEWAY, PROXY = "192.0.2.2", "192.0.2.1", "198.51.100.10"
 # www.example.net and its address are in no list of the example config; www.example.org and 203.0.113.50 are.
 DIRECT, LISTED, LISTED_SITE, DNS = "93.184.216.34", "203.0.113.50", "142.250.1.1", "114.114.114.114"
+# Fake addresses that a device brings along from a proxy of its own. Such proxies count from the first one, too.
+STRAY = "198.18.0.2", "198.18.7.7"
 # The same for IPv6, which only the scenario ipv6 has
 LAN6, ROUTER6, WAN6, WAN_GATEWAY6 = "2600:1f00:50::100", "2600:1f00:50::1", "2600:1f00:1::2", "2600:1f00:1::1"
 DIRECT6, REFUSED6 = "2606:2800:21f::34", "2607:f8b0:1::50"
@@ -220,7 +222,7 @@ def build(dpi=0, plugin=True):
     sh(f"ip addr add {ROUTER}/24 dev br0; ip addr add {ROUTER_GUEST}/24 dev br1; ip addr add {WAN_IP}/24 dev eth0; "
        f"for i in br0 br1 eth0; do ip link set $i up; done; ip route add default via {WAN_GATEWAY}; echo 1 >/proc/sys/net/ipv4/ip_forward; "
        "echo 0 >/proc/sys/net/ipv6/conf/all/forwarding")
-    sh(f"ip addr add {WAN_GATEWAY}/24 dev eth0; ip link set eth0 up; " + "".join(f"ip addr add {a}/32 dev lo; " for a in (DIRECT, LISTED, LISTED_SITE, DNS, PROXY)), "wan")
+    sh(f"ip addr add {WAN_GATEWAY}/24 dev eth0; ip link set eth0 up; " + "".join(f"ip addr add {a}/32 dev lo; " for a in (DIRECT, LISTED, LISTED_SITE, DNS, PROXY, *STRAY)), "wan")
 
     firmware = Path("/opt/firmware")
     for name in ("cru", "dbus", "logger", "modprobe", "nvram"):
@@ -392,7 +394,8 @@ def example():
     expect("a direct connection asks the core once", asked() - before[0], 1)
     expect("no packet of it goes through the tun", tunnelled() - before[1], 0)
     expect("the core does not see the connection", (RUN / "log").read_text().count(DIRECT) - before[2], 0)
-    expect("a device with a DNS server of its own gets the core's answers", sh(f"dig +short +time=2 +tries=1 @{DNS} www.example.org A", "lan", check=False).strip(), lambda found: found.startswith("198.18."))
+    expect("a device with a DNS server of its own gets the core's answers", sh(f"dig +short +time=2 +tries=1 @{DNS} www.example.org A", "lan", check=False).strip(), lambda found: found.startswith("198.19."))
+    expect("fake addresses from another proxy are not taken for the core's own", [*map(tcp, STRAY), (RUN / "log").read_text().count("missing fakeip record")], ["direct", "direct", 0])
     expect("the guest network goes direct", (web("www.example.org", "guest"), tcp(LISTED, "guest"), flow(LISTED, ns="guest")), ("direct", "direct", (1, "direct")))
     expect("the router itself goes direct", (tcp(LISTED, "rt"), flow(LISTED, ns="rt")), ("direct", (1, "direct")))
     expect("the router's page opens", tcp(ROUTER, port=8080), f"peer={LAN}")
