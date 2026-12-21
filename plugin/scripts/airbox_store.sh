@@ -124,7 +124,7 @@ ab_add() {
 }
 
 ab_copy() {
-    ab_has "$1" && ab_room || return 1
+    ab_has "$1" && ab_fits "$CONF/$1" && ab_room || return 1
     ab_free_name "$1"
     ab_put "$AB_NAME" "$CONF/$1" && printf '%s\n' "$AB_NAME"
 }
@@ -133,7 +133,8 @@ ab_save() { ab_has "$1" && ab_fits "$2" && ab_put "$1" "$2"; }
 
 # The config in use has both names until the new one is selected, so that it
 # is found at any moment, also after a power cut. Without hard links on the
-# storage there is a moment without it.
+# storage there is a moment without it. When the old name stays, the new one
+# goes again.
 ab_rename() {
     ab_has "$1" && ab_name_new "$2" || return 1
     [ "$1" != "$2" ] || return 0
@@ -141,8 +142,10 @@ ab_rename() {
     ab_active
     if [ "$AB_ACTIVE" = "$1" ] && ln "$CONF/$1" "$CONF/$2" 2>/dev/null; then
         ab_active_set "$2" || { rm -f "$CONF/$2"; return 1; }
-        rm -f "$CONF/$1"
-        return 0
+        rm -f "$CONF/$1" && [ ! -e "$CONF/$1" ] && return 0
+        ab_active_set "$1" >/dev/null && rm -f "$CONF/$2"
+        echo no_space
+        return 1
     fi
     mv -f "$CONF/$1" "$CONF/$2" || return 1
     [ "$AB_ACTIVE" != "$1" ] || ab_active_set "$2" || { mv -f "$CONF/$2" "$CONF/$1"; return 1; }
