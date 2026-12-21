@@ -400,10 +400,35 @@ class InstallTests(CoreSource):
         real = self.dir / "real" / "dbus"
         real.parent.mkdir()
         (self.bin / "dbus").rename(real)
-        (self.bin / "dbus").write_text(f'#!/opt/busybox/ash\ncase "$*" in "set softcenter_module_airbox_install=1"|"set airbox_channel=alpha") exit 1;; esac\nexec {real} "$@"\n')
+        # The registration fails, and after that the version cannot be taken away either.
+        (self.bin / "dbus").write_text(f'#!/opt/busybox/ash\ncase "$*" in\n    "set softcenter_module_airbox_install=1") : >{self.dir}/armed; exit 1;;\n'
+                                        f'    "remove softcenter_module_airbox_version") [ ! -f {self.dir}/armed ] || exit 1;;\nesac\nexec {real} "$@"\n')
         (self.bin / "dbus").chmod(0o755)
-        self.assertIn("没能全部恢复", self.install(code=2))
+        out = self.install(code=2)
+        self.assertIn("没能全部恢复", out)
+        self.assertNotIn("已恢复成安装前的样子", out)
         self.assertIn("airbox_channel=alpha\n", (self.root / ".airbox-install/dbus").read_text())
+        # What was right stays as it was: the plugin is still on the software center's list.
+        self.assertEqual(self.load("dbus").get("softcenter_module_airbox_install"), "1")
+
+    def test_a_list_of_files_that_cannot_be_written_stops_the_install(self):
+        # The storage refuses one write, and takes the next ones again.
+        stage = self.root / ".airbox-install"
+        (self.bin / "cp").write_text(f'#!/opt/busybox/ash\ncase $* in\n    */new/scripts/) rm -f "{stage}/files"; mkdir "{stage}/files";;\n'
+                                      f'    */new/init.d/) rmdir "{stage}/files"; : >"{stage}/files";;\nesac\nexec /opt/busybox/cp "$@"\n')
+        (self.bin / "cp").chmod(0o755)
+        before = self.state()
+        self.assertIn("写不进", self.install(code=1))
+        self.assertEqual(self.state(), before)
+
+    def test_a_package_that_changes_while_it_is_installed(self):
+        # The software center unpacks another one into the same folder meanwhile.
+        (self.bin / "cp").write_text('#!/opt/busybox/ash\ncase $* in */new/scripts/) for f in "$@"; do case $f in */airbox_lib.sh) echo "# changed" >>"$f";; esac; done;; esac\n'
+                                      'exec /opt/busybox/cp "$@"\n')
+        (self.bin / "cp").chmod(0o755)
+        before = self.state()
+        self.assertIn("安装包在安装途中被改动了", self.install(code=1))
+        self.assertEqual(self.state(), before)
 
     # Removing
 
@@ -553,6 +578,27 @@ class InstallTests(CoreSource):
         configs.chmod(0o700)
         self.uninstall()
         self.assertEqual(self.state(), self.bare)
+
+    def test_uninstall_that_cannot_remove_its_run_folder_stays_on_the_list(self):
+        self.install()
+        self.failing("rm")
+        (self.dir / "fail").write_text(f"-rf {self.run_dir}\n")
+        result = self.run_sh('exec "$AIRBOX_ROOT/scripts/uninstall_airbox.sh"')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(str(self.run_dir), result.stdout)
+        self.assertEqual(self.load("dbus").get("softcenter_module_airbox_install"), "1")
+        (self.dir / "fail").write_text("0\n")
+        self.uninstall()
+        self.assertEqual(self.state(), self.bare)
+
+    def test_uninstall_tells_when_it_cannot_remove_itself(self):
+        self.install()
+        self.failing("rm")
+        (self.dir / "fail").write_text(f"-f {self.root}/scripts/uninstall_airbox.sh\n")
+        result = self.run_sh('exec "$AIRBOX_ROOT/scripts/uninstall_airbox.sh"')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("uninstall_airbox.sh", result.stdout)
+        self.assertNotIn("已卸载", result.stdout)
 
     def test_uninstall_tells_about_settings_that_are_left(self):
         self.install()

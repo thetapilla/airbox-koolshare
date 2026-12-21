@@ -85,10 +85,13 @@ set -- "${KSROOT:?}/airbox" "$KSROOT/configs/airbox" "$KSROOT/.airbox-install" "
 rm -rf "$@"
 left=$(ls -d "$@" 2>/dev/null)
 [ -z "$left" ] || { echo "这些文件没能删除，请重启路由器后再卸载一次："; echo "$left"; exit 1; }
-# The software center's own note "install" goes last: while it is there, the
-# plugin stays on its list, and the removal can be repeated.
-clear_settings airbox_ && clear_settings "$KEYS" "${KEYS}install" && clear_settings "$KEYS" || fail "软件中心里的设置没能全部删除，请再卸载一次"
+# The software center's own note "install" goes after everything that may ask for
+# another attempt: while it is there, the plugin stays on its list, and the
+# removal can be repeated.
+clear_settings airbox_ && clear_settings "$KEYS" "${KEYS}install" || fail "软件中心里的设置没能全部删除，请再卸载一次"
 rm -rf "${RUN:?}"
 [ ! -e "$RUN" ] || fail "运行目录 $RUN 没能删除，请重启路由器后再卸载一次"
+clear_settings "$KEYS" || fail "软件中心里的设置没能全部删除，请再卸载一次"
 rm -f "${KSROOT:?}/scripts/uninstall_airbox.sh"
+[ ! -e "$KSROOT/scripts/uninstall_airbox.sh" ] || fail "其余都已删除，只有 $KSROOT/scripts/uninstall_airbox.sh 没能删除，请手动删掉它"
 echo "Airbox 已卸载，配置、核心和设置都已删除。"

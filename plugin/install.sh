@@ -10,7 +10,7 @@ PKG=$(cd "$(dirname "$0")" && pwd) || exit 1
 KSROOT=${AIRBOX_ROOT:-/koolshare}
 STAGE=${KSROOT:?}/.airbox-install
 KEYS=softcenter_module_airbox_
-old_version= changed=0 done=0 was=stopped had_run=1 staged=0 new_core=0
+old_version= changed=0 done=0 was=stopped had_run=1 staged=0 new_core=0 MANIFEST=
 
 fail() { echo "安装失败：$1"; exit 1; }
 
@@ -41,6 +41,7 @@ check_files() {
     local found
     found=$(cd "$PKG" && [ -z "$(find . -type l)" ] && find . -type f | grep -vxF ./manifest | sort | xargs openssl dgst -sha256 -r 2>/dev/null | sed 's/ \*/  /')
     [ -n "$found" ] && [ "$found" = "$(cat "$PKG/manifest" 2>/dev/null)" ] || fail "安装包不完整，请重新下载"
+    MANIFEST=$found
 }
 
 check_programs() {
@@ -79,12 +80,19 @@ check_space() {
 }
 
 # Puts copies of package files, all with the same MODE, beside their later place
-# in the folder TO.
+# in the folder TO. Each copy has to be the file that was checked: the software
+# center may unpack another package into the same folder meanwhile.
 add() {
-    local mode=$1 to=$2 path
+    local mode=$1 to=$2 path sum lines=
     shift 2
     mkdir -p "$STAGE/new/$to" && cp "$@" "$STAGE/new/$to/" && chmod "$mode" "$STAGE/new/$to"/* || fail "写不进 $KSROOT"
-    for path in "$@"; do echo "$to/${path##*/}"; done >>"$STAGE/files"
+    for path in "$@"; do
+        sum=$(openssl dgst -sha256 -r "$STAGE/new/$to/${path##*/}" 2>/dev/null | cut -c 1-64)
+        printf '%s\n' "$MANIFEST" | grep -qxF "$sum  ./${path#"$PKG/"}" || fail "安装包在安装途中被改动了，请重新安装"
+        lines="$lines$to/${path##*/}
+"
+    done
+    { printf '%s' "$lines" >>"$STAGE/files"; } 2>/dev/null || fail "写不进 $KSROOT"
 }
 
 prepare() {
@@ -151,26 +159,29 @@ undo() {
         fi
     done <"$STAGE/files"
     [ ! -f "$STAGE/folders" ] || sort -r "$STAGE/folders" | while read -r path; do rmdir "${KSROOT:?}/${path:?}" 2>/dev/null; done
-    # The whole list first: the database skips a setting when another goes away meanwhile.
+    # The whole list first: the database skips a setting when another goes away
+    # meanwhile. Only what differs changes, so that a setting that is right stays.
     settings=$(dbus list airbox_; dbus list "$KEYS")
-    echo "$settings" | while IFS='=' read -r name value; do [ -z "$name" ] || dbus remove "$name"; done
-    while IFS= read -r line; do dbus set "$line"; done <"$STAGE/dbus"
+    printf '%s\n' "$settings" | while IFS='=' read -r name value; do
+        [ -z "$name" ] || grep -q "^$name=" "$STAGE/dbus" || dbus remove "$name"
+    done
+    while IFS= read -r line; do printf '%s\n' "$settings" | grep -qxF "$line" || dbus set "$line"; done <"$STAGE/dbus"
     [ "$({ dbus list airbox_ && dbus list "$KEYS"; } 2>/dev/null)" = "$(cat "$STAGE/dbus")" ] || whole=0
     [ "$whole" = 1 ] || { echo "没能全部恢复，原来的文件和设置在 $STAGE"; return 1; }
 }
 
 finish() {
-    local code=$? version=
+    local code=$? version= restored=0
     trap - EXIT HUP INT TERM
     if [ "$done" = 0 ]; then
-        ! undo || [ "$staged" = 0 ] || rm -rf "${STAGE:?}"
+        if undo; then restored=1; [ "$staged" = 0 ] || rm -rf "${STAGE:?}"; fi
         # What is installed now: another installer may have been at work meanwhile.
         installed
         [ -n "$version" ] || version=$old_version
         if [ -n "$version" ]; then
             code=2
             dbus set "${KEYS}version=$version"
-            [ "$changed" = 0 ] || echo "已恢复成安装前的样子。"
+            [ "$changed" = 0 ] || [ "$restored" = 0 ] || echo "已恢复成安装前的样子。"
         fi
         # Whatever the old version starts must not hold the lock for the page's actions.
         exec 8>&-
