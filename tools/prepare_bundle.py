@@ -26,13 +26,17 @@ def intact(path, core):
 
 
 def built(folder):
-    """The cores that were built here, by architecture, or None."""
+    """The cores that were built here, by architecture, or None. A build that was cut off may have left half a description."""
     found = {}
     for arch in ARCHES:
         file, described = folder / NAME / BUNDLED["edition"] / arch / "sing-box", folder / NAME / BUNDLED["edition"] / arch / "build.json"
-        if not described.exists() or not intact(file, core := json.loads(described.read_text())):
+        try:
+            core = json.loads(described.read_text())
+            if not intact(file, core):
+                return None
+            found[arch] = file, info(core)
+        except (OSError, ValueError, KeyError, TypeError):
             return None
-        found[arch] = file, info(core)
     return found
 
 

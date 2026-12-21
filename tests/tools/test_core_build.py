@@ -1,5 +1,5 @@
 """The build of the cores: tools/core_build.py."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -44,11 +44,11 @@ class CoreBuildTests(unittest.TestCase):
         changes = core_build.tag_changes(upstream.replace("with_quic", "with_quic3") + ",with_x\n")
         self.assertEqual(changes, ["upstream has a new build tag: with_quic3", "upstream has a new build tag: with_x",
                                    "upstream no longer builds with: with_quic"])
-        # Upstream builds go on: somebody decides later whether the tag is wanted.
-        out = io.StringIO()
-        with redirect_stdout(out):
+        # Upstream builds go on: somebody decides later whether the tag is wanted. What --resolve prints stays a plan.
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
             core_build.report(changes, github=True)
-        self.assertEqual(out.getvalue().splitlines()[1], "::warning title=Core build tags::upstream has a new build tag: with_x")
+        self.assertEqual((out.getvalue(), err.getvalue().splitlines()[1]), ("", "::warning title=Core build tags::upstream has a new build tag: with_x"))
 
     def test_size_gate(self):
         with tempfile.TemporaryDirectory() as folder:

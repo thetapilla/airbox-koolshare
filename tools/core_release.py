@@ -172,6 +172,9 @@ def publish(github, plan, folder, key, public=core_index.PUBLIC_KEY, target="mai
     """Carry out a plan of tools/core_plan.py. Returns whether the list of cores has changed."""
     current = github.fetch("core-feed/index.txt", missing=True)
     listed = core_index.read(current.decode(), public) if current is not None else (NONE, [])
+    # A plan that a newer one has overtaken would take the channels back. One that has been carried out already may run again.
+    if "feed" in plan and plan["feed"] != (current and hashlib.sha256(current).hexdigest()) and listed[0] != plan["channels"]:
+        raise SystemExit("the list of cores has changed since this plan was made: a new run makes a new one")
     cores = {}
     for version in plan["build"]:
         cores[core_id(version)] = release_core(github, version, folder, key, public, target, listed[1])
