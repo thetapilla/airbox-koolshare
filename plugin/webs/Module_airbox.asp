@@ -55,7 +55,8 @@ function init() {
       <p class="ab-state" role="status"><i class="ab-dot"></i><b id="ab-st"></b><span id="ab-stx"></span></p>
     </div>
     <div class="ab-acts"><button class="ab-btn bare" id="ab-restart">重启</button>
-      <button class="ab-switch" id="ab-power" role="switch" aria-checked="false" aria-label="启用 Airbox"></button></div>
+      <button class="ab-switch" id="ab-power" role="switch" aria-checked="false" aria-label="启用 Airbox"></button>
+      <a class="ab-back" id="ab-back" href="/Module_Softcenter.asp" title="返回软件中心" aria-label="返回软件中心"></a></div>
   </header>
   <div class="ab-notice" id="ab-notice" hidden></div>
 

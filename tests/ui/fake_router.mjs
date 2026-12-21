@@ -8,6 +8,8 @@ const PLUGIN = new URL('../../plugin/', import.meta.url);
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 const unwire = text => Buffer.from(text, 'base64url').toString();
 const now = () => Math.floor(Date.now() / 1000);
+// Stands in for a picture of the firmware.
+const BACK = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><circle cx="20" cy="20" r="18" fill="#2b62ad" stroke="#dfe8eb" stroke-width="2"/><path d="M10 18l9-7v4c8 0 12 5 10 13-2-4-5-5-10-5v3z" fill="#fff"/></svg>';
 
 export class Router {
   constructor() {
@@ -160,6 +162,7 @@ export class Router {
     if (path === '/Module_airbox.asp') return send(readFileSync(new URL('webs/Module_airbox.asp', PLUGIN), 'utf8').replace('<% nvram_get("sc_skin"); %>', this.skin), 'text/html; charset=utf-8');
     if (/^\/res\/(airbox\.(js|css)|icon-airbox\.png)$/.test(path)) return send(readFileSync(new URL('.' + path, PLUGIN)), path.endsWith('js') ? 'text/javascript' : path.endsWith('css') ? 'text/css' : 'image/png');
     if (path === '/state.js') return send('var tabtitle = [[]], tablink = [[]]; function show_menu(hook) { tabtitle.push([]); tablink.push([]); hook();' + (this.broken === 'menu' ? ' throw new Error("the menu is broken");' : '') + ' }', 'text/javascript');
+    if (/^\/images\/backprev(click)?\.png$/.test(path)) return send(BACK, 'image/svg+xml');
     if (path === '/index_style.css') return send('body { background-color:#21333e; margin:10px auto; } .content { width:998px; }', 'text/css');
     send('', path.endsWith('css') ? 'text/css' : path.endsWith('js') ? 'text/javascript' : 'text/plain');
   }

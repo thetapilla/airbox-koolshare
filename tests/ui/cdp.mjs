@@ -37,12 +37,14 @@ export async function browser() {
     const end = Date.now() + ms;
     for (;;) { const value = await js(expression); if (value) return value; if (Date.now() > end) return value; await sleep(20); }
   };
+  // ACT has the browser leave the page. Returns when the next one is there.
+  const next = async act => { const done = new Promise(resolve => { loaded = resolve; }); await act(); await done; };
   await send('Runtime.enable'); await send('Page.enable');
   return {
-    send, js, until, sleep, errors, dialogs,
+    send, js, until, sleep, next, errors, dialogs,
     size: (width, height) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }),
     // A page with unsaved text asks before it goes away, and the answer is yes.
-    go: async url => { const done = new Promise(resolve => { loaded = resolve; }); send('Page.navigate', { url }); await done; },
+    go: url => next(() => { send('Page.navigate', { url }); }),
     shot: async file => writeFileSync(file, Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).result.data, 'base64')),
     click: async element => {
       const [x, y] = await js(`(() => { const e = ${element}; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);

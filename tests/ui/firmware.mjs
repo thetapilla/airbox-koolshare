@@ -60,6 +60,10 @@ try {
   await click(`document.querySelector('#ab-power')`);
   ok('it stops', await wait(`document.querySelector('#ab-st').textContent === '已停止'`), await state());
   same('everything goes direct again', await ways(), ['direct', 'direct']);
+  same('the way back has the picture of the firmware', await js(`(async () => { const image = new Image(); image.src = /url\\("(.*?)"\\)/.exec(getComputedStyle(document.querySelector('#ab-back')).backgroundImage)[1]; await image.decode(); return [image.naturalWidth, image.naturalHeight]; })()`), [40, 40]);
+  await b.next(() => click(`document.querySelector('#ab-back')`));
+  // The software center's own page needs more of the firmware than there is here, so its list stays empty.
+  same('it leads to the software center', await js(`[location.pathname, document.title.includes('软件中心')]`), ['/Module_Softcenter.asp', true]);
 } catch (error) { ok('no accident', false, error.message); }
 const own = b.errors.filter(text => /airbox/.test(text));
 same('no script errors of the page', own, []);

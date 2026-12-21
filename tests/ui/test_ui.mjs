@@ -61,6 +61,20 @@ const tests = {
     same('menu', await js(`tablink[tablink.length - 1][1] + tabtitle[tabtitle.length - 1][1]`), 'Module_airbox.aspAirbox');
     same('the example is the one that is tested with the core', await js(`fetch('/res/airbox.js').then(x => x.text()).then(x => /const EXAMPLE = \`([\\s\\S]*?)\`;/.exec(x)[1])`), EXAMPLE);
   },
+  async 'the way back to the software center'() {
+    await open(three);
+    const back = `document.querySelector('#ab-back')`;
+    same('restart, the switch and the way back are in a row', await js(`(() => { const [a, b, c] = ['restart', 'power', 'back'].map(id => document.querySelector('#ab-' + id).getBoundingClientRect()), middle = r => r.top + r.height / 2;
+      return [a.right < b.left, b.right < c.left, middle(a) === middle(b), middle(b) === middle(c)]; })()`), [true, true, true, true]);
+    same('it says where it leads', await js(`[${back}.title, ${back}.ariaLabel]`), ['返回软件中心', '返回软件中心']);
+    const picture = () => js(`(async () => { const url = /url\\("(.*?)"\\)/.exec(getComputedStyle(${back}).backgroundImage)[1], image = new Image(); image.src = url; await image.decode(); return [new URL(url).pathname, image.naturalWidth, image.naturalHeight]; })()`);
+    same('it has the picture of the firmware', await picture(), ['/images/backprev.png', 40, 40]);
+    const [x, y] = await js(`(() => { const r = ${back}.getBoundingClientRect(); return [r.x + 20, r.y + 20]; })()`);
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    same('and the other one under the mouse', await picture(), ['/images/backprevclick.png', 40, 40]);
+    await b.next(() => click(back));
+    same('it leads there', await js('location.pathname'), '/Module_Softcenter.asp');
+  },
   async 'switching'() {
     await open(three);
     await click(inRow('travel.json', '.ab-slot button'));

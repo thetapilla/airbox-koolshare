@@ -44,6 +44,9 @@
 .ab-switch[aria-checked=true] { background:var(--accent); border-color:var(--accent); }
 .ab-switch[aria-checked=true]::before { transform:translateX(26px); background:var(--on-accent); }
 .ab-switch:disabled { opacity:.45; cursor:default; }
+/* The firmware's pictures, as on the pages of other plugins */
+.ab-back { flex:none; width:40px; height:40px; margin-left:8px; border-radius:50%; background:url(/images/backprev.png) center/40px no-repeat; }
+.ab-back:hover { background-image:url(/images/backprevclick.png); }
 
 .ab-notice { margin-top:18px; padding:13px 15px; border-radius:9px; background:var(--well); display:grid; grid-template-columns:20px 1fr auto; gap:11px; align-items:start; }
 .ab-notice svg.i { width:20px; height:20px; color:var(--warn); margin-top:1px; }
