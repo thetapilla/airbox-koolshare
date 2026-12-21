@@ -123,7 +123,7 @@ export class Router {
   relation(offer, edition) { return offer === this.core.id && edition === this.core.edition ? 'same' : offer === this.core.id ? 'different' : offer > this.core.id ? 'newer' : 'older'; }
   poll([place, full]) {
     const [generation, at] = place.split(':'), reset = generation !== String(this.generation) || at === '0', bytes = Buffer.from(this.log), from = reset ? 0 : Number(at);
-    return { phase: this.phase, for: now() - this.since, reason: this.reason, text: this.text, enabled: this.enabled, memory: this.memory, task: this.task,
+    return { phase: this.phase, for: now() - this.since, reason: this.reason, text: this.text, enabled: this.enabled, memory: this.memory, task: this.task, left: !!this.left,
       ...(full === '1' ? { active: this.active, configs: [...this.configs].map(([name, c]) => ({ name, size: Buffer.byteLength(c.text), time: c.time })), core: this.core, channel: this.channel, dpi: this.dpi } : {}),
       log: { at: `${this.generation}:${bytes.length}`, reset, text: bytes.subarray(from).toString() } };
   }

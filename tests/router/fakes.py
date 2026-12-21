@@ -87,6 +87,9 @@ def dbus(args):
 
 def cru(args):
     with State("cru") as jobs:
+        # A firmware whose task list cannot be written says nothing about it.
+        if args[0] == "a" and os.path.exists(os.path.join(DIR, "cru.broken")):
+            return 0
         if args[0] == "a":
             jobs[args[1]] = args[2]
         elif args[0] == "d":
@@ -208,6 +211,10 @@ def ip(args):
             if action == "add":
                 rules.append([priority, text])
                 return 0
+            # A rule that nothing takes away, until the router restarts
+            if net.get("rules_stay"):
+                print("RTNETLINK answers: Operation not permitted", file=sys.stderr)
+                return 2
             found = [rule for rule in rules if rule[0] == priority and text in ("", rule[1])]
             if not found:
                 print("RTNETLINK answers: No such file or directory", file=sys.stderr)

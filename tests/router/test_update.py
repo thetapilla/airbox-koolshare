@@ -320,7 +320,8 @@ class UpdateTests(CoreSource):
             """Where the old core was kept while the new one was tried."""
             return (self.dir / "kept").read_text().split()
         # The stand-in for the start shows which files there are.
-        (self.bin / "cru").write_text(f'#!/opt/busybox/ash\n[ "$1" != a ] || ls {self.installed.parent} {self.run_dir} | grep old >>{self.dir}/kept; :\n')
+        (self.bin / "cru").write_text(f'#!/opt/busybox/ash\n[ "$1" != a ] || ls {self.installed.parent} {self.run_dir} | grep old >>{self.dir}/kept\n'
+                                       '[ "$1" != l ] || echo "* * * * * watch #airbox#"; :\n')
         for name, free, available, where in (("both fit", 20000, 400000, "sing-box.old"), ("one in memory", 4000, 400000, "core.old")):
             with self.subTest(name):
                 self.big()

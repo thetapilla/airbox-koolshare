@@ -389,6 +389,14 @@ const tests = {
       ok(set.reason, await until(`document.querySelector('#ab-notice p')?.innerText === ${JSON.stringify(words)}`), await text(`document.querySelector('#ab-notice p')`));
     }
     same('state', await state(), '已停用代理|网络已恢复成固件默认');
+    // Rules of the core that could not be taken away
+    Object.assign(router, { reason: 'start', text: 'start service: port taken', left: true });
+    ok('rules that stay', await until(`document.querySelector('#ab-notice p')?.innerText === ${JSON.stringify('核心连续启动失败\nstart service: port taken\n有规则没能撤掉，上网可能受影响，重启路由器可以清除。处理好以后点“再试一次”，或者换一份配置。')}`),
+      await text(`document.querySelector('#ab-notice p')`));
+    same('state with rules that stay', await state(), '已停用代理|有规则没能撤掉，重启路由器可以清除');
+    Object.assign(router, { phase: 'stopped', reason: '' });
+    ok('and when it is off', await until(`document.querySelector('#ab-stx').textContent === '有规则没能撤掉，重启路由器可以清除'`), await state());
+    Object.assign(router, { phase: 'gaveup', reason: 'start', left: false });
     same('nothing is in use', await text(inRow('home.json', '.ab-slot')), '已选用');
     await click(`document.querySelector('#ab-again')`);
     ok('try again', await until(`${runs} && document.querySelector('#ab-notice').hidden`), await state());

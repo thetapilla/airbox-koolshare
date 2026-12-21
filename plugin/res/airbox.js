@@ -190,7 +190,7 @@ function paint(src, bad) {
 /* ---------- State ---------- */
 
 const S = { list: [], active: '', phase: 'stopped', reason: '', text: '', since: 0, enabled: false, memory: 0, core: null, channel: '', dpi: false,
-  task: null, doing: '', lost: '', ready: false };
+  task: null, doing: '', lost: '', ready: false, left: false };
 const size = n => n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB';
 const mib = n => (n / 1048576).toFixed(1);
 const active = () => S.list.find(c => c.name === S.active);
@@ -234,7 +234,8 @@ async function poll() {
 }
 function take(answer, whole) {
   const phase = S.phase, ran = S.task, worked = busy();
-  Object.assign(S, { phase: answer.phase, reason: answer.reason, text: answer.text, since: Date.now() - answer.for * 1000, enabled: answer.enabled, memory: answer.memory, task: answer.task });
+  Object.assign(S, { phase: answer.phase, reason: answer.reason, text: answer.text, since: Date.now() - answer.for * 1000, enabled: answer.enabled, memory: answer.memory, task: answer.task,
+    left: !!answer.left });
   // Another page may have begun it: once an action is over, the list and the core may be others.
   if (S.ready && S.task && !busy() && (worked || !ran || ran.id !== S.task.id)) full = true;
   logs(answer.log);
@@ -302,6 +303,7 @@ function head() {
   $('st').textContent = !S.ready ? S.lost ? '' : '正在读取…' : working ? text : { running: '运行中', stopped: '已停止', gaveup: '已停用代理' }[p];
   $('stx').textContent = S.lost ? S.lost : !S.ready || working ? ''
     : p === 'running' ? (up < 1 ? '刚刚启动' : `已运行 ${up >= 60 ? Math.floor(up / 60) + ' 小时 ' : ''}${up % 60} 分钟`) + (S.memory ? `，占用内存 ${Math.round(S.memory / 1024)} MiB` : '')
+    : S.left ? LEFT
     : p === 'stopped' ? (!c ? '先添加一份配置' : S.enabled ? '开关还开着，重新拨号或重启路由器后会再启动' : '流量按固件原来的方式走') : '网络已恢复成固件默认';
   $('power').setAttribute('aria-checked', String(S.ready && switched()));
   // Switching off has to work at any time, also while the core keeps failing.
@@ -311,16 +313,19 @@ function head() {
   $('restart').textContent = p === 'stopped' ? '启动' : '重启';
   notice();
 }
+// Rules of the core that could not be taken away
+const LEFT = '有规则没能撤掉，重启路由器可以清除';
 function notice() {
   const n = $('notice'), shown = S.phase === 'gaveup' && !busy(), name = esc(S.active), words = S.text ? `<code>${esc(S.text)}</code>` : '';
+  const gone = S.left ? '' : '，已撤掉全部规则', now = S.left ? LEFT.replace('，', '，上网可能受影响，') + '。' : '现在上网不受影响，但不走代理。';
   const say = {
     config: [`${name} 有问题，核心没有启动`, `${words}改好以后点“再试一次”，或者换一份配置。`],
     conflict: [`${esc(S.text)} 正在运行，Airbox 没有启动`, '两个插件同时接管流量会互相影响。先停用它，再回来打开。'],
     kernel: ['这台路由器跑不了核心', `内核里缺少 ${esc(S.text)}。`],
     no_core: ['找不到核心', '重新安装插件就能补上，配置会保留。'],
     no_config: ['没有选用的配置', '添加或者切换到一份配置，再点“再试一次”。'],
-    start: ['核心连续启动失败，已撤掉全部规则', `${words}现在上网不受影响，但不走代理。处理好以后点“再试一次”，或者换一份配置。`],
-  }[S.reason] || ['核心启动失败，已撤掉全部规则', `${words}现在上网不受影响，但不走代理。处理好以后点“再试一次”，或者换一份配置。`];
+    start: [`核心连续启动失败${gone}`, `${words}${now}处理好以后点“再试一次”，或者换一份配置。`],
+  }[S.reason] || [`核心启动失败${gone}`, `${words}${now}处理好以后点“再试一次”，或者换一份配置。`];
   const html = shown ? `${icon('warn')}<p><b>${say[0]}</b>${say[1]}</p><div class="ab-acts"><button class="ab-btn" id="ab-again">再试一次</button></div>` : '';
   put(n, html); n.hidden = !shown;
   if (shown) $('again').onclick = () => act('on');

@@ -18,7 +18,7 @@ ab_fail() { ab_reply "{\"ok\":false,\"error\":\"$1\"}"; exit 0; }
 # backslash before every quote and backslash. The log gets what the rest
 # leaves, from its newest line backwards.
 ab_poll() {
-    local generation at=${1#*:} reset=false full=${2:-0} item value enabled=false channel= dpi=false memory=0
+    local generation at=${1#*:} reset=false full=${2:-0} item value enabled=false channel= dpi=false memory=0 left=false
     read -r generation <"$RUN/log.gen"
     case $at in ''|0|*[!0-9]*|????????*) reset=true;; esac
     [ "${1%%:*}" = "$generation" ] || reset=true
@@ -28,6 +28,8 @@ ab_poll() {
     done
     ab_phase
     ab_uptime
+    # Rules of the core that could not be taken away
+    case $AB_PHASE in stopped|gaveup) [ ! -f "$RUN/net" ] || left=true;; esac
     if [ "$AB_PHASE" = running ] && ab_core; then
         while read -r item value _; do [ "$item" != VmRSS: ] || { memory=$value; break; }; done <"/proc/$AB_PID/status"
     fi
@@ -44,7 +46,7 @@ ab_poll() {
         echo
         tail -c "+$((at + 1))" "$RUN/log" 2>/dev/null
     } | awk -v full="$full" -v enabled="$enabled" -v since="$((AB_UPTIME - AB_SINCE))" -v memory="$memory" -v channel="$AB_CHANNEL" \
-            -v dpi="$dpi" -v size="$AB_SIZE" -v generation="$generation" -v at="$at" -v reset="$reset" '
+            -v dpi="$dpi" -v size="$AB_SIZE" -v generation="$generation" -v at="$at" -v reset="$reset" -v left="$left" '
         function quote(text) {
             gsub(/["\\]/, "\\\\&", text); gsub(/\t/, "\\t", text); gsub(/[[:cntrl:]]/, " ", text)
             return "\"" text "\""
@@ -69,7 +71,7 @@ ab_poll() {
         { line[++lines] = $0; at += length($0) + 1 }
         END {
             head = "{\"ok\":true,\"phase\":" quote(ENVIRON["AB_PHASE"]) ",\"for\":" since ",\"reason\":" quote(ENVIRON["AB_REASON"]) ",\"text\":" quote(ENVIRON["AB_TEXT"]) \
-                ",\"enabled\":" enabled ",\"memory\":" memory ",\"task\":" ENVIRON["AB_ITEM"]
+                ",\"enabled\":" enabled ",\"left\":" left ",\"memory\":" memory ",\"task\":" ENVIRON["AB_ITEM"]
             if (full == 1) head = head ",\"active\":" quote(ENVIRON["AB_ACTIVE"]) ",\"configs\":[" configs "],\"core\":{\"id\":" quote(ENVIRON["AB_ID"]) \
                 ",\"edition\":" quote(ENVIRON["AB_EDITION"]) ",\"arch\":" quote(ENVIRON["AB_ARCH"]) ",\"size\":" size "},\"channel\":" quote(channel) ",\"dpi\":" dpi
             left = 24000 - cost(head)
@@ -171,7 +173,7 @@ ab_on() {
 ab_off() {
     dbus set airbox_enable=0
     ab_stop
-    ab_log info "已停止，规则已撤掉"
+    ab_stopped
 }
 
 ab_restart_by_hand() {

@@ -190,6 +190,25 @@ class ApiTests(CoreSource):
         self.assertEqual((self.phase(), self.load("dbus")["airbox_enable"]), ("stopped", "0"))
         self.assertIn("已停止，规则已撤掉", (self.run_dir / "log").read_text())
 
+    def test_rules_that_stay_are_told(self):
+        # The core ends without taking its rules away, and they cannot be taken away either.
+        self.store("core", {"plans": [{"term": False}]})
+        self.task("on")
+        net = self.load("net")
+        net["rules_stay"] = True
+        self.store("net", net)
+        self.assertEqual(self.task("off")["state"], "ok")
+        log = (self.run_dir / "log").read_text()
+        self.assertNotIn("规则已撤掉", log)
+        self.assertIn("有规则没能撤掉", log)
+        self.assertEqual((self.poll()["phase"], self.poll()["left"]), ("stopped", True))
+        net = self.load("net")
+        net["rules_stay"] = False
+        self.store("net", net)
+        self.task("on")
+        self.task("off")
+        self.assertFalse(self.poll()["left"])
+
     def test_an_action_that_is_over_leaves_no_number(self):
         # The number of its process goes to another one some day, perhaps to a request of the page.
         self.task("on")
