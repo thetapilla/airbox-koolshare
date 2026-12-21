@@ -88,6 +88,13 @@ class ApiTests(CoreSource):
         (self.proc / "modules").write_text("tdts_udb 12345 2 - Live 0x0 (P)\ntdts 999 1 tdts_udb, Live 0x0\n")
         self.assertTrue(self.poll(full="1")["dpi"])
 
+    def test_poll_reports_rules_left_while_the_guard_waits(self):
+        self.sh(': >"$RUN/net"')
+        for phase, left in (("retrying", True), ("waiting", True), ("starting", False)):
+            with self.subTest(phase):
+                self.sh("ab_phase_set " + phase)
+                self.assertIs(self.poll()["left"], left)
+
     def test_poll_is_cheap(self):
         self.store("dbus", {"airbox_enable": "1"})
         self.service("start")
@@ -317,6 +324,15 @@ class ApiTests(CoreSource):
                 task = self.task("check", wire(name), "-")
                 self.assertEqual((task["row"], task["column"]) if "row" in task else None, place)
 
+    def test_only_a_position_at_the_end_of_the_error_counts(self):
+        words = "decode config at home.json: row 3, column 7"
+        self.config("home.json", check=words + " more")
+        task = self.task("check", wire("home.json"), "-")
+        self.assertEqual((task["message"], "row" in task, "column" in task), (words + " more", False, False))
+        self.config("home.json", check=words)
+        task = self.task("check", wire("home.json"), "-")
+        self.assertEqual((task["row"], task["column"]), (3, 7))
+
     def test_a_name_that_looks_like_a_position_without_one(self):
         # A new core that objects names the config in use, and no place in it. The action has no name to leave out.
         name = "row 3, column 2, column 03.json"
@@ -431,6 +447,49 @@ class ApiTests(CoreSource):
         self.assertEqual((task["kind"], task["state"], self.current(), self.phase()), ("core_update", "ok", f"{STABLE} full arm64", "running"))
         self.assertEqual(self.task("core_check", "release", "full")["relation"], "same")
 
+    def test_core_check_names_the_installed_core(self):
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.assertEqual(self.task("core_check", "release", "lite")["installed"], BETA)
+        self.assertEqual(self.task("core_check", "rc", "lite")["installed"], BETA)
+        self.installed.unlink()
+        self.assertEqual(self.task("core_check", "release", "lite")["installed"], "-")
+
+    def test_core_check_repairs_an_interrupted_rename_before_comparing(self):
+        self.offer(BETA)
+        self.publish(beta=BETA)
+        folder = self.installed.parent
+        old = (folder / "info").read_text()
+        for kept in (False, True):
+            with self.subTest(kept=kept):
+                if kept:
+                    self.have(BETA, "lite", "arm64")
+                    self.installed.replace(folder / "sing-box.old")
+                    (folder / "info").replace(folder / "info.old")
+                self.have(STABLE, "lite", "arm64")
+                (folder / "info").replace(folder / "info.new")
+                new = (folder / "info.new").read_text()
+                (folder / "info").write_text(old)
+                task = self.task("core_check", "beta", "lite")
+                self.assertEqual(task["relation"], "same" if kept else "older")
+                self.assertEqual((folder / "info").read_text(), old if kept else new)
+                self.assertEqual(self.current(), f"{BETA if kept else STABLE} lite arm64")
+                self.assertEqual(task["installed"], BETA if kept else STABLE)
+
+    def test_core_check_reports_a_failed_rollback_and_keeps_the_backup(self):
+        self.offer(BETA)
+        self.publish(beta=BETA)
+        folder = self.installed.parent
+        self.installed.replace(folder / "sing-box.old")
+        (folder / "info").replace(folder / "info.old")
+        self.have(STABLE, "lite", "arm64")
+        (self.bin / "mv").write_text('#!/opt/busybox/ash\n[ "$2" != "$DATA/core/sing-box.old" ] || exit 1\nexec /opt/busybox/mv "$@"\n')
+        (self.bin / "mv").chmod(0o755)
+        task = self.task("core_check", "beta", "lite")
+        self.assertEqual((task["state"], task["error"]), ("failed", "lost"))
+        self.assertTrue((folder / "sing-box.old").exists())
+        self.assertTrue((folder / "info.old").exists())
+
     def test_nobody_waits_for_a_download(self):
         self.offer(STABLE)
         self.publish(release=STABLE)
@@ -455,7 +514,9 @@ class ApiTests(CoreSource):
         self.publish(release=STABLE)
         other = self.start("ab_lock && echo held && sleep 600")
         self.assertEqual(other.stdout.readline(), "held\n")
-        self.assertEqual(self.task("core_check", "release", "lite")["relation"], "newer")
+        task = self.task("core_check", "release", "lite")
+        self.assertEqual((task["state"], task["error"]), ("failed", "busy"))
+        self.assertEqual(self.source.asked, ["/github/core-feed/index.txt"])
         task = self.task("core_update", "release", "lite", STABLE, BETA)
         self.assertEqual((task["state"], task["error"], self.current()), ("failed", "busy", f"{BETA} lite arm64"))
         self.assertEqual([path.name for path in self.run_dir.glob("*.core")], [])

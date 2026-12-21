@@ -21,10 +21,10 @@ export class Router {
   // What a test may change: how long the parts of an action take; how many milliseconds lie between what an action, such as
   // "poll", has done and its answer; how long the next files take to arrive; how long the next choices of a channel take before
   // they are stored; whether the storage is full; an error that every longer action ends with; and the time that files get.
-  calm() { Object.assign(this, { skin: 'ASUSWRT', pause: 120, late: {}, reads: [], waits: [], uploads_late: [], full: false, refuse: null, frozen: null }); }
+  calm() { Object.assign(this, { skin: 'ASUSWRT', pause: 120, late: {}, reads: [], waits: [], uploads_late: [], full: false, refuse: null, finish: null, frozen: null }); }
   stamp() { return this.frozen ?? now(); }
   reset(configs = {}) {
-    Object.assign(this, { configs: new Map(), active: '', phase: 'stopped', reason: '', text: '', since: now(), enabled: false, memory: 0, task: null, channel: 'beta', dpi: false,
+    Object.assign(this, { configs: new Map(), active: '', phase: 'stopped', reason: '', text: '', since: now(), enabled: false, memory: 0, task: null, channel: 'beta', dpi: false, left: false,
       core: { id: '1.15.0-beta.4-r1', edition: 'lite', arch: 'arm64', size: 9363456 }, generation: (this.generation || 100) + 1, log: '', broken: '', offers: {}, update: null });
     for (const [name, text] of Object.entries(configs)) { this.configs.set(name, { text, time: now() - 7200 }); this.active ||= name; }
   }
@@ -53,7 +53,9 @@ export class Router {
     (async () => {
       await sleep(this.pause);
       const result = this.refuse ? { state: 'failed', ...this.refuse } : await work(id) || {}, place = /row (\d+), column (\d+)/.exec(result.message || '');
-      this.task = { id, kind, state: 'ok', message: '', name, ...result, ...(place ? { row: Number(place[1]), column: Number(place[2]) } : {}) };
+      const task = { id, kind, state: 'ok', message: '', name, ...result, ...(place ? { row: Number(place[1]), column: Number(place[2]) } : {}) };
+      const finish = this.finish; this.finish = null;
+      this.task = finish ? await finish(task) : task;
     })();
     return { task: id };
   }
@@ -117,7 +119,8 @@ export class Router {
       case 'check': { const text = args[1] === '-' ? this.configs.get(name).text : this.take(args[1]);
         return this.job('check', name, async () => { const message = this.check(name, text); return message ? { state: 'failed', error: 'check_failed', message } : {}; }); }
       case 'core_check': return this.job('core_check', '', async () => { const offer = this.offers[args[0]]; if (this.update?.error === 'offline') return { state: 'failed', error: 'offline' };
-        return offer ? { relation: this.relation(offer, args[1]), core: offer, edition: args[1], arch: 'arm64', size: args[1] === 'full' ? 14600000 : 9363456 } : { relation: 'none' }; });
+        const installed = this.core.id || '-';
+        return offer ? { relation: this.relation(offer, args[1]), installed, core: offer, edition: args[1], arch: 'arm64', size: args[1] === 'full' ? 14600000 : 9363456 } : { relation: 'none', installed }; });
       case 'core_update': return this.job('core_update', '', () => this.replace(...args));
       default: return 'bad_request';
     }

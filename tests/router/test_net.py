@@ -257,6 +257,19 @@ class NetTests(Router):
                 if "//" not in text and "#" not in text:
                     self.assertEqual(self.plan(text.replace("\n", " ")), wanted)
 
+    def test_the_plan_reads_escaped_strings_and_ignores_case_in_names(self):
+        plain = '{ "inbounds": [{ "type": "tun", "auto_redirect": true, "auto_route": true, "address": ["fd00::1/126"], "iproute2_rule_index": 9100 }] }'
+        escaped = r'''{ "inbounds": [{
+            "auto\u005fredirect": true,
+            "type": "tun",
+            "Auto_Route": true,
+            "ADDRESS": ["fd00\u003a\u003a1/126"],
+            "IPROUTE2_rule_index": 9100
+        }] }'''
+        self.assertEqual(self.plan(escaped), self.plan(plain))
+        self.assertEqual(self.plan(r'{"log": {"level": "i\u006efo"}}'), [])
+        self.assertEqual(self.plan(r'{"log": {"level": "\u0049nfo"}}'), ["quiet"])
+
     def test_a_config_that_hides_the_start_is_known(self):
         for text, quiet in {
                 '{}': False, '{ "log": {} }': False, '{ "log": { "level": "info" } }': False, '{ "log": { "level": "trace", "disabled": false } }': False,
@@ -394,6 +407,65 @@ class NetTests(Router):
         self.assertIn(other, net["rules4"])
         self.assertFalse([rule for rule in net["rules4"] if rule in network.policy()])
 
+    def test_rules_that_a_run_before_left_keep_their_owner(self):
+        # They could not be taken away, another program has added one of the same priority since, and the next run has a
+        # config with other numbers. Its start removes the list of the run before.
+        self.before_start('{ "inbounds": [{ "type": "tun", "auto_route": true, "auto_redirect": true, "iproute2_rule_index": 12000 }] }')
+        self.install_rules(start=12000)
+        self.sh('ab_hooks >"$RUN/hooks"')
+        other = [12001, "from all fwmark 0x7 lookup 405"]
+        self.change(lambda net: (net["rules4"].append(other), net["routes"].update({"405": ["default dev wgc5"]})))
+        fake = self.bin / "ip"
+        self.assertEqual(self.run_sh(f'ip() {{ [ "$3" != del ] || return 2; "{fake}" "$@"; }}; ab_net_back').returncode, 1)
+        self.config()
+        self.sh('ab_net_plan; rm -f "$RUN/hooks"; ab_net_back')
+        net = self.load("net")
+        self.assertIn(other, net["rules4"])
+        self.assertEqual(net["routes"].get("405"), ["default dev wgc5"])
+        self.assertFalse([rule for rule in net["rules4"] if rule in network.policy(start=12000)])
+        self.assertFalse((self.run_dir / "net").exists())
+
+    def test_a_rule_that_differs_from_the_cores_in_its_table_is_not_the_cores(self):
+        # Only the rule of priority 1 gets a table with a new number each time. The others name the tun's table.
+        self.before_start()
+        self.install_rules()
+        self.sh('ab_hooks >"$RUN/hooks"')
+        other = [9001, "from all fwmark 0x2023 lookup 402"]
+        self.change(lambda net: (net["rules4"].append(other), net["routes"].update({"402": ["default dev wgc2"]})))
+        self.sh("ab_rules_clear")
+        net = self.load("net")
+        self.assertIn(other, net["rules4"])
+        self.assertEqual(net["routes"].get("402"), ["default dev wgc2"])
+        self.assertFalse([rule for rule in net["rules4"] if rule in network.policy()])
+
+    def test_a_family_without_an_address_has_only_the_closing_rule_of_the_core(self):
+        # strict_route closes it with an unreachable rule. Another program adds a rule there while the core starts, before
+        # the list of the core's rules is taken.
+        self.before_start('{ "inbounds": [{ "type": "tun", "address": ["172.19.0.1/30"], "auto_route": true, "auto_redirect": true, '
+                          '"strict_route": true }] }')
+        self.install_rules()
+        closing, other = [9000, "from all unreachable"], [9001, "from all fwmark 0x1 lookup 402"]
+        self.change(lambda net: net.update(rules6=[rule for rule in net["rules6"] if rule not in network.policy()] + [closing, other]))
+        self.sh('ab_hooks /dev/null >"$RUN/hooks"')
+        self.sh("ab_rules_clear")
+        rules6 = self.load("net")["rules6"]
+        self.assertIn(other, rules6)
+        self.assertNotIn(closing, rules6)
+
+    def test_a_table_that_cannot_be_listed_is_not_taken_for_clean(self):
+        # Another program holds it for longer than the plugin tries again.
+        self.before_start()
+        self.install_rules()
+        busy = 'ab_ipt() { case " $* " in *" iptables -t nat -S "*) return 4;; esac; "$@" 2>/dev/null; }; '
+        result = self.run_sh(busy + "ab_net_back")
+        self.assertEqual((result.returncode, result.stderr), (1, ""))
+        self.assertTrue((self.run_dir / "net").exists())
+        self.assertIn("不知道撤干净了没有", (self.run_dir / "log").read_text())
+        self.assertEqual(self.run_sh(busy + "ab_hooks").returncode, 1)
+        self.sh("ab_net_back")
+        self.assertEqual(network.jumps(self.load("net")), {})
+        self.assertFalse((self.run_dir / "net").exists())
+
     def test_a_plan_that_cannot_be_made_leaves_the_last_one(self):
         self.config()
         (self.run_dir / "plan").write_text("queue 100\n")
@@ -468,6 +540,21 @@ class NetTests(Router):
         self.sysctl("ipv4/conf/br0/rp_filter", "0")
         self.sh("ab_net_restore")
         self.assertEqual(self.sysctl("ipv4/conf/br0/rp_filter"), "2")
+
+    def test_parameters_are_saved_anew_while_rules_stay(self):
+        # The rules of the run before could not be taken away; its parameters are back already. Meanwhile the firmware
+        # sets one to the value that the core would set.
+        self.before_start()
+        self.install_rules()
+        fake = self.bin / "ip"
+        stay = f'ip() {{ [ "$3" != del ] || return 2; "{fake}" "$@"; }}; '
+        self.assertEqual(self.run_sh(stay + "ab_net_back").returncode, 1)
+        self.assertEqual(self.sysctl("ipv4/conf/br0/rp_filter"), "1")
+        self.sysctl("ipv4/conf/br0/rp_filter", "0")
+        self.sh("ab_net_save")
+        self.install_rules()
+        self.assertEqual(self.run_sh(stay + "ab_net_back").returncode, 1)
+        self.assertEqual((self.sysctl("ipv4/conf/br0/rp_filter"), self.sysctl("ipv4/conf/ppp0/rp_filter")), ("0", "1"))
 
     def test_save_reads_the_kernels_own_files(self):
         # The kernel answers only the first read of such a file, and the shell reads one byte at a time.
