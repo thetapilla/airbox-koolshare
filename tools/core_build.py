@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 
 import images
@@ -112,14 +113,25 @@ def builder():
 def resolve(version):
     """Everything that a build of VERSION depends on, so that several machines can build the same."""
     saved = CORES / core_id(version) / "plan.json"
-    if saved.exists():
-        return json.loads(saved.read_text())
+    try:
+        plan = json.loads(saved.read_text())
+        if isinstance(plan, dict) and {"version", "commit", "go"} <= plan.keys():
+            return plan
+    except (FileNotFoundError, ValueError):
+        pass
     commit = commit_of(version)
     tree = source(commit)
     report(tag_changes((tree / "release/DEFAULT_BUILD_TAGS").read_text()))
     plan = {"version": version, "commit": commit, "go": go_version((tree / ".github/workflows/build.yml").read_text())}
     saved.parent.mkdir(parents=True, exist_ok=True)
-    saved.write_text(json.dumps(plan) + "\n")
+    descriptor, temporary = tempfile.mkstemp(dir=saved.parent, prefix="plan.", suffix=".new")
+    try:
+        with os.fdopen(descriptor, "w") as output:
+            output.write(json.dumps(plan) + "\n")
+        os.replace(temporary, saved)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
     return plan
 
 

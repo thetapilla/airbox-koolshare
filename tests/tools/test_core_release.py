@@ -415,6 +415,18 @@ class ReleaseTests(unittest.TestCase):
         # One that has been carried out already may run again: it finds nothing to do.
         self.assertFalse(self.publish(newer))
 
+    def test_a_plan_from_an_older_recipe_does_not_take_a_channel_back(self):
+        # A run of an older commit, started again after the build number has gone up: its recipe has the old number.
+        recipe = core_release.core_id.__globals__["RECIPE"]
+        for build in (1, 2):
+            with mock.patch.dict(recipe, build=build):
+                self.built("1.15.0-beta.4")
+                self.publish(self.plan(TAGS))
+        feed, releases = self.github.fetch("core-feed/index.txt"), set(self.github.releases)
+        with mock.patch.dict(recipe, build=1), self.assertRaises(SystemExit):
+            self.publish(self.plan(TAGS))
+        self.assertEqual((self.github.fetch("core-feed/index.txt"), set(self.github.releases)), (feed, releases))
+
     def test_a_build_that_was_cut_off_is_no_bundle(self):
         self.built("1.15.0-beta.4")
         (self.dir / "cores" / prepare_bundle.NAME / "lite" / "arm64" / "build.json").write_text('{"id": ')

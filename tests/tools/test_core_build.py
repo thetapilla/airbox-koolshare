@@ -60,6 +60,26 @@ class CoreBuildTests(unittest.TestCase):
                 core_build.check_size(file, "lite")
             core_build.check_size(file, "full")
 
+    def test_a_broken_plan_is_resolved_again(self):
+        plan = {"version": "1.15.0-beta.4", "commit": "c" * 40, "go": "1.27.5"}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(core_build, "CORES", Path(folder)):
+            saved = Path(folder) / core_build.core_id(plan["version"]) / "plan.json"
+            saved.parent.mkdir()
+            tree = Path(folder) / "source"
+            (tree / "release").mkdir(parents=True)
+            (tree / ".github/workflows").mkdir(parents=True)
+            tags = core_build.RECIPE["tags"]
+            (tree / "release/DEFAULT_BUILD_TAGS").write_text(",".join(tags["lite"] + tags["full"] + tags["unused"]))
+            (tree / ".github/workflows/build.yml").write_text(WORKFLOW.format(plan["go"], plan["go"]))
+            with mock.patch.object(core_build, "commit_of", return_value=plan["commit"]), mock.patch.object(core_build, "source", return_value=tree):
+                for broken in ("{", "[]", *(json.dumps({k: v for k, v in plan.items() if k != key}) for key in plan)):
+                    with self.subTest(broken=broken):
+                        saved.write_text(broken)
+                        with saved.open() as old:
+                            self.assertEqual(core_build.resolve(plan["version"]), plan)
+                            self.assertEqual(old.read(), broken)
+                        self.assertEqual(json.loads(saved.read_text()), plan)
+
     def test_a_core_from_before_has_to_fit_as_well(self):
         plan = {"version": "1.15.0-beta.4", "commit": "c" * 40, "go": "1.27.5"}
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(core_build, "CORES", Path(folder)):

@@ -168,6 +168,14 @@ def release_core(github, version, folder, key, public, target, listed=()):
     return cores
 
 
+def earlier_build(name, current):
+    """Whether the core NAME is the version of the core CURRENT under a lower build number."""
+    if not name or not current:
+        return False
+    (version, _, build), (now, _, now_build) = name.rpartition("-r"), current.rpartition("-r")
+    return version == now and int(build) < int(now_build)
+
+
 def publish(github, plan, folder, key, public=core_index.PUBLIC_KEY, target="main"):
     """Carry out a plan of tools/core_plan.py. Returns whether the list of cores has changed."""
     current = github.fetch("core-feed/index.txt", missing=True)
@@ -175,6 +183,9 @@ def publish(github, plan, folder, key, public=core_index.PUBLIC_KEY, target="mai
     # A plan that a newer one has overtaken would take the channels back. One that has been carried out already may run again.
     if "feed" in plan and plan["feed"] != (current and hashlib.sha256(current).hexdigest()) and listed[0] != plan["channels"]:
         raise SystemExit("the list of cores has changed since this plan was made: a new run makes a new one")
+    # A run of an older commit, started again, has the build number of an older recipe.
+    if back := sorted(channel for channel, name in plan["channels"].items() if earlier_build(name, listed[0].get(channel))):
+        raise SystemExit(f"this plan takes {', '.join(back)} back to an earlier build of the same version: it comes from an older recipe")
     cores = {}
     for version in plan["build"]:
         cores[core_id(version)] = release_core(github, version, folder, key, public, target, listed[1])
