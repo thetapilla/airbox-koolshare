@@ -41,7 +41,7 @@ class PackageTests(unittest.TestCase):
 
     def test_content(self):
         out = self.build("a")
-        valid = {"hnd": "hnd", "hnd64": "hnd64", "mtk": "mtk", "ipq32": "ipq32", "qca": "qca", "universal": "hnd\nmtk\nipq32\nqca"}
+        valid = {"hnd": "hnd", "hnd64": "hnd", "mtk": "mtk", "ipq32": "ipq32", "qca": "qca", "universal": "hnd\nmtk\nipq32\nqca"}
         arches = {"hnd": ["arm"], "hnd64": ["arm64"], "mtk": ["arm64"], "ipq32": ["arm"], "qca": ["arm"], "universal": ["arm", "arm64"]}
         for platform in valid:
             with self.subTest(platform), tarfile.open(out / f"airbox_0.1.0_{platform}.tar.gz") as tar:
@@ -64,6 +64,15 @@ class PackageTests(unittest.TestCase):
                 allowed = r"(\.valid|LICENSE|NOTICE|version|manifest|release\.pem|(un)?install\.sh|scripts/airbox_\w+(\.sh)?|init\.d/[SN]98airbox\.sh|webs/Module_airbox\.asp|res/(airbox\.(js|css)|icon-airbox\.png)|core/arm(64)?/(sing-box|info))"
                 self.assertEqual([name for name in files if not re.fullmatch(allowed, name)], [])
                 self.assertEqual([name for name, data in text.items() if b"PRIVATE KEY" in data], [])
+
+    def test_the_software_center_takes_every_package(self):
+        # It compares whole words of .valid with the platform of the router, and counts hnd_v7 and hnd_v8 as hnd.
+        out = self.build("a")
+        routers = {"hnd": {"hnd"}, "hnd64": {"hnd"}, "mtk": {"mtk"}, "ipq32": {"ipq32"}, "qca": {"qca"}, "universal": {"hnd", "mtk", "ipq32", "qca"}}
+        for platform, tags in routers.items():
+            with self.subTest(platform), tarfile.open(out / f"airbox_0.1.0_{platform}.tar.gz") as tar:
+                words = re.split(r"[\s,;|]+", tar.extractfile("airbox/.valid").read().decode())
+                self.assertEqual({"hnd" if word in ("hnd_v7", "hnd_v8") else word for word in words if word}, tags)
 
     def test_browsers_fetch_the_scripts_of_this_package(self):
         # The version stays the same while a package is replaced, so the address names the content.

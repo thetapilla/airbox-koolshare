@@ -60,6 +60,8 @@ python3 tools/smoke_httpdb.py --firmware-root .../RT-AX86U_PRO/rootfs --page --s
 - 第一条通过软件中心安装安装包，把页面的每个动作走一遍，触发 WAN 和防火墙事件，运行中升级，再由软件中心卸载，最后核对文件、设置、定时任务和网络都与安装前一致。
 - `--page` 用 Chrome 打开固件自己的网页框架里的插件页，上传配置、启动、编辑、保存，检查四种皮肤，并保存截图。
 
+路由器上的软件中心会在线更新，比固件自带的新。要用现在这一版来测，先复制一份固件根目录，把路由器 `/koolshare` 里软件中心自己的文件放进副本的 `rom/etc/koolshare`：`bin/sc-endpoint`、`bin/sc-platform`、`bin/httpdb`、`bin/kscore.sh`、`bin/ks-*.sh`、`scripts/base.sh`、`scripts/ks_*.sh`、`webs/Module_Soft*.asp`、`res/softcenter*`、`res/soft-v19`、`res/layer`、`.soft_ver` 和 `.valid`。路由器的 `bin` 里指向 `/rom/etc/koolshare` 的链接不要放进去。
+
 固件的 32 位程序由 QEMU 运行，它不能把防火墙和路由的调用交给内核，所以 iptables 和 ip 用本机编译的同类程序代替；nvram 用文件代替。
 
 ## 设备验证

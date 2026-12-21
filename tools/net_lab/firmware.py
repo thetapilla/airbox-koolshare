@@ -27,7 +27,8 @@ import lab
 from lab import expect, until
 
 FW, PACKAGES = Path("/fw"), sorted(Path("/dist").glob("airbox_*.tar.gz"))
-PACKAGE = next(path for path in PACKAGES if "universal" in path.name)
+# These firmwares are for HND models, and the lab's kernel has 64 bits.
+PACKAGE = next(path for path in PACKAGES if "hnd64" in path.name)
 ENV = "env -i PATH=/bin:/usr/bin:/sbin:/usr/sbin HOME=/root"
 NVRAM = {"wan0_state_t": "2", "ntp_ready": "1", "ipv6_service": "disabled", "http_username": "admin", "http_lanport": "80", "lan_ifname": "br0",
          "lan_ipaddr": lab.ROUTER, "lan_netmask": "255.255.255.0", "preferred_lang": "CN", "sw_mode": "1", "wans_dualwan": "wan none", "firmver": "3.0.0.6", "buildno": "102.4", "extendno": "0"}
@@ -83,6 +84,8 @@ def boot(model):
     run("dbus remove lab_ready")
     run("/koolshare/perp/perp.sh start >/dev/null 2>&1 </dev/null")
     until(lambda: run("netstat -ltn", check=False).count(":3030 "), "the firmware's web server")
+    # A newer software center notes where it downloads from when the router starts.
+    run("[ ! -x /koolshare/bin/sc-endpoint ] || { /koolshare/bin/sc-endpoint init >/dev/null && /koolshare/bin/sc-endpoint notify; }")
     # From here on this program talks to the router from inside.
     os.setns(os.open("/var/run/netns/rt", os.O_RDONLY), os.CLONE_NEWNET)
 

@@ -21,9 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULE = "airbox"
 VERSION = (ROOT / "VERSION").read_text().strip()
 # platform: (the lines of .valid, the architectures of the cores inside). The
-# software center knows no hnd64. It takes that package on HND models, because
-# the name contains hnd, and the installer looks at the kernel.
-PLATFORMS = {"hnd": (("hnd",), ("arm",)), "hnd64": (("hnd64",), ("arm64",)), "ipq32": (("ipq32",), ("arm",)), "mtk": (("mtk",), ("arm64",)),
+# software center compares .valid with the platform of the router, which says
+# nothing about the kernel. The installer looks at that.
+PLATFORMS = {"hnd": (("hnd",), ("arm",)), "hnd64": (("hnd",), ("arm64",)), "ipq32": (("ipq32",), ("arm",)), "mtk": (("mtk",), ("arm64",)),
              "qca": (("qca",), ("arm",)), "universal": (("hnd", "mtk", "ipq32", "qca"), ("arm64", "arm"))}
 
 

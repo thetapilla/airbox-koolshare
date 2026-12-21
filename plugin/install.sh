@@ -27,7 +27,6 @@ check_platform() {
         TUF_6500) fail "TUF-BE6500 的内核缺少核心需要的功能，不能使用 Airbox";;
         *) platform=hnd;;
     esac
-    [ "$platform" != hnd ] || ! grep -qx hnd64 "$PKG/.valid" || platform=hnd64
     grep -qx "$platform" "$PKG/.valid" || fail "这个安装包不适合 $model，请换对应平台的安装包或者通用包"
     arch=arm
     [ "$(uname -m)" != aarch64 ] || [ ! -d "$PKG/core/arm64" ] || arch=arm64

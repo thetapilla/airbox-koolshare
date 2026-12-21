@@ -613,7 +613,9 @@ def install(package):
     """What the software center does with an uploaded package."""
     sh(f"cd /tmp && PATH=$AIRBOX_PATH tar -zxf {package}")
     valid = {"RT-AX86U_PRO": "hnd", "TX-AX6000": "mtk", "RT-AX89X": "qca", "ZenWiFi_BD4": "ipq32"}[json.loads((WORK / "nvram.json").read_text())["odmpid"]]
-    expect("the software center accepts it", any(valid in line for line in Path("/tmp/airbox/.valid").read_text().splitlines()), True)
+    # It compares whole words, and counts hnd_v7 and hnd_v8 as hnd.
+    words = re.split(r"[\s,;|]+", Path("/tmp/airbox/.valid").read_text())
+    expect("the software center accepts it", valid in {"hnd" if word in ("hnd_v7", "hnd_v8") else word for word in words}, True)
     sh("PATH=$AIRBOX_PATH dbus remove softcenter_module_airbox_version")
     print("      " + sh("/tmp/airbox/install.sh").strip().replace("\n", "\n      "), flush=True)
     sh("rm -rf /tmp/airbox")
