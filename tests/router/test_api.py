@@ -306,6 +306,18 @@ class ApiTests(CoreSource):
             (self.conf / ("😀" * 60 + f"{number:02}.json")).write_text("{}")
         self.assertIn("home.json", [config["name"] for config in self.poll(full="1")["configs"]])
 
+    def test_the_config_in_use_is_always_listed(self):
+        # Files copied by hand fill the list's share before its turn comes.
+        for number in range(40):
+            (self.conf / ("a" + "😀" * 60 + f"{number:02}.json")).write_text("{}")
+        (self.conf / "zz.json").write_text("{}")
+        (self.conf / ".active").write_text("zz.json\n")
+        configs = self.poll(full="1")["configs"]
+        names = [config["name"] for config in configs]
+        self.assertIn("zz.json", names)
+        self.assertEqual(names, sorted(names, key=str.encode))
+        self.assertLessEqual(len(json.dumps(configs, ensure_ascii=False, separators=(",", ":")).encode()), 10500)
+
     def test_the_whole_log(self):
         self.sh('ab_log info "第一行"; ab_log warn "第二行"')
         answer = self.call("log_read")
