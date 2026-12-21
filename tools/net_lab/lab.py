@@ -34,6 +34,9 @@ LAN, GUEST, ROUTER, ROUTER_GUEST = "192.168.50.100", "192.168.60.100", "192.168.
 WAN_IP, WAN_GATEWAY, PROXY = "192.0.2.2", "192.0.2.1", "198.51.100.10"
 # www.example.net and its address are in no list of the example config; www.example.org and 203.0.113.50 are.
 DIRECT, LISTED, LISTED_SITE, DNS = "93.184.216.34", "203.0.113.50", "142.250.1.1", "114.114.114.114"
+# The same for IPv6, which only the scenario ipv6 has
+LAN6, ROUTER6, WAN6, WAN_GATEWAY6 = "2600:1f00:50::100", "2600:1f00:50::1", "2600:1f00:1::2", "2600:1f00:1::1"
+DIRECT6, REFUSED6 = "2606:2800:21f::34", "2607:f8b0:1::50"
 WORK, RUN, ROOT = Path("/tmp/lab"), Path("/var/run/airbox"), Path("/koolshare")
 IPTABLES = "/opt/iptables/sbin"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "AIRBOX_PATH": "/opt/firmware:/opt/busybox", "AIRBOX_FAKES": str(WORK)}
@@ -100,7 +103,7 @@ def rules(port):
 def serve(port, *addresses):
     """Tell every HTTP and UDP client which address it comes from."""
     def udp(address):
-        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM)
         server.bind((address, int(port)))
         while True:
             _, peer = server.recvfrom(2048)
@@ -110,13 +113,19 @@ def serve(port, *addresses):
     for address in addresses:
         threading.Thread(target=udp, args=(address,), daemon=True).start()
     # http.server's own class looks its name up first, which takes long without a DNS server.
-    socketserver.ThreadingTCPServer.allow_reuse_address = True
-    socketserver.ThreadingTCPServer(("0.0.0.0", int(port)), Who).serve_forever()
+    class Server(socketserver.ThreadingTCPServer):
+        address_family, allow_reuse_address = socket.AF_INET6 if ":" in addresses[0] else socket.AF_INET, True
+
+        def server_bind(self):
+            if self.address_family == socket.AF_INET6:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            super().server_bind()
+    Server(("::" if ":" in addresses[0] else "0.0.0.0", int(port)), Who).serve_forever()
 
 
 def packets(address, port, count, source):
     """Send COUNT packets over one flow, each after the answer to the one before, and print the answers."""
-    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM)
     client.bind(("", int(source)))
     client.settimeout(1)
     answers = []
@@ -265,7 +274,7 @@ unused = itertools.count(10000)
 
 
 def way(answer):
-    return {f"peer={PROXY}": "proxy", f"peer={WAN_IP}": "direct"}.get(answer.strip(), answer.strip() or "nothing")
+    return {f"peer={PROXY}": "proxy", f"peer={WAN_IP}": "direct", f"peer={LAN6}": "direct"}.get(answer.strip(), answer.strip() or "nothing")
 
 
 def web(name, ns="lan"):
@@ -276,7 +285,7 @@ def web(name, ns="lan"):
 
 
 def tcp(address, ns="lan", port=80):
-    return way(sh(f"curl -s --max-time 3 http://{address}:{port}/", ns, check=False))
+    return way(sh(f"curl -s -g --max-time 3 http://{f'[{address}]' if ':' in address else address}:{port}/", ns, check=False))
 
 
 def flow(address, count=1, ns="lan", port=80, source=0):
@@ -441,6 +450,36 @@ def marks():
     firewall(dpi=11000, hook=True)
     tailscale()
     recovers("a rebuilt firewall")
+
+
+def ipv6():
+    """A tun with IPv6 addresses, too: some sites stay direct, others are refused, and whoever connects to a device from outside gets its answers."""
+    build()
+    v6 = f"{IPTABLES}/ip6tables"
+    sh(f"ip addr add {LAN6}/64 dev eth0 nodad; ip -6 route add default via {ROUTER6}", "lan")
+    sh(f"ip addr add {ROUTER6}/64 dev br0 nodad; ip addr add {WAN6}/64 dev eth0 nodad; ip -6 route add default via {WAN_GATEWAY6}; echo 1 >/proc/sys/net/ipv6/conf/all/forwarding; "
+       f"{v6} -P FORWARD DROP; {v6} -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; {v6} -A FORWARD -i br0 -o eth0 -j ACCEPT; {v6} -A FORWARD -d {LAN6} -p tcp --dport 5000 -j ACCEPT")
+    sh(f"ip addr add {WAN_GATEWAY6}/64 dev eth0 nodad; ip -6 route add {LAN6}/64 via {WAN6}; " + "".join(f"ip addr add {a}/128 dev lo nodad; " for a in (DIRECT6, REFUSED6)), "wan")
+    spawn("wan", sys.executable, __file__, "serve", "8000", DIRECT6, REFUSED6)
+    spawn("lan", sys.executable, __file__, "serve", "5000", LAN6)
+
+    def ways():
+        return tcp(DIRECT6, port=8000), flow(DIRECT6, 5, port=8000), tcp(REFUSED6, port=8000), flow(REFUSED6, port=8000), sh(f"curl -s -g --max-time 3 --interface {REFUSED6} http://[{LAN6}]:5000/", "wan", check=False)
+    outside = f"peer={REFUSED6}"
+    until(lambda: ways() == ("direct", (5, "direct"), "direct", (1, "direct"), outside), "IPv6 without the core")
+    before = state()
+    value = json.loads(config(install=False))
+    value["inbounds"][0]["address"].append("fdfe:dcba:9876::1/126")
+    value["route"]["rules"].insert(1, {"ip_cidr": [f"{REFUSED6}/48"], "action": "reject"})
+    (ROOT / "configs/airbox/example.jsonc").write_text(json.dumps(value))
+    start()
+    works("with IPv6")
+    count, through = asked(), tunnelled()
+    expect("a direct site over IPv6 stays in the kernel", (tcp(DIRECT6, port=8000), flow(DIRECT6, 5, port=8000), asked() - count, tunnelled() - through), ("direct", (5, "direct"), 2, 0))
+    expect("a refused one is not reached", (tcp(REFUSED6, port=8000), flow(REFUSED6, port=8000)), ("nothing", (0, "nothing")))
+    expect("a connection from outside gets the device's answers", ways()[-1], outside)
+    service("stop")
+    same_state(before, "stopped")
 
 
 def crash():
@@ -657,7 +696,7 @@ def package(file, model, machine):
 
 
 HELPERS = {"serve": serve, "packets": packets, "burst": burst, "rules": rules}
-SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "crash": crash, "hang": hang, "rebuild": rebuild,
+SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "ipv6": ipv6, "crash": crash, "hang": hang, "rebuild": rebuild,
              "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
 
 
