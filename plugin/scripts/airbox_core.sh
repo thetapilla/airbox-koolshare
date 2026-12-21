@@ -131,7 +131,7 @@ ab_core_ready() {
     # Listing the rules takes several programs: once a second is enough.
     [ "$AB_UPTIME" != "$AB_LOOKED" ] || return 1
     AB_LOOKED=$AB_UPTIME
-    hooks=$(ab_hooks)
+    hooks=$(ab_hooks) || return 1
     if [ "$hooks" != "$AB_SEEN" ]; then
         AB_SEEN=$hooks AB_SEEN_AT=$AB_UPTIME
         return 1
@@ -170,14 +170,16 @@ ab_settle() {
 # along. The line for that is never found among the rules, so the next check
 # reloads the core. With "whole" the list also has to have at least what the
 # core always installs: the firmware may have taken rules away before it ran
-# the hook. After a reload the list is what it is.
+# the hook. After a reload the list is what it is. A list of the policy rules
+# that did not come counts as disturbed too.
 ab_hooks_note() {
+    local listed=1
     # The list from before must not decide which rules belong to the core.
-    ab_hooks /dev/null >"$RUN/hooks.new"
+    ab_hooks /dev/null >"$RUN/hooks.new" || listed=0
     mv -f "$RUN/hooks.new" "$RUN/hooks"
     ab_events
     AB_DISTURBED=0
-    [ "$AB_EVENTS" = "$1" ] && { [ "${2:-}" != whole ] || ab_hooks_whole; } || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
+    [ "$listed" = 1 ] && [ "$AB_EVENTS" = "$1" ] && { [ "${2:-}" != whole ] || ab_hooks_whole; } || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
 }
 
 # The guard
@@ -227,7 +229,7 @@ ab_prepare() {
     fi
     [ -z "$AB_REASON" ] || return 1
     mkdir -p "$DATA/work"
-    ab_net_plan
+    ab_net_plan || { AB_TEXT="读不出配置里的网络设置"; return 1; }
     ab_wrapper
     ab_net_save || { AB_TEXT="读不到路由器现在的网络设置"; return 1; }
 }
@@ -369,14 +371,15 @@ ab_started() {
 
 # Removes what belongs to one run of the core. The log, the state and the note
 # about the guard stay: the guard clears up too, and still has to tell why. So
-# do the notes about the network while rules of the core are left.
+# do the notes about the network while rules of the core are left, with the list
+# of the rules that the core had installed.
 ab_files_clear() {
     local name
     rm -rf "${RUN:?}/bin"
-    for name in backlog config.json core core.exit events fatal hooks hooks.new recheck started stop; do
+    for name in backlog config.json core core.exit events fatal hooks.new recheck started stop; do
         rm -f "${RUN:?}/$name"
     done
-    [ -f "$RUN/net" ] || rm -f "$RUN/plan"
+    [ -f "$RUN/net" ] || rm -f "$RUN/plan" "$RUN/plan.old" "$RUN/hooks"
 }
 
 # Ends processes and waits until they are gone. Those that do not react within

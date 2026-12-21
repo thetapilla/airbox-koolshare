@@ -304,6 +304,10 @@ class CoreTests(Router):
         self.service("stop")
         self.assertEqual(self.load("net")["rules4"], before)
 
+    def test_a_plan_that_cannot_be_made_stops_the_start(self):
+        # Without it the core's queue and rules would not be known.
+        self.assertEqual(self.sh('ab_net_plan() { return 1; }; ab_prepare; echo "$? $AB_REASON|$AB_TEXT"'), "1 |读不出配置里的网络设置\n")
+
     def test_a_new_name_while_the_guard_starts_the_core(self):
         # The guard holds no lock. It finds the old name while the page gives the config a new one.
         rename = """mv "$CONF/home.json" "$CONF/new.json"; ab_pause() { echo new.json >"$CONF/.active"; }; """
