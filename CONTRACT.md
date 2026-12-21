@@ -113,7 +113,7 @@ dbus 里只有两项设置：`airbox_enable`（`1` 为启用）和 `airbox_chann
 | `save` | 名字、上传号 | 任务，带 `saved` |
 | `check` | 名字、上传号或 `-` | 任务；`-` 表示检查已保存的内容。上传的超过 1 MiB 时回复 `too_big` |
 | `core_check` | 通道、`lite` 或 `full` | 任务，带 `relation`、`core`、`edition`、`arch`、`size` |
-| `core_update` | 通道、`lite` 或 `full`、页面给用户看的核心编号、可选的 `force` | 任务，途中带 `stage`、`size`、`done`；途中和失败时带 `core`，是实际下载和检查的那个核心 |
+| `core_update` | 通道、`lite` 或 `full`、页面给用户看的核心编号、页面当时知道的已装核心编号（没有核心时是 `-`）、可选的 `force` | 任务，途中带 `stage`、`size`、`done`；途中和失败时带 `core`，是实际下载和检查的那个核心 |
 
 成功时回复 `{"ok":true,…}`，失败时回复 `{"ok":false,"error":"<代码>"}`。代码有 `bad_request`、`bad_name`、`exists`、`not_found`、`in_use`、`too_big`、`too_many`、`no_space`、`no_upload` 和 `busy`；`busy` 表示页面的另一个操作还没结束。
 
@@ -129,7 +129,7 @@ dbus 里只有两项设置：`airbox_enable`（`1` 为启用）和 `airbox_chann
 | `row`、`column` | 原话末尾给出的位置，配置的名字里像位置的部分不算 |
 | `saved` | `save` 是否写进了文件。不在使用的配置即使没通过检查也会保存，这时 `state` 是 `ok`，`message` 是检查的结果 |
 | `relation` | `same`、`newer`、`older`、`different` 或 `none` |
-| `error` | 失败在哪一步：`check_failed` 是检查没通过，`start_failed` 是没能启动。`busy` 是等了 90 秒还没轮到。配置存不下或者已经不在时，是上面那几个代码。中途被打断的没有 `error`。更换核心时还有：`offline`、`bad_signature`、`none`、`no_space`、`no_memory`、`cannot_run`、`rejected`、`changed` 和 `lost`。`no_space` 和 `no_memory` 的 `message` 是还差多少 KiB；`changed` 是索引里的核心换成了比现在用的更旧的，要用户重新确认；`lost` 是原来的核心没能放回存储，它留在内存里，下次更换时先放回去 |
+| `error` | 失败在哪一步：`check_failed` 是检查没通过，`start_failed` 是没能启动。`busy` 是等了 90 秒还没轮到。配置存不下或者已经不在时，是上面那几个代码。中途被打断的没有 `error`。更换核心时还有：`offline`、`bad_signature`、`none`、`no_space`、`no_memory`、`cannot_run`、`rejected`、`changed` 和 `lost`。`no_space` 和 `no_memory` 的 `message` 是还差多少 KiB；`changed` 是索引里的核心换成了比现在用的更旧的，或者已装的核心已经不是页面当时知道的那个，要用户重新确认；`lost` 是原来的核心没能放回存储，它留在内存里，下次更换时先放回去 |
 
 `poll` 的回复：
 
@@ -159,6 +159,6 @@ signature <base64>
 
 - 签名是 ECDSA P-256 加 SHA-256，公钥是 [plugin/release.pem](plugin/release.pem)，由固件自带的 `openssl` 校验。
 - 索引没有有效期，以前发布过的索引签名仍然有效。所以镜像出问题时，最多是看不到新版本，或者拿到一个旧版本，页面会标明它比现在的旧；没有发布过的核心不会被采用。
-- 索引在 `core-feed/index.txt`，核心在 `core-v<编号>/airbox-core_<编号>_<版本>_<架构>`。先从 GitHub Release 下载，失败再用镜像 `https://sbcore.thetapilla.xyz/`，两边路径相同。每个来源先走 IPv4，连不上再走 IPv6：有的线路会掐断 IPv6 上的 HTTPS，而 curl 不会自己换。下载太慢就换下一个来源。取索引最多 5 分钟；一次更换里的下载、重新取索引和再下载合在一起最多 15 分钟。
+- 索引在 `core-feed/index.txt`，核心在 `core-v<编号>/airbox-core_<编号>_<版本>_<架构>`。先从 GitHub Release 下载，失败再用镜像 `https://sbcore.thetapilla.xyz/`，两边路径相同。每个来源先走 IPv4，连不上再走 IPv6：有的线路会掐断 IPv6 上的 HTTPS，而 curl 不会自己换。下载太慢就换下一个来源。取索引最多 5 分钟；一次更换里的下载、重新取索引和再下载合在一起最多 15 分钟。取索引用的临时文件带着进程号，被结束的操作留下的下载不会和新的混在一起。
 - 每个核心 Release 里也有一份 `index.txt`，只列出它自己的核心，通道全部留空。打包时用它核对下载的预装核心。
-- 新核心先下载到内存，核对大小和哈希，确认能运行，再用它检查现在的配置，然后才替换。`force` 跳过这次检查，它只对页面给用户看过的那个核心有效：索引刷新以后换成了别的版本，照样要检查，回复里的 `core` 是这个版本，用户再确认的就是它；换成了比现在用的更旧的，就回复 `changed`，由页面重新确认。拿到锁以后再核对一遍文件的大小和哈希，中途被打断的下载可能还在写同一个文件。存储放得下两份时，旧核心留在原处直到新核心启动成功；放不下时留在内存里，换的几秒里断电会丢失核心。新核心和 `core/info` 前后紧接着换上，`info.new` 先写好。原来的核心在运行、正在启动或者在等网络时，新核心启动不了就换回去；原来的核心已经退出，正在重试或者已经停手时，新核心留下。核心文件不在时，`core/info` 不算数，页面显示没有安装，可以重新下载。
+- 新核心先下载到内存，核对大小和哈希，确认能运行，再用它检查现在的配置，然后才替换。`force` 跳过这次检查，它只对页面给用户看过的那个核心有效：索引刷新以后换成了别的版本，照样要检查，回复里的 `core` 是这个版本，用户再确认的就是它；换成了比现在用的更旧的，就回复 `changed`，由页面重新确认。拿到锁以后再核对一遍文件的大小和哈希，中途被打断的下载可能还在写同一个文件。存储放得下两份时，旧核心留在原处直到新核心启动成功；放不下时留在内存里，换的几秒里断电会丢失核心。新核心和 `core/info` 前后紧接着换上，`info.new` 先写好；旧核心的 `info` 以同一个文件的另一个名字 `info.old` 留着，换回去只改名字，不占空间。换核心的中途断电，下次更换开始前按核心文件的实际哈希挑出和它相配的那份说明。下次更换先拿锁收拾上次留下的东西，包括被打断的下载占着的内存。原来的核心在运行、正在启动或者在等网络时，新核心启动不了就换回去；原来的核心已经退出，正在重试或者已经停手时，新核心留下。核心文件不在时，`core/info` 不算数，页面显示没有安装，可以重新下载。

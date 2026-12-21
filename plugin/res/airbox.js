@@ -682,6 +682,8 @@ async function lookForCore() {
   b.disabled = true; b.textContent = '正在检查…'; offer('');
   try {
     const task = await operate('core_check', channel, edition);
+    // The offer is weighed against the core in use as the router has it now.
+    await poll_full();
     // Another choice meanwhile has cleared the offer, and asks for another answer.
     if (edition === $('edition').value && channel === $('channel').value) propose(task, channel, edition);
   } catch (error) { offer(`<p><b>没能检查更新。</b>${said(error)}。</p>`); }
@@ -689,7 +691,8 @@ async function lookForCore() {
 }
 function propose(task, channel, edition) {
   const name = `${task.core} ${edition}`, get = `需要下载 ${mib(task.size || 0)} MiB，换好后会重启核心。`;
-  offered = { channel, edition, name, size: task.size, core: task.core };
+  // The installed core that the user decides against: another page may replace it meanwhile.
+  offered = { channel, edition, name, size: task.size, core: task.core, seen: S.core?.id || '-' };
   if (task.state !== 'ok') offer(`<p><b>没能检查更新。</b>${refused(task)}</p>`);
   else if (task.relation === 'none') offer(`<p><b>${CHANNELS[channel]} 通道里还没有 1.15 的版本。</b>${channel === 'alpha' ? '' : '可以改选 ' + (channel === 'beta' ? 'alpha' : 'beta 或 alpha') + '。'}</p>`);
   else if (task.relation === 'same') offer('<p><b>已经是最新版本。</b></p>');
@@ -698,18 +701,19 @@ function propose(task, channel, edition) {
 }
 // The choices wait while a core is replaced: what the page shows meanwhile is about that one.
 async function replaceCore(force) {
-  const { channel, edition, name, core } = offered, choices = [$('core-check'), $('channel'), $('edition')];
+  const { channel, edition, name, core, seen } = offered, choices = [$('core-check'), $('channel'), $('edition')];
   let again = false;
   offer(`<p><b>正在准备 ${name}…</b></p>`); choices.forEach(x => { x.disabled = true; });
   try {
-    const task = await operate('core_update', channel, edition, core, ...(force ? ['force'] : [])), words = task.message ? `<code>${esc(task.message)}</code>` : '';
+    const task = await operate('core_update', channel, edition, core, seen, ...(force ? ['force'] : [])), words = task.message ? `<code>${esc(task.message)}</code>` : '';
     // A newer core may have taken the place of the one that was offered. The user decides about the one that was fetched.
     if (task.core) adopt(task.core);
     if (task.state === 'ok') {
       await poll_full();
       offer(`<p><b>已换成 ${S.lost ? offered.name : `${S.core.id} ${S.core.edition}`}${!S.lost && S.enabled && S.phase === 'gaveup' ? '，但核心没有启动，原因见页面顶部' : ''}。</b></p>`);
     }
-    // The list offers another core by now, and an older one than the one in use: the user decides anew.
+    // The list offers another core by now, and an older one than the one in use, or the core in use is another one by now:
+    // the user decides anew.
     else if (task.error === 'changed') again = true;
     else if (task.error === 'rejected') offer(`<p><b>新核心${offered.core === core ? '' : ` ${offered.name} `}不接受现在的配置</b>${words}更换后代理会停下，改好配置才能恢复。</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore(true);
     else if (task.error === 'start_failed') offer(`<p><b>新核心启动失败，已换回原来的核心</b>${words}</p>`);

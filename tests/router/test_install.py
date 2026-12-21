@@ -430,7 +430,8 @@ class InstallTests(CoreSource):
         self.offer(STABLE)
         self.publish(release=STABLE)
         arrived = self.halfway()
-        self.start(f'exec "$AIRBOX_ROOT/scripts/airbox_api" 5 core_update release lite {STABLE}')
+        installed = (self.installed.parent / "info").read_text().split()[1]
+        self.start(f'exec "$AIRBOX_ROOT/scripts/airbox_api" 5 core_update release lite {STABLE} {installed}')
         arrived()
         self.assertEqual(len([line for line in self.commands() if line.startswith("curl ")]), 1)
 

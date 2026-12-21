@@ -53,29 +53,30 @@ ab_index_good() {
     [ -f "$1" ] && [ "$(head -n 1 "$1")" = "airbox-core-index 1" ] || return 1
     line=$(tail -n 1 "$1")
     case $line in "signature "*) ;; *) return 1;; esac
-    sed '$d' "$1" >"$RUN/new.body"
-    printf '%s' "${line#signature }" | base64 -d >"$RUN/new.signature" 2>/dev/null
-    openssl dgst -sha256 -verify "$DATA/release.pem" -signature "$RUN/new.signature" "$RUN/new.body" >/dev/null 2>&1
+    sed '$d' "$1" >"$1.body"
+    printf '%s' "${line#signature }" | base64 -d >"$1.signature" 2>/dev/null
+    openssl dgst -sha256 -verify "$DATA/release.pem" -signature "$1.signature" "$1.body" >/dev/null 2>&1
     code=$?
-    rm -f "$RUN/new.body" "$RUN/new.signature"
+    rm -f "$1.body" "$1.signature"
     return "$code"
 }
 
 # Gets the newest list into RUN/index, until END on the clock of ab_uptime when
-# that comes before 5 minutes are over.
+# that comes before 5 minutes are over. Its files have names of their own: a
+# fetch whose action was ended may still be at work.
 ab_index_fetch() {
-    local source error=offline end=${1:-}
+    local source error=offline end=${1:-} new=$RUN/new.index.$$
     ab_uptime
     [ -n "$end" ] && [ "$end" -lt $((AB_UPTIME + 300)) ] || end=$((AB_UPTIME + 300))
     for source in "$AB_GITHUB" "$AB_MIRROR"; do
-        ab_fetch "$source" core-feed/index.txt "$RUN/new.index" 65536 "$end" || continue
-        if ab_index_good "$RUN/new.index"; then
-            mv -f "$RUN/new.index" "$RUN/index"
-            return 0
+        ab_fetch "$source" core-feed/index.txt "$new" 65536 "$end" || continue
+        if ab_index_good "$new"; then
+            mv -f "$new" "$RUN/index" && return 0
+            error=no_space
+        else error=bad_signature
         fi
-        error=bad_signature
     done
-    rm -f "$RUN/new.index"
+    rm -f "$new"
     echo "$error"
     return 1
 }
@@ -187,12 +188,15 @@ ab_core_place() {
 }
 
 # Puts RUN/try.core, which INFO describes, in the place of the installed core
-# and keeps that at AB_KEEP. When the storage holds both, the name changes hands
-# in a single step, and a power cut leaves one of the two there. When it does
-# not, there is no core on it for some seconds. After a power cut then, the page
+# and keeps that at AB_KEEP, and the note about it at info.old, as another name
+# of the same file. When the storage holds both, the name changes hands in a
+# single step, and a power cut leaves one of the two there. When it does not,
+# there is no core on it for some seconds. After a power cut then, the page
 # offers the download again, and a new installation brings one along.
 ab_core_exchange() {
-    local core=$DATA/core/sing-box
+    local core=$DATA/core/sing-box info=$DATA/core/info
+    rm -f "$info.old"
+    [ ! -f "$info" ] || ln "$info" "$info.old" 2>/dev/null || cp "$info" "$info.old" 2>/dev/null || rm -f "$info.old"
     case $AB_KEEP in
         "$DATA"/*)
             ab_core_write "$RUN/try.core" || return 1
@@ -205,32 +209,52 @@ ab_core_exchange() {
     ab_core_place "$DATA/core/sing-box.new" "$1"
 }
 
-# Brings back the core that waits at AB_KEEP, which LINE describes. One that
-# cannot be written to the storage stays where it is, and the place of the core
-# stays empty.
-ab_core_back() {
-    local from=$AB_KEEP
-    [ -f "$AB_KEEP" ] || return 0
-    case $AB_KEEP in
-        "$DATA"/*) ;;
-        *) rm -f "$DATA/core/sing-box"; ab_core_write "$AB_KEEP" && from=$DATA/core/sing-box.new || { ab_core_note "$1"; return 1; };;
-    esac
-    ab_core_place "$from" "$1" || { ab_core_note "$1"; return 1; }
-    rm -f "$AB_KEEP"
+# Puts back the note about the old core, which LINE has as well. It waits at
+# info.old, so that this takes no space.
+ab_core_note_back() {
+    [ -f "$DATA/core/info.old" ] && mv -f "$DATA/core/info.old" "$DATA/core/info" && return 0
+    ab_core_note "$1" || rm -f "$DATA/core/info"
 }
 
-# Clears up after an update that was cut off. When that left no core in its
-# place, the old one goes back first.
+# Brings back the core that waits at AB_KEEP, which LINE describes. Beside the
+# place of the core it only changes its name, which takes no space. One that
+# cannot be written back from memory stays where it is, and the place of the
+# core stays empty. The note goes last: ab_core_left finishes the step after a
+# power cut.
+ab_core_back() {
+    [ -f "$AB_KEEP" ] || return 0
+    case $AB_KEEP in
+        "$DATA"/*) mv -f "$AB_KEEP" "$DATA/core/sing-box" || return 1;;
+        *)
+            rm -f "$DATA/core/sing-box"
+            ab_core_write "$AB_KEEP" && mv -f "$DATA/core/sing-box.new" "$DATA/core/sing-box" || { ab_core_note_back "$1"; return 1; }
+            rm -f "$AB_KEEP";;
+    esac
+    ab_core_note_back "$1"
+}
+
+# Clears up after an update that was cut off. The caller holds the lock. After a
+# power cut between a core and its note, the note that fits the core counts.
+# When no core is in place, the old one goes back first.
 ab_core_left() {
-    for AB_KEEP in "$DATA/core/sing-box.old" "$RUN/core.old"; do
-        [ -f "$DATA/core/sing-box" ] || ab_core_back "$(cat "$DATA/core/info" 2>/dev/null)"
+    local core=$DATA/core/sing-box info=$DATA/core/info note sha
+    if [ -f "$core" ] && { [ -f "$info.new" ] || [ -f "$info.old" ]; }; then
+        sha=$(openssl dgst -sha256 -r "$core" | cut -c 1-64)
+        for note in "$info.new" "$info.old"; do
+            [ -f "$note" ] && [ "$(cut -d ' ' -f 6 "$note" 2>/dev/null)" = "$sha" ] && mv -f "$note" "$info" && break
+        done
+    fi
+    for AB_KEEP in "$core.old" "$RUN/core.old"; do
+        [ -f "$core" ] || ab_core_back "$(cat "$info" 2>/dev/null)"
     done
-    [ ! -f "$DATA/core/sing-box" ] || rm -f "$DATA/core/sing-box.old" "$RUN/core.old"
-    rm -f "$DATA/core/sing-box.new" "$DATA/core/info.new" "$RUN/try.core"
+    [ ! -f "$core" ] || rm -f "$core.old" "$RUN/core.old"
+    # A download whose action was ended takes up memory.
+    rm -f "$core.new" "$info.new" "$info.old" "$RUN/try.core" "$RUN/new.core"
 }
 
 # Replaces the core by the one that CHANNEL offers in EDITION. CORE is the one
-# that the user was shown. When the list offers another one by now, that one is
+# that the user was shown, and INSTALLED, the fifth argument, the installed one
+# that the page knew of then, or "-" for none. When the list offers another one by now, that one is
 # taken instead, unless it is older than the installed one: the page asks again
 # then. AB_OFFER names the one that is taken, for the page. With "force" as the
 # fourth argument it is taken also when it objects to the config in use, but
@@ -240,8 +264,14 @@ ab_core_left() {
 # the running core must not wait for it. The page has nothing else to do
 # meanwhile, so the downloads end after a quarter of an hour.
 ab_update() {
-    local offer relation id size hash info text refreshed= code end
+    local offer relation id size hash info text refreshed= code end held=$AB_LOCKED
+    # An installation decides about the core as well.
+    ab_lock_wait 90 || { echo busy; return 1; }
     ab_core_left
+    ab_core_info
+    [ "$held" = 1 ] || ab_unlock
+    # Another page has replaced the core since this one looked: the user decides anew.
+    [ -z "${5:-}" ] || [ "$5" = "${AB_ID:--}" ] || { echo changed; return 1; }
     ab_uptime
     end=$((AB_UPTIME + 900))
     [ -f "$RUN/index" ] || ab_index_fetch "$end" || return 1
@@ -295,6 +325,8 @@ ab_core_try() {
     old=$(cat "$DATA/core/info" 2>/dev/null)
     if ! ab_core_exchange "$3"; then
         ab_core_back "$old" && text="no_space 0" || text=lost
+        # The note about the old core is in its place again, or never left it.
+        rm -f "$DATA/core/info.old"
         [ "$enabled" = 0 ] || ab_start
         echo "$text"
         return 1
@@ -317,7 +349,7 @@ ab_core_try() {
             return 1
         fi
     fi
-    rm -f "$AB_KEEP"
+    rm -f "$DATA/core/info.old" "$AB_KEEP"
     set -- $3
     ab_log info "核心已换成 $2 $3"
 }

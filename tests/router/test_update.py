@@ -320,7 +320,7 @@ class UpdateTests(CoreSource):
             """Where the old core was kept while the new one was tried."""
             return (self.dir / "kept").read_text().split()
         # The stand-in for the start shows which files there are.
-        (self.bin / "cru").write_text(f'#!/opt/busybox/ash\n[ "$1" != a ] || ls {self.installed.parent} {self.run_dir} | grep old >>{self.dir}/kept\n'
+        (self.bin / "cru").write_text(f'#!/opt/busybox/ash\n[ "$1" != a ] || ls {self.installed.parent} {self.run_dir} | grep -E "^(sing-box|core)\\.old$" >>{self.dir}/kept\n'
                                        '[ "$1" != l ] || echo "* * * * * watch #airbox#"; :\n')
         for name, free, available, where in (("both fit", 20000, 400000, "sing-box.old"), ("one in memory", 4000, 400000, "core.old")):
             with self.subTest(name):
@@ -472,6 +472,72 @@ class UpdateTests(CoreSource):
         self.source.files = {}
         self.assertEqual(self.update("release", "lite", code=1), "offline")
         self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_an_old_core_beside_the_new_one_comes_back_on_a_full_storage(self):
+        # The new one does not start, and meanwhile the storage has filled up: bringing the old one back takes no space.
+        self.offer(STABLE, fails=True)
+        self.publish(release=STABLE)
+        self.fetch()
+        occupied = self.installed.parent / "info.new"
+        self.running({}, {"occupy": [str(occupied)]})
+        self.assertEqual(self.update("release", "lite", code=1), "start_failed\nstart service: this core is broken")
+        self.assertEqual(self.phase(), "running")
+        occupied.rmdir()
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_a_replacement_cut_off_between_its_two_steps_is_finished(self):
+        # The new core had taken its place, and the note about it had not yet.
+        data = self.program(STABLE, "lite", "arm64")
+        self.installed.write_bytes(data)
+        (self.installed.parent / "info.new").write_text(self.line(STABLE, "lite", "arm64", data) + "\n")
+        self.sh("ab_core_left")
+        self.assertEqual(self.current(), f"{STABLE} lite arm64")
+
+    def test_what_an_update_left_waits_for_the_lock(self):
+        # An installation, which decides about the core, holds it meanwhile.
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.fetch()
+        self.installed.replace(self.installed.parent / "sing-box.old")
+        other = self.start("ab_lock && echo held && sleep 600")
+        self.assertEqual(other.stdout.readline(), "held\n")
+        self.assertEqual(self.update("release", "lite", code=1), "busy")
+        self.assertEqual(sorted(path.name for path in self.installed.parent.iterdir()), ["info", "sing-box.old"])
+        self.kill(other)
+        self.assertEqual(self.update("release", "lite"), "")
+        self.assertEqual(self.current(), f"{STABLE} lite arm64")
+
+    def test_a_download_left_behind_is_cleared_before_the_room_is_counted(self):
+        # The process that had downloaded it was ended before its turn came.
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.fetch()
+        (self.run_dir / "new.core").write_bytes(b"x" * 100000)
+        self.memory(1000)
+        self.assertRegex(self.update("release", "lite", code=1), r"^no_memory \d+$")
+        self.assertFalse((self.run_dir / "new.core").exists())
+
+    def test_a_core_that_was_replaced_meanwhile_is_offered_again(self):
+        # Another page has installed a newer one since this one looked: what it offers would be older now.
+        self.offer(STABLE)
+        self.publish(release=STABLE)
+        self.fetch()
+        self.have(ALPHA, "lite", "arm64")
+        self.assertEqual(self.update("release", "lite", "", BETA, core=STABLE, code=1), "changed")
+        self.assertEqual(self.current(), f"{ALPHA} lite arm64")
+        self.assertEqual(self.update("release", "lite", "", ALPHA, core=STABLE), "")
+        self.assertEqual(self.current(), f"{STABLE} lite arm64")
+        # Without a core, the page says "-".
+        self.installed.unlink()
+        self.assertEqual(self.update("release", "lite", "", "-", core=STABLE), "")
+
+    def test_a_list_that_another_fetch_writes_is_left_alone(self):
+        # A fetch whose action was ended may still be at work.
+        self.sh(":")
+        (self.run_dir / "new.index").write_text("airbox-core-index 1\n")
+        self.source.files = {}
+        self.assertEqual(self.fetch(), (1, "offline"))
+        self.assertEqual((self.run_dir / "new.index").read_text(), "airbox-core-index 1\n")
 
     def test_a_core_that_was_starting_comes_back(self):
         # It had not failed yet: the new one that does not start is no better.

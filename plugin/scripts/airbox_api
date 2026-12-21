@@ -297,11 +297,13 @@ case $action in
         ab_begin core_check
         ab_core_check "$1" "$2";;
     core_update)
-        # The channel, the edition, the core that the user was shown and maybe "force"
+        # The channel, the edition, the core that the user was shown, the installed one that the page knew of then or
+        # "-", and maybe "force"
         ab_offer_args "$@"
         case ${3:-} in ''|*[!0-9a-z.-]*) ab_fail bad_request;; esac
-        case ${4:-} in ''|force) ;; *) ab_fail bad_request;; esac
+        case ${4:-} in ''|*[!0-9a-z.-]*) ab_fail bad_request;; esac
+        case ${5:-} in ''|force) ;; *) ab_fail bad_request;; esac
         ab_begin core_update
-        ab_core_update "$1" "$2" "$3" "${4:-}";;
+        ab_core_update "$1" "$2" "$3" "${5:-}" "$4";;
     *) ab_fail bad_request;;
 esac

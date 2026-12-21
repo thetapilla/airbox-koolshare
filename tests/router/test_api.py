@@ -399,7 +399,7 @@ class ApiTests(CoreSource):
                          {"state": "ok", "relation": "newer", "core": STABLE, "edition": "full", "arch": "arm64", "size": size})
         self.assertEqual(self.task("core_check", "rc", "lite")["relation"], "none")
         self.task("on")
-        task = self.task("core_update", "release", "full", STABLE)
+        task = self.task("core_update", "release", "full", STABLE, BETA)
         self.assertEqual((task["kind"], task["state"], self.current(), self.phase()), ("core_update", "ok", f"{STABLE} full arm64", "running"))
         self.assertEqual(self.task("core_check", "release", "full")["relation"], "same")
 
@@ -408,7 +408,7 @@ class ApiTests(CoreSource):
         self.publish(release=STABLE)
         self.task("on")
         arrived = self.halfway()
-        number = self.call("core_update", "release", "lite", STABLE)["task"]
+        number = self.call("core_update", "release", "lite", STABLE, BETA)["task"]
         arrived()
         # The rules are looked after meanwhile.
         self.lose("nat")
@@ -428,7 +428,7 @@ class ApiTests(CoreSource):
         other = self.start("ab_lock && echo held && sleep 600")
         self.assertEqual(other.stdout.readline(), "held\n")
         self.assertEqual(self.task("core_check", "release", "lite")["relation"], "newer")
-        task = self.task("core_update", "release", "lite", STABLE)
+        task = self.task("core_update", "release", "lite", STABLE, BETA)
         self.assertEqual((task["state"], task["error"], self.current()), ("failed", "busy", f"{BETA} lite arm64"))
         self.assertEqual([path.name for path in self.run_dir.glob("*.core")], [])
 
@@ -440,19 +440,20 @@ class ApiTests(CoreSource):
         self.offer(STABLE, rejects=True)
         self.publish(release=STABLE)
         self.task("core_check", "release", "lite")
-        task = self.task("core_update", "release", "lite", STABLE)
+        task = self.task("core_update", "release", "lite", STABLE, BETA)
         self.assertEqual((task["state"], task["error"], task["message"]),
                          ("failed", "rejected", "decode config at home.json: outbounds[0].old: json: unknown field"))
-        self.assertEqual(self.task("core_update", "release", "lite", STABLE, "force")["state"], "ok")
+        self.assertEqual(self.task("core_update", "release", "lite", STABLE, BETA, "force")["state"], "ok")
         (self.bin / "df").write_text("#!/opt/busybox/ash\necho x 1 1 -90000 1 /\n")
         (self.bin / "df").chmod(0o755)
         self.have(BETA, "lite", "arm64")
-        task = self.task("core_update", "release", "lite", STABLE)
+        task = self.task("core_update", "release", "lite", STABLE, BETA)
         self.assertEqual((task["error"], task["message"]), ("no_space", str(91024)))
         self.source.files = {}
         self.assertEqual(self.task("core_check", "release", "lite")["error"], "offline")
-        for params in (("core_check", "nightly", "lite"), ("core_update", "beta", "huge", STABLE), ("core_update", "beta"), ("core_update", "beta", "lite"),
-                       ("core_update", "beta", "lite", "1.15.0;id"), ("core_update", "beta", "lite", STABLE, "now")):
+        for params in (("core_check", "nightly", "lite"), ("core_update", "beta", "huge", STABLE, BETA), ("core_update", "beta"), ("core_update", "beta", "lite"),
+                       ("core_update", "beta", "lite", "1.15.0;id", BETA), ("core_update", "beta", "lite", STABLE), ("core_update", "beta", "lite", STABLE, "1.15;id"),
+                       ("core_update", "beta", "lite", STABLE, BETA, "now")):
             self.assertEqual(self.call(*params), {"ok": False, "error": "bad_request"}, params)
 
     def test_the_answer_names_the_core_that_objects(self):
@@ -463,9 +464,9 @@ class ApiTests(CoreSource):
         self.source.files, self.offers = {}, {}
         self.offer("1.15.1-r1", rejects=True)
         self.publish(release="1.15.1-r1")
-        task = self.task("core_update", "release", "lite", STABLE, "force")
+        task = self.task("core_update", "release", "lite", STABLE, BETA, "force")
         self.assertEqual((task["state"], task["error"], task.get("core")), ("failed", "rejected", "1.15.1-r1"))
-        task = self.task("core_update", "release", "lite", "1.15.1-r1", "force")
+        task = self.task("core_update", "release", "lite", "1.15.1-r1", BETA, "force")
         self.assertEqual((task["state"], self.current()), ("ok", "1.15.1-r1 lite arm64"))
 
     def test_progress_of_a_download(self):

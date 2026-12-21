@@ -77,9 +77,11 @@ export class Router {
     await this.halt(); const failed = await this.boot();
     return failed ? { state: 'failed', error: 'start_failed', saved: true, message: failed } : { saved: true };
   }
-  async replace(channel, edition, core, force) {
+  async replace(channel, edition, core, seen, force) {
     const offer = this.offers[channel], size = edition === 'full' ? 14600000 : 9363456;
     this.shown = core;
+    // As on the router: another page has replaced the core since this one looked.
+    if (seen !== (this.core.id || '-')) return { state: 'failed', error: 'changed' };
     // As on the router: the core that the list offers by now is the one that is fetched, and the confirmation is only for the one that was shown.
     if (offer !== core) force = undefined;
     for (let k = 0; k <= 4; k++) { this.task = { ...this.task, stage: 'download', size, done: size * k / 4, core: offer }; await sleep(this.pause); }

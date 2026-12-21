@@ -455,7 +455,7 @@ const tests = {
     await click(button('#ab-offer', '仍然更换'));
     ok('replaced all the same', await shows('已换成 1.15.0-r1 lite。'), await offer());
     same('by force', router.requests.at(-1) && router.requests.filter(x => x.params[0] === 'core_update').map(x => x.params.slice(1)),
-      [['release', 'lite', '1.15.0-r1'], ['release', 'lite', '1.15.0-r1', 'force']]);
+      [['release', 'lite', '1.15.0-r1', '1.16.0-alpha.1-r1'], ['release', 'lite', '1.15.0-r1', '1.16.0-alpha.1-r1', 'force']]);
     // The list offers another core by now, which is older than the one in use.
     router.offers = { release: '1.14.9-r1' }; router.update = { error: 'changed' }; router.requests.length = 0;
     await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '仍然更换')); router.offers = { release: '1.14.8-r1' };
@@ -472,8 +472,16 @@ const tests = {
     await click(button('#ab-offer', '仍然更换'));
     ok('and it is the one replaced', await shows('已换成 1.15.2-r1 lite。'), await offer());
     same('the confirmation names it', router.requests.filter(x => x.params[0] === 'core_update').map(x => x.params.slice(1)),
-      [['release', 'lite', '1.15.1-r1'], ['release', 'lite', '1.15.2-r1', 'force']]);
+      [['release', 'lite', '1.15.1-r1', '1.15.0-r1'], ['release', 'lite', '1.15.2-r1', '1.15.0-r1', 'force']]);
     router.update = null; router.core = { ...router.core, id: '1.15.0-r1' }; router.run();
+    // Another page has replaced the core since this one looked: what it offers would be older now.
+    router.offers = { release: '1.15.1-r1' }; router.requests.length = 0;
+    await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换'));
+    router.core = { ...router.core, id: '1.16.0-r1' };
+    await click(button('#ab-offer', '下载并更换'));
+    ok('is offered anew', await shows('可以换成 1.15.1-r1 lite，比现在用的 1.16.0-r1 旧。'), await offer());
+    same('after a look at the core in use', [actions(), router.core.id], [['core_check', 'core_update', 'core_check'], '1.16.0-r1']);
+    router.core = { ...router.core, id: '1.15.0-r1' }; router.run(); await b.go(router.url); await until(runs);
     // A core that does not start
     router.configs.set(router.active, { ...router.configs.get(router.active), text: EXAMPLE + '// fail: start service: port taken\n' }); router.offers = { release: '1.15.1-r1' };
     await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换')); await click(button('#ab-offer', '下载并更换'));
