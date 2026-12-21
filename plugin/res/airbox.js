@@ -260,8 +260,10 @@ function reconcile(configs) {
     const c = known.get(name) || cfg(name);
     known.delete(name);
     if ((c.size !== size || c.time !== time) && c.size !== null && c.fresh !== size) {
-      // A reading that has not come back yet is from before.
-      c.saved = c.loading = null;
+      // A draft that is back to the saved text is no change. A reading that has not come back yet is from before, and so
+      // is what a check of the old text found.
+      if (!dirty(c)) c.draft = null;
+      c.saved = c.loading = c.err = null; c.bad = 0;
       if (c.ed && !c.ed.hidden && !dirty(c)) load(c);
     }
     Object.assign(c, { size, time, fresh: null, gone: false });
@@ -404,7 +406,8 @@ async function use(c) {
   if (busy()) return;
   const old = S.active;
   S.list.forEach(x => { x.fail = x.say = ''; });
-  c.err = null; c.slot = '检查中…'; rows();
+  // Saving meanwhile waits: two saves of the same config would come back in any order.
+  c.err = null; c.slot = '检查中…'; c.working = true; rows();
   try {
     // Whoever switches to a config means the text that is in its editor.
     const kept = dirty(c) ? await store(c) : null;
@@ -416,7 +419,7 @@ async function use(c) {
       else if (task.state !== 'ok') c.say = why(task);
     }
   } catch (error) { c.say = said(error); }
-  c.slot = ''; rows(); head();
+  c.slot = ''; c.working = false; if (c.ed) foot(c); rows(); head();
   if (S.active !== old) { const now = active(); if (now && now.saved === null) load(now); }
 }
 async function poll_full() { full = true; do { while (polling || pending) await wait(50); await poll(); } while (full && !S.lost && !document.hidden); }
@@ -521,7 +524,7 @@ async function open(c) {
     t.oninput = () => { c.draft = t.value; c.bad = 0; show(c); say(c); sync(c); foot(c); };
     t.onscroll = () => scroll(c);
     t.onkeydown = e => {
-      if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); t.setRangeText('  ', t.selectionStart, t.selectionEnd, 'end'); t.oninput(); }
+      if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); if (!t.readOnly) { t.setRangeText('  ', t.selectionStart, t.selectionEnd, 'end'); t.oninput(); } }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); keep(c); }
     };
     q('.ab-full').onclick = () => big(c, !d.classList.contains('full'));
@@ -568,7 +571,7 @@ function foot(c) {
   q('[data-a=undo]').hidden = !dirty(c);
   q('[data-a=undo]').disabled = !!c.storing;
   q('[data-a=save]').textContent = live(c) ? '保存并应用' : '保存';
-  q('[data-a=save]').disabled = !dirty(c) || busy() || c.working;
+  q('[data-a=save]').disabled = !dirty(c) || busy() || c.working || !!c.storing;
   q('[data-a=check]').disabled = busy() || c.working || q('textarea').readOnly;
 }
 function say(c, text = '', kind = '', e = null) {
@@ -615,7 +618,7 @@ async function store(c) {
 }
 const REFUSED = '没有保存，仍在用原来的内容。检查没通过：';
 async function keep(c) {
-  if (!dirty(c) || busy() || c.working) return;
+  if (!dirty(c) || busy() || c.working || c.storing) return;
   const on = live(c), text = c.draft, e = parse(text).error;
   if (on && e) { jump(c, e, REFUSED); return; }   // otherwise the next boot would fail
   c.working = true; c.fail = ''; c.bad = 0; show(c); foot(c); say(c, on ? '正在检查…' : '正在保存…');
@@ -701,10 +704,11 @@ function propose(task, channel, edition) {
   else offer(`<p><b>可以换成 ${name}</b><br>${get}</p><button class="ab-btn main">下载并更换</button>`).onclick = () => replaceCore();
 }
 // The choices wait while a core is replaced: what the page shows meanwhile is about that one.
+let replacing = false;
 async function replaceCore(force) {
   const { channel, edition, name, core, seen } = offered, choices = [$('core-check'), $('channel'), $('edition')];
   let again = false;
-  offer(`<p><b>正在准备 ${name}…</b></p>`); choices.forEach(x => { x.disabled = true; });
+  offer(`<p><b>正在准备 ${name}…</b></p>`); choices.forEach(x => { x.disabled = true; }); replacing = true;
   try {
     const task = await operate('core_update', channel, edition, core, seen, ...(force ? ['force'] : [])), words = task.message ? `<code>${esc(task.message)}</code>` : '';
     // A newer core may have taken the place of the one that was offered. The user decides about the one that was fetched.
@@ -721,14 +725,14 @@ async function replaceCore(force) {
     else if (task.error === 'lost') offer(`<p><b>没能换好核心。</b>${refused(task)}</p>`);
     else offer(`<p><b>没有更换核心。</b>${refused(task)}</p>`);
   } catch (error) { offer(`<p><b>没有更换核心。</b>${said(error)}。</p>`); }
-  choices.forEach(x => { x.disabled = false; }); rows(); head();
+  replacing = false; choices.forEach(x => { x.disabled = false; }); rows(); head();
   if (again) await lookForCore();
 }
 // The core that the router fetches instead of the one that was offered.
 const adopt = id => { if (id !== offered.core) offered = { ...offered, core: id, name: `${id} ${offered.edition}` }; };
-// The progress of a replacement, with every poll.
+// The progress of this page's own replacement, with every poll.
 function step() {
-  const t = S.task; if (t.kind !== 'core_update' || !offered) return;
+  const t = S.task; if (t.kind !== 'core_update' || !offered || !replacing) return;
   if (t.core) adopt(t.core);
   if (t.stage === 'download') offer(`<p><b>正在下载 ${offered.name}</b>，${mib(t.done || 0)} / ${mib(t.size)} MiB<progress max="${t.size}" value="${t.done || 0}"></progress></p>`);
   if (t.stage === 'check') offer('<p>正在核对和检查新核心…</p>');

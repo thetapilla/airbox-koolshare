@@ -241,6 +241,42 @@ const tests = {
     same('after that there is nothing to discard', [router.configs.get('home.json').text, await js(`${inRow('home.json', '[data-a=undo]')}.hidden`)], [EXAMPLE + '// new\n', true]);
     await write('home.json', 'x'); ok('and the next text can be', !(await js(`${inRow('home.json', '[data-a=undo]')}.disabled`)));
   },
+  async 'a save while a switch saves its draft'() {
+    // The switch uploads the draft first, and a quicker upload of a newer draft would come back before it.
+    await open(three); await edit('travel.json');
+    const first = EXAMPLE + '// one\n', second = EXAMPLE + '// two\n';
+    await write('travel.json', first);
+    router.uploads_late = [1500, 0];
+    await click(inRow('travel.json', '.ab-slot button'));
+    await write('travel.json', second); await js(`${inRow('travel.json', 'textarea')}.focus()`); await key('s', 83, 2);
+    await asked('use'); await over(); await sleep(1600);
+    same('the switch saved what it found', router.configs.get('travel.json').text, first);
+    same('the newer text stays, not saved', [await js(`${inRow('travel.json', 'textarea')}.value`), await js(`!${inRow('travel.json', '[data-a=undo]')}.hidden`)], [second, true]);
+    same('and was not sent', actions().filter(x => x === 'save').length, 1);
+  },
+  async 'an editor and a file that changes on the router'() {
+    // The page reads the config in use first.
+    await open(three); await until(runs); await asked('read'); await sleep(100);
+    const change = (name, text) => router.configs.set(name, { text, time: router.configs.get(name).time + 60 });
+    // While the text is on its way, Tab changes nothing.
+    router.reads = [1500]; await click(inRow('travel.json', '[data-a=edit]'));
+    await js(`${inRow('travel.json', 'textarea')}.focus()`); await key('Tab', 9);
+    ok('the text comes', await until(`${inRow('travel.json', 'textarea')}.value === ${JSON.stringify(three['travel.json'])}`), await js(`${inRow('travel.json', 'textarea')}.value.slice(0, 20)`));
+    ok('and nothing is changed', await js(`${inRow('travel.json', '[data-a=undo]')}.hidden`));
+    // A draft that is back to the saved text is no change, also when the file changes then.
+    const was = three['travel.json'];
+    await write('travel.json', was + ' '); await write('travel.json', was);
+    change('travel.json', EXAMPLE + '// new\n'); await again();
+    ok('the new text is shown', await until(`${inRow('travel.json', 'textarea')}.value === ${JSON.stringify(EXAMPLE + '// new\n')}`), await js(`${inRow('travel.json', 'textarea')}.value.slice(-20)`));
+    ok('as no change', await js(`${inRow('travel.json', '[data-a=undo]')}.hidden`));
+    // What the check of an old text found says nothing about a new one.
+    await click(inRow('travel.json', '[data-a=edit]'));
+    change('travel.json', EXAMPLE + '// check: initialize outbound[1]: missing server\n'); await again(); await sleep(500);
+    await click(inRow('travel.json', '.ab-slot button')); await asked('use'); await over();
+    ok('a check that failed', (await text(inRow('travel.json', '.ab-sub'))).startsWith('检查没通过'), await text(inRow('travel.json', '.ab-sub')));
+    change('travel.json', EXAMPLE); await again();
+    ok('is gone with the text that it was about', await until(`!${inRow('travel.json', '.ab-sub')}.textContent.startsWith('检查没通过')`), await text(inRow('travel.json', '.ab-sub')));
+  },
   async 'a text that is too large'() {
     await open(three); await edit('draft.json'); await write('draft.json', `{ "x": "${'a'.repeat(1048577)}" }`); router.requests.length = 0;
     await click(inRow('draft.json', '[data-a=check]'));
@@ -446,6 +482,12 @@ const tests = {
     // Another one has taken its place since the page looked.
     router.offers = { beta: '1.15.1-r1' }; await click(`document.querySelector('#ab-core-check')`); await until(button('#ab-offer', '下载并更换')); router.offers = { beta: '1.15.2-r1' };
     await click(button('#ab-offer', '下载并更换')); ok('what came instead is named', await shows('已换成 1.15.2-r1 full。'), await offer());
+    // Another page replaces the core: this one shows nothing of it, though it has looked for one before.
+    const before = router.task;
+    router.task = { id: 'other', kind: 'core_update', state: 'running', message: '', name: '', stage: 'download', size: 9363456, done: 1000000 };
+    await sleep(3500);
+    same('no progress of another page', (await offer()).includes('正在下载'), false);
+    router.task = { ...router.task, state: 'ok' }; await sleep(3500); router.task = before;
     // Another choice while the page looks
     router.requests.length = 0; await click(`document.querySelector('#ab-core-check')`); await asked('core_check'); await choose('edition', 'lite'); await over();
     same('an answer to the choice from before is no offer', [await offer(), await js(`document.querySelector('#ab-core-check').disabled`)], ['', false]);

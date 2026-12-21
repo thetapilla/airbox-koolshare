@@ -21,7 +21,7 @@ export class Router {
   // What a test may change: how long the parts of an action take; how many milliseconds lie between what an action, such as
   // "poll", has done and its answer; how long the next files take to arrive; how long the next choices of a channel take before
   // they are stored; whether the storage is full; an error that every longer action ends with; and the time that files get.
-  calm() { Object.assign(this, { skin: 'ASUSWRT', pause: 120, late: {}, reads: [], waits: [], full: false, refuse: null, frozen: null }); }
+  calm() { Object.assign(this, { skin: 'ASUSWRT', pause: 120, late: {}, reads: [], waits: [], uploads_late: [], full: false, refuse: null, frozen: null }); }
   stamp() { return this.frozen ?? now(); }
   reset(configs = {}) {
     Object.assign(this, { configs: new Map(), active: '', phase: 'stopped', reason: '', text: '', since: now(), enabled: false, memory: 0, task: null, channel: 'beta', dpi: false,
@@ -147,6 +147,8 @@ export class Router {
     }
     if (path === '/_upload') {
       const text = body.toString(), name = /filename="([^"]+)"/.exec(text)[1], start = text.indexOf('\r\n\r\n') + 4;
+      // Each upload in turn may take its time.
+      await sleep(this.uploads_late.shift() || 0);
       this.uploads.set(name, text.slice(start, text.lastIndexOf('\r\n--'))); return send('{"status":"ok"}');
     }
     if (path.startsWith('/_temp/')) { const lent = this.lent.get(path.slice(7)) ?? ''; await sleep(this.reads.shift() || 0); return send(lent); }
