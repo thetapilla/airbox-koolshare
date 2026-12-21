@@ -190,6 +190,42 @@ class ApiTests(CoreSource):
         self.assertEqual((self.phase(), self.load("dbus")["airbox_enable"]), ("stopped", "0"))
         self.assertIn("已停止，规则已撤掉", (self.run_dir / "log").read_text())
 
+    def test_rules_that_stay_are_told(self):
+        # The core ends without taking its rules away, and they cannot be taken away either.
+        self.store("core", {"plans": [{"term": False}]})
+        self.task("on")
+        net = self.load("net")
+        net["rules_stay"] = True
+        self.store("net", net)
+        self.assertEqual(self.task("off")["state"], "ok")
+        log = (self.run_dir / "log").read_text()
+        self.assertNotIn("规则已撤掉", log)
+        self.assertIn("有规则没能撤掉", log)
+        self.assertEqual((self.poll()["phase"], self.poll()["left"]), ("stopped", True))
+        net = self.load("net")
+        net["rules_stay"] = False
+        self.store("net", net)
+        self.task("on")
+        self.task("off")
+        self.assertFalse(self.poll()["left"])
+
+    def test_a_restart_from_a_page_that_has_not_heard_of_the_switch(self):
+        # Another page has switched it off meanwhile.
+        self.task("on")
+        self.task("off")
+        task = self.task("restart")
+        self.assertEqual((task["state"], task.get("error"), self.poll()["phase"], self.core_calls("run")), ("failed", "off", "stopped", 1))
+
+    def test_the_channel_waits_for_an_installation(self):
+        # An installation or a removal holds this lock while it copies or clears the settings.
+        other = self.start('exec 8>"$RUN/job.lock"; flock 8; echo held; sleep 600')
+        self.assertEqual(other.stdout.readline(), "held\n")
+        self.assertEqual(self.call("channel", "alpha"), {"ok": False, "error": "busy"})
+        self.assertNotEqual(self.load("dbus").get("airbox_channel"), "alpha")
+        self.kill(other)
+        self.assertEqual(self.call("channel", "alpha"), {"ok": True})
+        self.assertEqual(self.load("dbus").get("airbox_channel"), "alpha")
+
     def test_an_action_that_is_over_leaves_no_number(self):
         # The number of its process goes to another one some day, perhaps to a request of the page.
         self.task("on")
@@ -281,6 +317,17 @@ class ApiTests(CoreSource):
                 task = self.task("check", wire(name), "-")
                 self.assertEqual((task["row"], task["column"]) if "row" in task else None, place)
 
+    def test_a_name_that_looks_like_a_position_without_one(self):
+        # A new core that objects names the config in use, and no place in it. The action has no name to leave out.
+        name = "row 3, column 2, column 03.json"
+        self.config(name)
+        (self.conf / ".active").write_text(name + "\n")
+        self.offer(STABLE, rejects=True)
+        self.publish(release=STABLE)
+        task = self.task("core_update", "release", "lite", STABLE, BETA)
+        self.assertEqual((task["error"], "row" in task, "column" in task), ("rejected", False, False))
+        self.assertEqual(self.poll()["task"]["error"], "rejected")
+
     def test_the_longest_words_of_the_core(self):
         # The answer has to fit, or the page never gets another one. call() looks at its length.
         words = "decode config at home.json: " + 'field "x" ' * 4000
@@ -305,6 +352,18 @@ class ApiTests(CoreSource):
         for number in range(40):
             (self.conf / ("😀" * 60 + f"{number:02}.json")).write_text("{}")
         self.assertIn("home.json", [config["name"] for config in self.poll(full="1")["configs"]])
+
+    def test_the_config_in_use_is_always_listed(self):
+        # Files copied by hand fill the list's share before its turn comes.
+        for number in range(40):
+            (self.conf / ("a" + "😀" * 60 + f"{number:02}.json")).write_text("{}")
+        (self.conf / "zz.json").write_text("{}")
+        (self.conf / ".active").write_text("zz.json\n")
+        configs = self.poll(full="1")["configs"]
+        names = [config["name"] for config in configs]
+        self.assertIn("zz.json", names)
+        self.assertEqual(names, sorted(names, key=str.encode))
+        self.assertLessEqual(len(json.dumps(configs, ensure_ascii=False, separators=(",", ":")).encode()), 10500)
 
     def test_the_whole_log(self):
         self.sh('ab_log info "第一行"; ab_log warn "第二行"')
@@ -368,7 +427,7 @@ class ApiTests(CoreSource):
                          {"state": "ok", "relation": "newer", "core": STABLE, "edition": "full", "arch": "arm64", "size": size})
         self.assertEqual(self.task("core_check", "rc", "lite")["relation"], "none")
         self.task("on")
-        task = self.task("core_update", "release", "full", STABLE)
+        task = self.task("core_update", "release", "full", STABLE, BETA)
         self.assertEqual((task["kind"], task["state"], self.current(), self.phase()), ("core_update", "ok", f"{STABLE} full arm64", "running"))
         self.assertEqual(self.task("core_check", "release", "full")["relation"], "same")
 
@@ -377,14 +436,15 @@ class ApiTests(CoreSource):
         self.publish(release=STABLE)
         self.task("on")
         arrived = self.halfway()
-        number = self.call("core_update", "release", "lite", STABLE)["task"]
+        number = self.call("core_update", "release", "lite", STABLE, BETA)["task"]
         arrived()
         # The rules are looked after meanwhile.
         self.lose("nat")
         self.service("watch")
         self.assertEqual((self.core_calls("SIGHUP"), set(network.jumps(self.load("net")).values())), (1, {1}))
-        # For the page it is still the action under way.
-        self.assertEqual(self.poll()["task"]["stage"], "download")
+        # For the page it is still the action under way, about this core.
+        task = self.poll()["task"]
+        self.assertEqual((task["stage"], task.get("core")), ("download", STABLE))
         self.assertEqual(self.call("restart"), {"ok": False, "error": "busy"})
         self.source.held.set()
         task = self.until(lambda: (task := self.poll()["task"])["state"] != "running" and task, "the update")
@@ -396,7 +456,7 @@ class ApiTests(CoreSource):
         other = self.start("ab_lock && echo held && sleep 600")
         self.assertEqual(other.stdout.readline(), "held\n")
         self.assertEqual(self.task("core_check", "release", "lite")["relation"], "newer")
-        task = self.task("core_update", "release", "lite", STABLE)
+        task = self.task("core_update", "release", "lite", STABLE, BETA)
         self.assertEqual((task["state"], task["error"], self.current()), ("failed", "busy", f"{BETA} lite arm64"))
         self.assertEqual([path.name for path in self.run_dir.glob("*.core")], [])
 
@@ -408,20 +468,34 @@ class ApiTests(CoreSource):
         self.offer(STABLE, rejects=True)
         self.publish(release=STABLE)
         self.task("core_check", "release", "lite")
-        task = self.task("core_update", "release", "lite", STABLE)
+        task = self.task("core_update", "release", "lite", STABLE, BETA)
         self.assertEqual((task["state"], task["error"], task["message"]),
                          ("failed", "rejected", "decode config at home.json: outbounds[0].old: json: unknown field"))
-        self.assertEqual(self.task("core_update", "release", "lite", STABLE, "force")["state"], "ok")
+        self.assertEqual(self.task("core_update", "release", "lite", STABLE, BETA, "force")["state"], "ok")
         (self.bin / "df").write_text("#!/opt/busybox/ash\necho x 1 1 -90000 1 /\n")
         (self.bin / "df").chmod(0o755)
         self.have(BETA, "lite", "arm64")
-        task = self.task("core_update", "release", "lite", STABLE)
+        task = self.task("core_update", "release", "lite", STABLE, BETA)
         self.assertEqual((task["error"], task["message"]), ("no_space", str(91024)))
         self.source.files = {}
         self.assertEqual(self.task("core_check", "release", "lite")["error"], "offline")
-        for params in (("core_check", "nightly", "lite"), ("core_update", "beta", "huge", STABLE), ("core_update", "beta"), ("core_update", "beta", "lite"),
-                       ("core_update", "beta", "lite", "1.15.0;id"), ("core_update", "beta", "lite", STABLE, "now")):
+        for params in (("core_check", "nightly", "lite"), ("core_update", "beta", "huge", STABLE, BETA), ("core_update", "beta"), ("core_update", "beta", "lite"),
+                       ("core_update", "beta", "lite", "1.15.0;id", BETA), ("core_update", "beta", "lite", STABLE), ("core_update", "beta", "lite", STABLE, "1.15;id"),
+                       ("core_update", "beta", "lite", STABLE, BETA, "now")):
             self.assertEqual(self.call(*params), {"ok": False, "error": "bad_request"}, params)
+
+    def test_the_answer_names_the_core_that_objects(self):
+        # The list offers another core by now, which objects as well. The page asks the user about that one.
+        self.offer(STABLE, rejects=True)
+        self.publish(release=STABLE)
+        self.task("core_check", "release", "lite")
+        self.source.files, self.offers = {}, {}
+        self.offer("1.15.1-r1", rejects=True)
+        self.publish(release="1.15.1-r1")
+        task = self.task("core_update", "release", "lite", STABLE, BETA, "force")
+        self.assertEqual((task["state"], task["error"], task.get("core")), ("failed", "rejected", "1.15.1-r1"))
+        task = self.task("core_update", "release", "lite", "1.15.1-r1", BETA, "force")
+        self.assertEqual((task["state"], self.current()), ("ok", "1.15.1-r1 lite arm64"))
 
     def test_progress_of_a_download(self):
         # Any process of that name will do as the one that downloads.

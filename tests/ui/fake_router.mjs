@@ -21,7 +21,7 @@ export class Router {
   // What a test may change: how long the parts of an action take; how many milliseconds lie between what an action, such as
   // "poll", has done and its answer; how long the next files take to arrive; how long the next choices of a channel take before
   // they are stored; whether the storage is full; an error that every longer action ends with; and the time that files get.
-  calm() { Object.assign(this, { skin: 'ASUSWRT', pause: 120, late: {}, reads: [], waits: [], full: false, refuse: null, frozen: null }); }
+  calm() { Object.assign(this, { skin: 'ASUSWRT', pause: 120, late: {}, reads: [], waits: [], uploads_late: [], full: false, refuse: null, frozen: null }); }
   stamp() { return this.frozen ?? now(); }
   reset(configs = {}) {
     Object.assign(this, { configs: new Map(), active: '', phase: 'stopped', reason: '', text: '', since: now(), enabled: false, memory: 0, task: null, channel: 'beta', dpi: false,
@@ -77,11 +77,15 @@ export class Router {
     await this.halt(); const failed = await this.boot();
     return failed ? { state: 'failed', error: 'start_failed', saved: true, message: failed } : { saved: true };
   }
-  async replace(channel, edition, core, force) {
+  async replace(channel, edition, core, seen, force) {
     const offer = this.offers[channel], size = edition === 'full' ? 14600000 : 9363456;
     this.shown = core;
-    for (let k = 0; k <= 4; k++) { this.task = { ...this.task, stage: 'download', size, done: size * k / 4 }; await sleep(this.pause); }
-    if (this.update && !(this.update.error === 'rejected' && force)) return { state: 'failed', ...this.update };
+    // As on the router: another page has replaced the core since this one looked.
+    if (seen !== (this.core.id || '-')) return { state: 'failed', error: 'changed' };
+    // As on the router: the core that the list offers by now is the one that is fetched, and the confirmation is only for the one that was shown.
+    if (offer !== core) force = undefined;
+    for (let k = 0; k <= 4; k++) { this.task = { ...this.task, stage: 'download', size, done: size * k / 4, core: offer }; await sleep(this.pause); }
+    if (this.update && !(this.update.error === 'rejected' && force)) return { state: 'failed', core: offer, ...this.update };
     this.task = { ...this.task, stage: 'switch' }; await sleep(this.pause);
     this.core = { id: offer, edition, arch: 'arm64', size };
     if (this.enabled) { await this.halt(); await this.boot(); }
@@ -121,7 +125,7 @@ export class Router {
   relation(offer, edition) { return offer === this.core.id && edition === this.core.edition ? 'same' : offer === this.core.id ? 'different' : offer > this.core.id ? 'newer' : 'older'; }
   poll([place, full]) {
     const [generation, at] = place.split(':'), reset = generation !== String(this.generation) || at === '0', bytes = Buffer.from(this.log), from = reset ? 0 : Number(at);
-    return { phase: this.phase, for: now() - this.since, reason: this.reason, text: this.text, enabled: this.enabled, memory: this.memory, task: this.task,
+    return { phase: this.phase, for: now() - this.since, reason: this.reason, text: this.text, enabled: this.enabled, memory: this.memory, task: this.task, left: !!this.left,
       ...(full === '1' ? { active: this.active, configs: [...this.configs].map(([name, c]) => ({ name, size: Buffer.byteLength(c.text), time: c.time })), core: this.core, channel: this.channel, dpi: this.dpi } : {}),
       log: { at: `${this.generation}:${bytes.length}`, reset, text: bytes.subarray(from).toString() } };
   }
@@ -143,6 +147,8 @@ export class Router {
     }
     if (path === '/_upload') {
       const text = body.toString(), name = /filename="([^"]+)"/.exec(text)[1], start = text.indexOf('\r\n\r\n') + 4;
+      // Each upload in turn may take its time.
+      await sleep(this.uploads_late.shift() || 0);
       this.uploads.set(name, text.slice(start, text.lastIndexOf('\r\n--'))); return send('{"status":"ok"}');
     }
     if (path.startsWith('/_temp/')) { const lent = this.lent.get(path.slice(7)) ?? ''; await sleep(this.reads.shift() || 0); return send(lent); }
