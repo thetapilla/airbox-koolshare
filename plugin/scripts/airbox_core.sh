@@ -70,8 +70,15 @@ ab_processes() {
     done
 }
 
-# Prints every process of the running core, noted or not.
-ab_cores() { ab_processes "$DATA/core/sing-boxrun"; }
+# Prints every process of the running core, noted or not, and the shell that
+# is just about to become the core: it notes its number before it looks for the
+# stop file.
+ab_cores() {
+    local pid= line=
+    ab_processes "$DATA/core/sing-boxrun"
+    { read -r pid <"$RUN/core"; read -r line <"/proc/$pid/cmdline"; } 2>/dev/null
+    case $line in *"$DATA/core/sing-boxrun"*) ;; *"$DATA/core/sing-box") echo "$pid";; esac
+}
 
 # Sets AB_OTHER to another plugin that handles the LAN's traffic now.
 ab_conflict() {
@@ -131,7 +138,7 @@ ab_core_ready() {
     # Listing the rules takes several programs: once a second is enough.
     [ "$AB_UPTIME" != "$AB_LOOKED" ] || return 1
     AB_LOOKED=$AB_UPTIME
-    hooks=$(ab_hooks)
+    hooks=$(ab_hooks) || return 1
     if [ "$hooks" != "$AB_SEEN" ]; then
         AB_SEEN=$hooks AB_SEEN_AT=$AB_UPTIME
         return 1
@@ -170,14 +177,16 @@ ab_settle() {
 # along. The line for that is never found among the rules, so the next check
 # reloads the core. With "whole" the list also has to have at least what the
 # core always installs: the firmware may have taken rules away before it ran
-# the hook. After a reload the list is what it is.
+# the hook. After a reload the list is what it is. A list of the policy rules
+# that did not come counts as disturbed too.
 ab_hooks_note() {
+    local listed=1
     # The list from before must not decide which rules belong to the core.
-    ab_hooks /dev/null >"$RUN/hooks.new"
+    ab_hooks /dev/null >"$RUN/hooks.new" || listed=0
     mv -f "$RUN/hooks.new" "$RUN/hooks"
     ab_events
     AB_DISTURBED=0
-    [ "$AB_EVENTS" = "$1" ] && { [ "${2:-}" != whole ] || ab_hooks_whole; } || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
+    [ "$listed" = 1 ] && [ "$AB_EVENTS" = "$1" ] && { [ "${2:-}" != whole ] || ab_hooks_whole; } || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
 }
 
 # The guard
@@ -227,15 +236,44 @@ ab_prepare() {
     fi
     [ -z "$AB_REASON" ] || return 1
     mkdir -p "$DATA/work"
-    ab_net_plan
+    ab_net_plan || { AB_TEXT="读不出配置里的网络设置"; return 1; }
     ab_wrapper
     ab_net_save || { AB_TEXT="读不到路由器现在的网络设置"; return 1; }
+}
+
+# Notes CODE as the exit code of the core of the run RUN, unless another run, of
+# this guard or of another one, has begun since: a core that hung in the kernel
+# ends only after the guard has gone on.
+ab_core_ended() {
+    local now=
+    { read -r now <"$RUN/run"; } 2>/dev/null
+    [ "$now" != "$2" ] || echo "$1" >"$RUN/core.exit"
+}
+
+# Lets the guard go on when the output of the core does not end. The guard
+# waits for its reader, and puts the network back afterwards. A core that hangs
+# in the kernel cannot be ended, and its output stays open then.
+ab_release() {
+    local pid= line tries=0
+    { read -r pid <"$RUN/logger"; } 2>/dev/null
+    [ -n "$pid" ] || return 0
+    while :; do
+        line=
+        { read -r line <"/proc/$pid/cmdline"; } 2>/dev/null
+        case $line in awk*"run=$RUN"*) ;; *) return 0;; esac
+        [ "$tries" -lt 20 ] || { kill "$pid" 2>/dev/null; return 0; }
+        usleep 100000
+        tries=$((tries + 1))
+    done
 }
 
 # Runs the core until it ends and sets AB_TEXT to the reason. One that does not
 # get its start done is ended.
 ab_core_run() {
-    local job events code= late=
+    local job events code= late= run
+    AB_RUNS=$((AB_RUNS + 1))
+    run=$$.$AB_RUNS
+    echo "$run" >"$RUN/run"
     # What the last core installed tells nothing about this one.
     rm -f "$RUN/core.exit" "$RUN/started" "$RUN/fatal" "$RUN/hooks"
     ab_events
@@ -244,11 +282,10 @@ ab_core_run() {
         PATH="$RUN/bin:$PATH" DISABLE_NFTABLES=1 sh -c '
             echo $$ >"$RUN/core"
             [ -f "$RUN/stop" ] || exec "$0" run --disable-color -D "$DATA/work" -c "$RUN/config.json"' "$DATA/core/sing-box"
-        code=$?
-        # Once this guard was ended, the next one would take this for the end of its own core.
-        ! ab_guard || [ "$AB_PID" != $$ ] || echo "$code" >"$RUN/core.exit"
+        ab_core_ended $? "$run"
     } 2>&1 | ab_logger "$AB_ACTIVE" &
     job=$!
+    echo "$job" >"$RUN/logger"
     if ab_settle "$AB_START_LIMIT"; then
         ab_hooks_note "$events" whole
         ab_phase_set running
@@ -259,6 +296,7 @@ ab_core_run() {
         late="核心启动了 3 分钟还没完成"
         ab_log warn "$late，正在结束它"
         ab_end 12 $(ab_cores)
+        ab_release
     fi
     wait "$job"
     ab_uptime
@@ -271,11 +309,14 @@ ab_core_run() {
 }
 
 ab_give_up() {
+    local gone="，已撤掉全部规则"
+    # Those that stay have been reported already.
+    [ ! -f "$RUN/net" ] || gone=
     ab_files_clear
     cru d airbox
     case $1 in
         config) ab_log error "$AB_ACTIVE 有问题，核心没有启动";;
-        start) ab_log error "核心连续启动失败，已撤掉全部规则";;
+        start) ab_log error "核心连续启动失败$gone";;
         try) ab_log error "核心启动失败";;
         conflict) ab_log error "$2 正在运行，没有启动";;
         kernel) ab_log error "内核缺少 $2，没有启动";;
@@ -289,7 +330,7 @@ ab_give_up() {
 # up after the first failed start, and "now".
 ab_guard_run() {
     local failures=0 delay tries=0 noted=
-    AB_PAUSE= AB_TRY=0
+    AB_PAUSE= AB_TRY=0 AB_RUNS=0
     [ "$1" != try ] || AB_TRY=1
     trap '' HUP
     trap '[ -z "$AB_PAUSE" ] || kill "$AB_PAUSE"; exit 0' TERM
@@ -331,13 +372,26 @@ ab_guard_run() {
 
 # Operations
 
+# Registers the minute task. A firmware whose list of tasks cannot be written
+# does not say so: the list tells.
+ab_watch_on() {
+    local tries=0
+    while [ "$tries" -lt 2 ]; do
+        cru a airbox "* * * * * $KSROOT/scripts/airbox_service watch"
+        cru l 2>/dev/null | grep -q ' #airbox#$' && return 0
+        tries=$((tries + 1))
+    done
+    ab_log warn "每分钟的检查没能登记，守护脚本不见了、核心卡死或者规则丢了，都要等下次启动才会处理"
+    return 1
+}
+
 # Starts the guard and returns once it is at work. ab_started waits for the
 # outcome. The guard holds neither the lock nor the one for the page's actions.
 ab_start() {
     local tries=0 guard
     rm -f "$RUN/stop" "$RUN/guard"
     ab_phase_set starting
-    cru a airbox "* * * * * $KSROOT/scripts/airbox_service watch"
+    ab_watch_on
     "$KSROOT/scripts/airbox_service" run "${1:-now}" </dev/null >/dev/null 2>&1 8>&- 9>&- &
     guard=$!
     # A stop finds it by this note at once.
@@ -369,14 +423,15 @@ ab_started() {
 
 # Removes what belongs to one run of the core. The log, the state and the note
 # about the guard stay: the guard clears up too, and still has to tell why. So
-# do the notes about the network while rules of the core are left.
+# do the notes about the network while rules of the core are left, with the list
+# of the rules that the core had installed.
 ab_files_clear() {
     local name
     rm -rf "${RUN:?}/bin"
-    for name in backlog config.json core core.exit events fatal hooks hooks.new recheck started stop; do
+    for name in backlog config.json core core.exit events fatal hooks.new logger recheck run started stop; do
         rm -f "${RUN:?}/$name"
     done
-    [ -f "$RUN/net" ] || rm -f "$RUN/plan"
+    [ -f "$RUN/net" ] || rm -f "$RUN/plan" "$RUN/plan.old" "$RUN/hooks"
 }
 
 # Ends processes and waits until they are gone. Those that do not react within
@@ -427,6 +482,12 @@ ab_stop() {
     ab_phase_set stopped
     # The minute task goes last. When this is cut off, it does the rest.
     cru d airbox
+}
+
+# Logs that the core has stopped, and whether its rules are gone. Those that
+# stay have been reported already.
+ab_stopped() {
+    if [ -f "$RUN/net" ]; then ab_log info "已停止"; else ab_log info "已停止，规则已撤掉"; fi
 }
 
 # Stops and starts. When that fails it prints the core's words and returns 2.
@@ -554,6 +615,7 @@ ab_watch() {
         ab_log warn "核心没有响应，正在重启"
         echo "核心没有响应" >"$RUN/fatal"
         kill -KILL "$AB_PID"
+        ab_release
         return 0
     fi
     ab_repair

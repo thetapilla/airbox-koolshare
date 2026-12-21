@@ -19,7 +19,11 @@ import prepare_bundle
 # Upstream's tags in December 2026, newest part.
 TAGS = ["1.12.13", "1.13.0-rc.4", "1.13.0", "1.13.2", "1.14.0-alpha.34", "1.14.0-beta.1", "1.14.0-rc.2", "1.14.0", "1.14.9", "1.14.10",
         "1.15.0-alpha.1", "1.15.0-alpha.9", "1.15.0-alpha.17", "1.15.0-alpha.18", "1.15.0-beta.1", "1.15.0-beta.2", "1.15.0-beta.3", "1.15.0-beta.4"]
-BETA = "1.15.0-beta.4-r1"
+
+
+def beta():
+    """The bundled version under the build number of the recipe"""
+    return core_release.core_id("1.15.0-beta.4")
 
 
 class Broken(Exception):
@@ -106,8 +110,9 @@ class ReleaseTests(unittest.TestCase):
         subprocess.run(["openssl", "ec", "-in", self.key, "-pubout", "-out", self.public], check=True, stderr=subprocess.DEVNULL)
         self.github, self.bucket = GitHub(), Bucket()
 
-    def built(self, version, text="core", build=1):
-        """The four cores of VERSION as tools/core_build.py leaves them."""
+    def built(self, version, text="core", build=None):
+        """The four cores of VERSION as tools/core_build.py leaves them, with the build number of the recipe unless named."""
+        build = build or core_release.core_id.__globals__["RECIPE"]["build"]
         name = f"{version}-r{build}"
         for edition in ("lite", "full"):
             for arch in ("arm64", "arm"):
@@ -146,19 +151,20 @@ class ReleaseTests(unittest.TestCase):
 
     def test_plan(self):
         plan = self.plan(TAGS)
-        self.assertEqual(plan, {"channels": {"release": None, "rc": None, "beta": BETA, "alpha": BETA}, "build": ["1.15.0-beta.4"], "publish": True})
+        self.assertEqual(plan, {"channels": {"release": None, "rc": None, "beta": beta(), "alpha": beta()}, "build": ["1.15.0-beta.4"], "publish": True, "feed": None})
         self.built("1.15.0-beta.4")
         self.publish(plan)
-        self.assertEqual(self.plan(TAGS), {**plan, "build": [], "publish": False})
+        feed = hashlib.sha256(self.github.fetch("core-feed/index.txt")).hexdigest()
+        self.assertEqual(self.plan(TAGS), {**plan, "build": [], "publish": False, "feed": feed})
         # A new alpha is built alone.
         plan = self.plan([*TAGS, "1.16.0-alpha.1"])
-        self.assertEqual((plan["build"], plan["channels"]["alpha"], plan["channels"]["beta"]), (["1.16.0-alpha.1"], "1.16.0-alpha.1-r1", BETA))
+        self.assertEqual((plan["build"], plan["channels"]["alpha"], plan["channels"]["beta"]), (["1.16.0-alpha.1"], core_release.core_id("1.16.0-alpha.1"), beta()))
 
     def test_a_release_that_is_gone_is_made_again(self):
         self.built("1.15.0-beta.4")
         self.publish(self.plan(TAGS))
         feed = self.github.fetch("core-feed/index.txt")
-        del self.github.releases[f"core-v{BETA}"]
+        del self.github.releases[f"core-v{beta()}"]
         # The list that routers and the mirror have still names its files: another build of the same name may not take their place.
         self.built("1.15.0-beta.4", "once more")
         plan = self.plan(TAGS)
@@ -166,7 +172,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as refused:
             self.publish(plan)
         self.assertIn("build number", str(refused.exception))
-        self.assertEqual((f"core-v{BETA}" in self.github.releases, self.github.fetch("core-feed/index.txt")), (False, feed))
+        self.assertEqual((f"core-v{beta()}" in self.github.releases, self.github.fetch("core-feed/index.txt")), (False, feed))
         # The same build again, as the recipe makes it, is published once more.
         self.built("1.15.0-beta.4")
         self.publish(plan)
@@ -178,7 +184,7 @@ class ReleaseTests(unittest.TestCase):
         self.built("1.15.0-beta.4")
         self.github.releases["core-feed"] = {"draft": True, "files": {}, "title": "Core feed", "notes": ""}
         self.assertTrue(self.publish(self.plan(TAGS)))
-        self.assertEqual(self.feed()[0]["beta"], BETA)
+        self.assertEqual(self.feed()[0]["beta"], beta())
 
     def test_a_new_key(self):
         # The steps of docs/BUILD.md: a new key pair, a higher build number, and no list from before.
@@ -190,29 +196,30 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.plan(TAGS)
         del self.github.releases["core-feed"]
-        with mock.patch.dict(core_release.core_id.__globals__["RECIPE"], build=2):
-            self.built("1.15.0-beta.4", build=2)
-            plan = self.plan(TAGS)
-            self.assertEqual((plan["build"], plan["channels"]["beta"]), (["1.15.0-beta.4"], "1.15.0-beta.4-r2"))
+        recipe = core_release.core_id.__globals__["RECIPE"]
+        with mock.patch.dict(recipe, build=recipe["build"] + 1):
+            self.built("1.15.0-beta.4")
+            plan, name = self.plan(TAGS), beta()
+            self.assertEqual((plan["build"], plan["channels"]["beta"]), (["1.15.0-beta.4"], name))
             self.publish(plan)
         channels, cores = self.feed()
-        self.assertEqual((channels["beta"], {core["id"] for core in cores}), ("1.15.0-beta.4-r2", {"1.15.0-beta.4-r2"}))
+        self.assertEqual((channels["beta"], {core["id"] for core in cores}), (name, {name}))
 
     # Publishing
 
     def test_release(self):
         self.built("1.15.0-beta.4")
         self.assertTrue(self.publish(self.plan(TAGS)))
-        self.assertEqual(self.github.log, [("create", f"core-v{BETA}"), ("publish", f"core-v{BETA}"), ("create", "core-feed")])
-        release = self.github.releases[f"core-v{BETA}"]
-        names = [f"airbox-core_{BETA}_{edition}_{arch}" for edition in ("full", "lite") for arch in ("arm", "arm64")]
+        self.assertEqual(self.github.log, [("create", f"core-v{beta()}"), ("publish", f"core-v{beta()}"), ("create", "core-feed")])
+        release = self.github.releases[f"core-v{beta()}"]
+        names = [f"airbox-core_{beta()}_{edition}_{arch}" for edition in ("full", "lite") for arch in ("arm", "arm64")]
         self.assertEqual(sorted(release["files"]), sorted([*names, "SHA256SUMS", "build-metadata.json", "index.txt"]))
-        self.assertEqual(release["title"], f"core-{BETA}")
+        self.assertEqual(release["title"], f"core-{beta()}")
         self.assertIn("https://github.com/SagerNet/sing-box/commit/" + "c" * 40, release["notes"])
         for name in names:
             self.assertIn(f"{hashlib.sha256(release['files'][name]).hexdigest()}  {name}\n", release["files"]["SHA256SUMS"].decode())
         channels, cores = self.feed()
-        self.assertEqual((channels["beta"], channels["release"], len(cores)), (BETA, None, 4))
+        self.assertEqual((channels["beta"], channels["release"], len(cores)), (beta(), None, 4))
         for core in cores:
             self.assertEqual(hashlib.sha256(self.github.fetch(core_index.path(core))).hexdigest(), core["sha256"])
 
@@ -224,8 +231,8 @@ class ReleaseTests(unittest.TestCase):
                 calls.append(args)
         github = Recorder()
         github.create("core-feed", "Core feed", "", [], "main", draft=False)
-        github.create(f"core-v{BETA}", f"core-{BETA}", "", [], "main", draft=True)
-        github.publish(f"core-v{BETA}")
+        github.create(f"core-v{beta()}", f"core-{beta()}", "", [], "main", draft=True)
+        github.publish(f"core-v{beta()}")
         for call in calls:
             self.assertIn("--latest=false", call)
             self.assertNotIn("--prerelease", call)
@@ -237,7 +244,7 @@ class ReleaseTests(unittest.TestCase):
         self.built("1.16.0-alpha.1")
         self.publish(self.plan([*TAGS, "1.16.0-alpha.1"]))
         channels, cores = self.feed()
-        self.assertEqual((channels["beta"], channels["alpha"], len(cores)), (BETA, "1.16.0-alpha.1-r1", 8))
+        self.assertEqual((channels["beta"], channels["alpha"], len(cores)), (beta(), core_release.core_id("1.16.0-alpha.1"), 8))
 
     def test_published_cores_never_change(self):
         self.built("1.15.0-beta.4")
@@ -271,7 +278,7 @@ class ReleaseTests(unittest.TestCase):
             steps += 1
             self.assertLess(steps, 10)
         self.assertGreater(steps, 0)
-        self.assertEqual(self.feed()[0]["beta"], "1.15.0-beta.5-r1")
+        self.assertEqual(self.feed()[0]["beta"], core_release.core_id("1.15.0-beta.5"))
         self.assertEqual(self.github.log[-1], ("upload", "core-feed", "index.txt"))
 
     def test_a_damaged_upload_is_not_published(self):
@@ -286,7 +293,7 @@ class ReleaseTests(unittest.TestCase):
         self.github.create = damaged
         with self.assertRaises(SystemExit):
             self.publish(self.plan(TAGS))
-        self.assertTrue(self.github.releases[f"core-v{BETA}"]["draft"])
+        self.assertTrue(self.github.releases[f"core-v{beta()}"]["draft"])
         self.assertNotIn("core-feed", self.github.releases)
 
     def test_a_key_that_the_plugin_does_not_know_publishes_nothing(self):
@@ -307,7 +314,7 @@ class ReleaseTests(unittest.TestCase):
         for what, other in {"commit": "d" * 40, "go": "1.27.6"}.items():
             with self.subTest(what):
                 self.built("1.15.0-beta.4")
-                described = self.dir / "cores" / BETA / "full/arm/build.json"
+                described = self.dir / "cores" / beta() / "full/arm/build.json"
                 described.write_text(json.dumps({**json.loads(described.read_text()), what: other}))
                 with self.assertRaises(SystemExit) as refused:
                     self.publish(self.plan(TAGS))
@@ -318,8 +325,8 @@ class ReleaseTests(unittest.TestCase):
         self.built("1.15.0-beta.4")
         self.publish(self.plan(TAGS))
         feed = self.github.fetch("core-feed/index.txt")
-        files = self.github.releases[f"core-v{BETA}"]["files"]
-        name = f"airbox-core_{BETA}_full_arm"
+        files = self.github.releases[f"core-v{beta()}"]["files"]
+        name = f"airbox-core_{beta()}_full_arm"
         # What the public address delivers is damaged, and an earlier run has stopped at that.
         files[name] = files[name][::-1]
         self.built("1.16.0-alpha.1")
@@ -339,11 +346,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(self.publish(plan))
         self.assertEqual((self.mirror(), self.github.log, self.bucket.log), ([], [], []))
         # A file that the mirror has lost is the only thing that comes back.
-        del self.bucket.files[f"core-v{BETA}/airbox-core_{BETA}_lite_arm"]
-        self.assertEqual(self.mirror(), [f"core-v{BETA}/airbox-core_{BETA}_lite_arm"])
+        del self.bucket.files[f"core-v{beta()}/airbox-core_{beta()}_lite_arm"]
+        self.assertEqual(self.mirror(), [f"core-v{beta()}/airbox-core_{beta()}_lite_arm"])
         self.assertEqual(self.github.log, [])
         # So is one with another content of the same size, which every router would refuse.
-        damaged = f"core-v{BETA}/airbox-core_{BETA}_full_arm64"
+        damaged = f"core-v{beta()}/airbox-core_{beta()}_full_arm64"
         self.bucket.files[damaged] = self.bucket.files[damaged][::-1]
         self.assertEqual(self.mirror(), [damaged])
         self.assertEqual(self.bucket.files[damaged], self.github.fetch(damaged))
@@ -376,8 +383,8 @@ class ReleaseTests(unittest.TestCase):
     def test_mirror_takes_only_what_is_signed(self):
         self.built("1.15.0-beta.4")
         self.publish(self.plan(TAGS))
-        name = f"airbox-core_{BETA}_lite_arm"
-        files = self.github.releases[f"core-v{BETA}"]["files"]
+        name = f"airbox-core_{beta()}_lite_arm"
+        files = self.github.releases[f"core-v{beta()}"]["files"]
         files[name] = files[name][::-1]
         with self.assertRaises(SystemExit):
             self.mirror()
@@ -392,6 +399,27 @@ class ReleaseTests(unittest.TestCase):
 
     # The packages take their core from the release when it was not built here.
 
+    def test_a_plan_that_a_newer_one_has_overtaken_is_not_carried_out(self):
+        # A run that is started again later carries out its old plan.
+        self.built("1.15.0-beta.4")
+        self.publish(self.plan(TAGS))
+        old = self.plan([*TAGS, "1.16.0-alpha.1"])
+        self.built("1.16.0-alpha.1")
+        self.built("1.16.0-alpha.2")
+        newer = self.plan([*TAGS, "1.16.0-alpha.1", "1.16.0-alpha.2"])
+        self.publish(newer)
+        feed, releases = self.github.fetch("core-feed/index.txt"), set(self.github.releases)
+        with self.assertRaises(SystemExit):
+            self.publish(old)
+        self.assertEqual((self.github.fetch("core-feed/index.txt"), set(self.github.releases)), (feed, releases))
+        # One that has been carried out already may run again: it finds nothing to do.
+        self.assertFalse(self.publish(newer))
+
+    def test_a_build_that_was_cut_off_is_no_bundle(self):
+        self.built("1.15.0-beta.4")
+        (self.dir / "cores" / prepare_bundle.NAME / "lite" / "arm64" / "build.json").write_text('{"id": ')
+        self.assertIsNone(prepare_bundle.built(self.dir / "cores"))
+
     def test_bundled_core_from_the_release(self):
         self.built("1.15.0-beta.4")
         self.publish(self.plan(TAGS))
@@ -401,12 +429,23 @@ class ReleaseTests(unittest.TestCase):
             for name, data in release["files"].items():
                 (releases / tag / name).write_bytes(data)
         found = prepare_bundle.released(self.dir / "bundle", releases.as_uri(), self.public)
-        self.assertEqual({arch: file.read_bytes() for arch, (file, _) in found.items()}, {arch: f"core {BETA} lite {arch}".encode() for arch in ("arm64", "arm")})
-        self.assertEqual(found, prepare_bundle.built(self.dir / "cores") and {arch: (self.dir / "bundle" / BETA / "lite" / arch / "sing-box", line)
+        self.assertEqual({arch: file.read_bytes() for arch, (file, _) in found.items()}, {arch: f"core {beta()} lite {arch}".encode() for arch in ("arm64", "arm")})
+        self.assertEqual(found, prepare_bundle.built(self.dir / "cores") and {arch: (self.dir / "bundle" / beta() / "lite" / arch / "sing-box", line)
                                                                              for arch, (_, line) in prepare_bundle.built(self.dir / "cores").items()})
-        (releases / f"core-v{BETA}" / f"airbox-core_{BETA}_lite_arm").write_text("x")
+        (releases / f"core-v{beta()}" / f"airbox-core_{beta()}_lite_arm").write_text("x")
         with self.assertRaises(SystemExit):
             prepare_bundle.released(self.dir / "bundle2", releases.as_uri(), self.public)
+
+
+class ReleaseTestsWithAnotherBuild(ReleaseTests):
+    """The same after the build number has gone up, in the recipe and for the bundled core, as after a new signing key."""
+
+    def setUp(self):
+        super().setUp()
+        for patch in (mock.patch.dict(core_release.core_id.__globals__["RECIPE"], build=7), mock.patch.dict(prepare_bundle.BUNDLED, build=7),
+                      mock.patch.object(prepare_bundle, "NAME", "1.15.0-beta.4-r7")):
+            patch.start()
+            self.addCleanup(patch.stop)
 
 
 if __name__ == "__main__":

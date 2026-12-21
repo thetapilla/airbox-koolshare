@@ -52,7 +52,7 @@ class CoreTests(Router):
         self.run_core()
         self.assertTrue(self.rules())
         self.assertNotEqual(self.kernel(), kernel)
-        self.assertEqual(self.calls("cru")[-1][:2], ["a", "airbox"])
+        self.assertEqual([call[:2] for call in self.calls("cru") if call[0] != "l"][-1], ["a", "airbox"])
         self.assertEqual((self.run_dir / "config.json").stat().st_mode & 0o777, 0o600)
         self.service("stop")
         self.assertEqual(self.phase(), "stopped")
@@ -304,6 +304,10 @@ class CoreTests(Router):
         self.service("stop")
         self.assertEqual(self.load("net")["rules4"], before)
 
+    def test_a_plan_that_cannot_be_made_stops_the_start(self):
+        # Without it the core's queue and rules would not be known.
+        self.assertEqual(self.sh('ab_net_plan() { return 1; }; ab_prepare; echo "$? $AB_REASON|$AB_TEXT"'), "1 |读不出配置里的网络设置\n")
+
     def test_a_new_name_while_the_guard_starts_the_core(self):
         # The guard holds no lock. It finds the old name while the page gives the config a new one.
         rename = """mv "$CONF/home.json" "$CONF/new.json"; ab_pause() { echo new.json >"$CONF/.active"; }; """
@@ -351,6 +355,56 @@ class CoreTests(Router):
         self.service("start")
         self.until(lambda: self.core_calls("run") == 3 and self.phase() == "running", "the next attempt")
         self.assertEqual((self.slept(), set(self.rules().values())), (["5"], {1}))
+
+    def test_a_start_that_never_ends_keeps_no_guard_waiting(self):
+        # A core that hangs in the kernel cannot be ended, and its output stays open.
+        del self.env["AIRBOX_START_LIMIT"]
+        self.level("info")
+        self.store("core", {"plans": [{"slow": [[100000, 0]], "linger": True}]})
+        self.speed(5)
+        self.assertEqual(self.locked("ab_start try").returncode, 0)
+        self.reach("gaveup")
+        self.assertEqual(self.reason(), ("try", "核心启动了 3 分钟还没完成"))
+
+    def test_a_core_that_hangs_and_keeps_its_output_open_is_replaced(self):
+        self.store("core", {"plans": [{"hang": True, "linger": True}]})
+        self.service("start")
+        self.until(lambda: self.rules(), "the rules")
+        pid = self.pid()
+        (self.proc / "net/netfilter/nfnetlink_queue").write_text(f"  100 {pid:6}   900 2 65531     0     0     1000  1\n")
+        self.service("watch")
+        self.until(lambda: self.core_calls("run") == 2 and self.phase() == "running", "the second start", 30)
+
+    def test_a_stop_that_leaves_rules_says_so(self):
+        self.run_core({"term": False})
+        net = self.load("net")
+        net["rules_stay"] = True
+        self.store("net", net)
+        self.service("stop")
+        self.assertNotIn("规则已撤掉", (self.run_dir / "log").read_text())
+        # Nor does a guard that gives up.
+        self.sh('ab_give_up start "start service: port taken"')
+        self.assertIn("\te\t核心连续启动失败\n", (self.run_dir / "log").read_text())
+
+    def test_a_minute_task_that_does_not_register_is_told(self):
+        (self.dir / "cru.broken").write_text("")
+        self.run_core()
+        self.assertIn("\tw\t每分钟的检查没能登记，", (self.run_dir / "log").read_text())
+        self.assertEqual(len([call for call in self.calls("cru") if call[0] == "a"]), 2)
+
+    def test_the_end_of_a_core_of_another_run_counts_not(self):
+        # A core that hung in the kernel ends only after the guard has gone on.
+        self.sh('echo 7.2 >"$RUN/run"; ab_core_ended 1 7.1')
+        self.assertFalse((self.run_dir / "core.exit").exists())
+        self.sh('ab_core_ended 1 7.2')
+        self.assertEqual((self.run_dir / "core.exit").read_text(), "1\n")
+
+    def test_a_core_that_is_about_to_start_is_stopped_too(self):
+        # The shell has noted its number and found no stop file, but has not become the core yet.
+        shell = self.start('echo $$ >"$RUN/core"; exec sh -c "echo ready; while :; do sleep 1; done" "$DATA/core/sing-box"')
+        self.assertEqual(shell.stdout.readline(), "ready\n")
+        self.service("stop")
+        self.until(lambda: shell.poll() is not None, "the end of the shell", 10)
 
     def test_a_core_that_hangs_halfway_through_its_start_is_replaced(self):
         # It has installed its rules, so the devices wait for it.

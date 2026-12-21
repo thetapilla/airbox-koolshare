@@ -240,7 +240,17 @@ class NetTests(Router):
                 '{ "inbounds": [{ "type": "tun", "auto_redirect_nfqueue": 7, "auto_route": true }, { %s }] }' % tun: usual,
                 # What lies deeper inside a tun is passed over, and what follows it is the tun's again.
                 '{ "inbounds": [{ "type": "tun", "platform": { "http_proxy": { "enabled": true, "x": [{ "y": {} }] } },\n "auto_route": true, "iproute2_rule_index": 12000 }] }':
-                    ["rules 12000"]}.items():
+                    ["rules 12000"],
+                # The families of the tun's addresses, as a list or a single one
+                '{ "inbounds": [{ %s, "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"] }] }' % tun: ["family 4", "family 6"] + usual,
+                '{ "inbounds": [{ "address": "fdfe:dcba:9876::1/126", %s }] }' % tun: ["family 6"] + usual,
+                '{ "inbounds": [{ %s, "address": [\n // "fdfe:dcba:9876::1/126",\n "172.19.0.1/30"\n ], "auto_redirect_nfqueue": 7 }] }' % tun:
+                    ["family 4", "queue 7", "rule 1", "rule 32768", "rules 9000"],
+                '{ "inbounds": [{ %s, "address": [] }] }' % tun: usual,
+                # Those of other objects, and of a tun that installs nothing, say nothing.
+                '{ "endpoints": [{ "type": "wireguard", "address": ["10.0.0.2/32", "fd00::2/128"] }], "inbounds": [{ %s }] }' % tun: usual,
+                '{ "inbounds": [{ "type": "tun", "address": ["172.19.0.1/30"] }, { "type": "tun", "auto_route": true, "address": ["fd00::1/126"] }] }':
+                    ["family 6", "rules 9000"]}.items():
             with self.subTest(text):
                 self.assertEqual(self.plan(text), wanted)
                 # The same on a single line, where no comment needs the line's end.
@@ -302,15 +312,93 @@ class NetTests(Router):
         self.assertFalse((self.run_dir / "net").exists())
 
     def test_a_list_of_rules_that_cannot_be_read_flushes_no_table(self):
-        # The firmware has cleared the core's rules, and the list of the others does not come.
-        self.change(lambda net: (net["routes"].update({"70000": ["local default dev lo"]}),
+        # The firmware has cleared the core's rules, and the list of the others does not come. An IPv6 route also begins with
+        # a number and a colon.
+        self.change(lambda net: (net["routes"].update({"70000": ["local default dev lo"], "254": ["2001:db8::/64 dev br0"]}),
                                  [net[rules].append([5, "from all fwmark 0x9 lookup 70000"]) for rules in ("rules4", "rules6")]))
         self.before_start()
         self.install_rules()
         self.change(lambda net: [net[rules].remove(rule) for rules in ("rules4", "rules6") for rule in network.policy()])
         fake = self.bin / "ip"
-        self.sh(f'ip() {{ [ "$2" != rule ] || return 1; "{fake}" "$@"; }}; ab_rules_clear')
+        result = self.run_sh(f'ip() {{ [ "$2" != rule ] || return 1; "{fake}" "$@"; }}; ab_rules_clear')
+        self.assertEqual((result.returncode, result.stderr), (1, ""))
         self.assertIn("70000", self.load("net")["routes"])
+
+    def test_rules_that_cannot_be_listed_are_not_taken_for_gone(self):
+        # The core's rules are still there, but their list does not come this time.
+        self.before_start()
+        self.install_rules()
+        fake = self.bin / "ip"
+        result = self.run_sh(f'ip() {{ [ "$2 $#" != "rule 2" ] || return 1; "{fake}" "$@"; }}; ab_net_back')
+        self.assertEqual((result.returncode, result.stderr), (1, ""))
+        self.assertTrue((self.run_dir / "net").exists())
+        self.assertTrue([rule for rule in self.load("net")["rules4"] if rule in network.policy()])
+        self.sh("ab_net_back")
+        self.assertFalse([rule for rule in self.load("net")["rules4"] if rule in network.policy()])
+        self.assertFalse((self.run_dir / "net").exists())
+
+    def test_a_list_of_rules_that_breaks_off_is_no_snapshot(self):
+        self.config()
+        fake = self.bin / "ip"
+        result = self.run_sh(f'ip() {{ if [ "$2 $#" = "rule 2" ]; then printf "0:\\tfrom all lookup local \\n"; return 1; fi; "{fake}" "$@"; }}; '
+                             'ab_net_plan; ab_net_save')
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.run_dir / "net").exists())
+
+    def test_a_family_that_the_tun_has_no_address_of_has_none_of_its_rules(self):
+        # sing-tun installs policy rules only for the families that the tun has addresses of.
+        self.before_start('{ "inbounds": [{ "type": "tun", "address": ["172.19.0.1/30"], "auto_route": true, "auto_redirect": true }] }')
+        self.install_rules()
+        self.change(lambda net: net.update(rules6=[rule for rule in net["rules6"] if rule not in network.policy()]))
+        self.sh('ab_hooks >"$RUN/hooks"')
+        others = [[9001, "from all fwmark 0x1 lookup 402"], [1, "from 2001:db8::/32 lookup 403"], [32768, "from all fwmark 0x9 lookup 404"]]
+        self.change(lambda net: net["rules6"].extend(others))
+        self.sh("ab_rules_clear")
+        net = self.load("net")
+        self.assertEqual([rule for rule in net["rules6"] if rule in others], others)
+        self.assertFalse([rule for rule in net["rules4"] if rule in network.policy()])
+
+    def test_a_run_without_a_redirect_leaves_the_chains_of_others(self):
+        # Another sing-box, with auto_redirect, that this plugin does not run
+        self.before_start('{ "inbounds": [{ "type": "tun", "auto_route": true }] }')
+        self.change(network.install)
+        before = self.load("net")
+        self.assertNotIn("iptables", self.sh("ab_hooks"))
+        self.sh("ab_rules_clear")
+        self.assertEqual({tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}, {tool: before[tool] for tool in ("iptables", "ip6tables")})
+
+    def test_rules_that_a_run_before_left_are_known_by_its_plan(self):
+        # Its rules could not be taken away, and the next run has a config with other numbers.
+        self.before_start('{ "inbounds": [{ "type": "tun", "auto_route": true, "auto_redirect": true, "iproute2_rule_index": 12000 }] }')
+        self.install_rules(start=12000)
+        fake = self.bin / "ip"
+        result = self.run_sh(f'ip() {{ [ "$3" != del ] || return 2; "{fake}" "$@"; }}; ab_net_back')
+        self.assertEqual(result.returncode, 1)
+        self.config('{ "inbounds": [{ "type": "tun", "auto_route": true }] }')
+        self.sh("ab_net_plan; ab_net_back")
+        self.assertFalse([rule for rule in self.load("net")["rules4"] if rule in network.policy(start=12000)])
+        self.assertEqual([path.name for path in self.run_dir.iterdir() if path.name.startswith(("net", "plan."))], [])
+
+    def test_the_list_of_the_start_stays_with_rules_that_stay(self):
+        # Without it, the next attempt would take a rule of another program for the core's.
+        self.before_start()
+        self.install_rules()
+        self.sh('ab_hooks >"$RUN/hooks"')
+        other = [1, "from 192.168.50.7 lookup 400"]
+        self.change(lambda net: net["rules4"].append(other))
+        fake = self.bin / "ip"
+        result = self.run_sh(f'ip() {{ [ "$3" != del ] || return 2; "{fake}" "$@"; }}; ab_net_back || ab_files_clear')
+        self.assertEqual(result.returncode, 0)
+        self.sh("ab_net_back")
+        net = self.load("net")
+        self.assertIn(other, net["rules4"])
+        self.assertFalse([rule for rule in net["rules4"] if rule in network.policy()])
+
+    def test_a_plan_that_cannot_be_made_leaves_the_last_one(self):
+        self.config()
+        (self.run_dir / "plan").write_text("queue 100\n")
+        self.assertNotEqual(self.run_sh("awk() { return 2; }; ab_net_plan").returncode, 0)
+        self.assertEqual((self.run_dir / "plan").read_text(), "queue 100\n")
 
     def test_a_run_without_a_redirect_leaves_the_rest_alone(self):
         # Only auto_redirect makes tables of that kind, and changes these parameters.
@@ -330,9 +418,16 @@ class NetTests(Router):
         # strict_route closes the family that the tun has no address of.
         closed = ["ip6tables filter -A OUTPUT -j sing-box-unreachable-output", "6 9000 from all unreachable"]
         redirect, route = "queue 100\nrule 1\nrule 32768\nrules 9000\n", "rules 9000\n"
+        routes4, routes6 = ["4 9000 from all to 172.19.0.0/30 lookup"], ["6 9000 from all to fdfe:dcba:9876::/126 lookup"]
+        # With the families that the tun has addresses of, each of them has to be there.
+        both, v4 = "family 4\nfamily 6\n", "family 4\n"
         for plan, hooks, whole in ((redirect, four + six, True), (redirect, four, True), (redirect, four + closed, True), (redirect, four[1:] + six, False),
                                    (redirect, four[:3] + six, False), (redirect, four + six[1:], False), (redirect, [], False),
-                                   (route, ["4 9000 from all to 172.19.0.0/30 lookup"], True), (route, closed[1:], False), (route, [], False), ("", [], True)):
+                                   (route, routes4, True), (route, closed[1:], False), (route, [], False), ("", [], True),
+                                   (redirect + both, four + six, True), (redirect + both, four, False), (redirect + both, six, False),
+                                   (redirect + v4, four, True), (redirect + v4, four + closed, True), (redirect + "family 6\n", six, True),
+                                   (route + both, routes4 + routes6, True), (route + both, routes6, False), (route + both, routes4, False),
+                                   (route + v4, routes4, True), (route + v4, routes4 + closed[1:], True)):
             with self.subTest(plan=plan, hooks=hooks):
                 self.sh(":")
                 (self.run_dir / "plan").write_text(plan)

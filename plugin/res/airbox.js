@@ -72,7 +72,7 @@ const SAY = {
   offline: '连不上路由器，请稍后再试', login: '登录已过期，请刷新页面重新登录', busy: '有操作正在进行，请稍后再试',
   bad_name: '名字最长 64 个字，不能以点开头，也不能有斜杠', exists: '已经有同名的配置', not_found: '这份配置已经不在了',
   in_use: '使用中的配置不能删除', too_big: '文件超过 1 MiB', too_many: '最多放 32 份配置', no_space: '写不进去，存储空间可能满了',
-  no_upload: '上传没有成功，请再试一次', bad_request: '插件不认识这个操作，请刷新页面' };
+  no_upload: '上传没有成功，请再试一次', bad_request: '插件不认识这个操作，请刷新页面', off: '开关已经关了，没有重启' };
 const said = error => SAY[error.code] || SAY.offline;
 const LOST = '没等到结果，请刷新页面看看', SILENT = '核心没有说明原因';
 // Why a longer action did not do what it should.
@@ -190,14 +190,15 @@ function paint(src, bad) {
 /* ---------- State ---------- */
 
 const S = { list: [], active: '', phase: 'stopped', reason: '', text: '', since: 0, enabled: false, memory: 0, core: null, channel: '', dpi: false,
-  task: null, doing: '', lost: '', ready: false };
+  task: null, doing: '', lost: '', ready: false, left: false };
 const size = n => n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB';
 const mib = n => (n / 1048576).toFixed(1);
 const active = () => S.list.find(c => c.name === S.active);
 const busy = () => !!S.task && S.task.state === 'running';
 // Whether the switch is on. The command line can stop the core without touching it.
 const switched = () => S.enabled || S.phase !== 'stopped';
-const live = c => c.name === S.active && S.enabled;
+// Whether saving the config in use restarts the core, as the router decides it.
+const live = c => c.name === S.active && (S.enabled || !['stopped', 'gaveup'].includes(S.phase));
 const dirty = c => c.draft !== null && c.draft !== c.saved;
 const where = e => `第 ${e.row} 行，第 ${e.col} 列`;
 function when(time) {
@@ -234,7 +235,8 @@ async function poll() {
 }
 function take(answer, whole) {
   const phase = S.phase, ran = S.task, worked = busy();
-  Object.assign(S, { phase: answer.phase, reason: answer.reason, text: answer.text, since: Date.now() - answer.for * 1000, enabled: answer.enabled, memory: answer.memory, task: answer.task });
+  Object.assign(S, { phase: answer.phase, reason: answer.reason, text: answer.text, since: Date.now() - answer.for * 1000, enabled: answer.enabled, memory: answer.memory, task: answer.task,
+    left: !!answer.left });
   // Another page may have begun it: once an action is over, the list and the core may be others.
   if (S.ready && S.task && !busy() && (worked || !ran || ran.id !== S.task.id)) full = true;
   logs(answer.log);
@@ -258,8 +260,10 @@ function reconcile(configs) {
     const c = known.get(name) || cfg(name);
     known.delete(name);
     if ((c.size !== size || c.time !== time) && c.size !== null && c.fresh !== size) {
-      // A reading that has not come back yet is from before.
-      c.saved = c.loading = null;
+      // A draft that is back to the saved text is no change. A reading that has not come back yet is from before, and so
+      // is what a check of the old text found.
+      if (!dirty(c)) c.draft = null;
+      c.saved = c.loading = c.err = null; c.bad = 0;
       if (c.ed && !c.ed.hidden && !dirty(c)) load(c);
     }
     Object.assign(c, { size, time, fresh: null, gone: false });
@@ -302,6 +306,7 @@ function head() {
   $('st').textContent = !S.ready ? S.lost ? '' : '正在读取…' : working ? text : { running: '运行中', stopped: '已停止', gaveup: '已停用代理' }[p];
   $('stx').textContent = S.lost ? S.lost : !S.ready || working ? ''
     : p === 'running' ? (up < 1 ? '刚刚启动' : `已运行 ${up >= 60 ? Math.floor(up / 60) + ' 小时 ' : ''}${up % 60} 分钟`) + (S.memory ? `，占用内存 ${Math.round(S.memory / 1024)} MiB` : '')
+    : S.left ? LEFT
     : p === 'stopped' ? (!c ? '先添加一份配置' : S.enabled ? '开关还开着，重新拨号或重启路由器后会再启动' : '流量按固件原来的方式走') : '网络已恢复成固件默认';
   $('power').setAttribute('aria-checked', String(S.ready && switched()));
   // Switching off has to work at any time, also while the core keeps failing.
@@ -311,16 +316,19 @@ function head() {
   $('restart').textContent = p === 'stopped' ? '启动' : '重启';
   notice();
 }
+// Rules of the core that could not be taken away
+const LEFT = '有规则没能撤掉，重启路由器可以清除';
 function notice() {
   const n = $('notice'), shown = S.phase === 'gaveup' && !busy(), name = esc(S.active), words = S.text ? `<code>${esc(S.text)}</code>` : '';
+  const gone = S.left ? '' : '，已撤掉全部规则', now = S.left ? LEFT.replace('，', '，上网可能受影响，') + '。' : '现在上网不受影响，但不走代理。';
   const say = {
     config: [`${name} 有问题，核心没有启动`, `${words}改好以后点“再试一次”，或者换一份配置。`],
     conflict: [`${esc(S.text)} 正在运行，Airbox 没有启动`, '两个插件同时接管流量会互相影响。先停用它，再回来打开。'],
     kernel: ['这台路由器跑不了核心', `内核里缺少 ${esc(S.text)}。`],
     no_core: ['找不到核心', '重新安装插件就能补上，配置会保留。'],
     no_config: ['没有选用的配置', '添加或者切换到一份配置，再点“再试一次”。'],
-    start: ['核心连续启动失败，已撤掉全部规则', `${words}现在上网不受影响，但不走代理。处理好以后点“再试一次”，或者换一份配置。`],
-  }[S.reason] || ['核心启动失败，已撤掉全部规则', `${words}现在上网不受影响，但不走代理。处理好以后点“再试一次”，或者换一份配置。`];
+    start: [`核心连续启动失败${gone}`, `${words}${now}处理好以后点“再试一次”，或者换一份配置。`],
+  }[S.reason] || [`核心启动失败${gone}`, `${words}${now}处理好以后点“再试一次”，或者换一份配置。`];
   const html = shown ? `${icon('warn')}<p><b>${say[0]}</b>${say[1]}</p><div class="ab-acts"><button class="ab-btn" id="ab-again">再试一次</button></div>` : '';
   put(n, html); n.hidden = !shown;
   if (shown) $('again').onclick = () => act('on');
@@ -398,7 +406,8 @@ async function use(c) {
   if (busy()) return;
   const old = S.active;
   S.list.forEach(x => { x.fail = x.say = ''; });
-  c.err = null; c.slot = '检查中…'; rows();
+  // Saving meanwhile waits: two saves of the same config would come back in any order.
+  c.err = null; c.slot = '检查中…'; c.working = true; rows();
   try {
     // Whoever switches to a config means the text that is in its editor.
     const kept = dirty(c) ? await store(c) : null;
@@ -410,7 +419,7 @@ async function use(c) {
       else if (task.state !== 'ok') c.say = why(task);
     }
   } catch (error) { c.say = said(error); }
-  c.slot = ''; rows(); head();
+  c.slot = ''; c.working = false; if (c.ed) foot(c); rows(); head();
   if (S.active !== old) { const now = active(); if (now && now.saved === null) load(now); }
 }
 async function poll_full() { full = true; do { while (polling || pending) await wait(50); await poll(); } while (full && !S.lost && !document.hidden); }
@@ -515,7 +524,7 @@ async function open(c) {
     t.oninput = () => { c.draft = t.value; c.bad = 0; show(c); say(c); sync(c); foot(c); };
     t.onscroll = () => scroll(c);
     t.onkeydown = e => {
-      if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); t.setRangeText('  ', t.selectionStart, t.selectionEnd, 'end'); t.oninput(); }
+      if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); if (!t.readOnly) { t.setRangeText('  ', t.selectionStart, t.selectionEnd, 'end'); t.oninput(); } }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); keep(c); }
     };
     q('.ab-full').onclick = () => big(c, !d.classList.contains('full'));
@@ -562,7 +571,7 @@ function foot(c) {
   q('[data-a=undo]').hidden = !dirty(c);
   q('[data-a=undo]').disabled = !!c.storing;
   q('[data-a=save]').textContent = live(c) ? '保存并应用' : '保存';
-  q('[data-a=save]').disabled = !dirty(c) || busy() || c.working;
+  q('[data-a=save]').disabled = !dirty(c) || busy() || c.working || !!c.storing;
   q('[data-a=check]').disabled = busy() || c.working || q('textarea').readOnly;
 }
 function say(c, text = '', kind = '', e = null) {
@@ -609,7 +618,7 @@ async function store(c) {
 }
 const REFUSED = '没有保存，仍在用原来的内容。检查没通过：';
 async function keep(c) {
-  if (!dirty(c) || busy() || c.working) return;
+  if (!dirty(c) || busy() || c.working || c.storing) return;
   const on = live(c), text = c.draft, e = parse(text).error;
   if (on && e) { jump(c, e, REFUSED); return; }   // otherwise the next boot would fail
   c.working = true; c.fail = ''; c.bad = 0; show(c); foot(c); say(c, on ? '正在检查…' : '正在保存…');
@@ -677,6 +686,8 @@ async function lookForCore() {
   b.disabled = true; b.textContent = '正在检查…'; offer('');
   try {
     const task = await operate('core_check', channel, edition);
+    // The offer is weighed against the core in use as the router has it now.
+    await poll_full();
     // Another choice meanwhile has cleared the offer, and asks for another answer.
     if (edition === $('edition').value && channel === $('channel').value) propose(task, channel, edition);
   } catch (error) { offer(`<p><b>没能检查更新。</b>${said(error)}。</p>`); }
@@ -684,7 +695,8 @@ async function lookForCore() {
 }
 function propose(task, channel, edition) {
   const name = `${task.core} ${edition}`, get = `需要下载 ${mib(task.size || 0)} MiB，换好后会重启核心。`;
-  offered = { channel, edition, name, size: task.size, core: task.core };
+  // The installed core that the user decides against: another page may replace it meanwhile.
+  offered = { channel, edition, name, size: task.size, core: task.core, seen: S.core?.id || '-' };
   if (task.state !== 'ok') offer(`<p><b>没能检查更新。</b>${refused(task)}</p>`);
   else if (task.relation === 'none') offer(`<p><b>${CHANNELS[channel]} 通道里还没有 1.15 的版本。</b>${channel === 'alpha' ? '' : '可以改选 ' + (channel === 'beta' ? 'alpha' : 'beta 或 alpha') + '。'}</p>`);
   else if (task.relation === 'same') offer('<p><b>已经是最新版本。</b></p>');
@@ -692,30 +704,36 @@ function propose(task, channel, edition) {
   else offer(`<p><b>可以换成 ${name}</b><br>${get}</p><button class="ab-btn main">下载并更换</button>`).onclick = () => replaceCore();
 }
 // The choices wait while a core is replaced: what the page shows meanwhile is about that one.
+let replacing = false;
 async function replaceCore(force) {
-  const { channel, edition, name, core } = offered, choices = [$('core-check'), $('channel'), $('edition')];
+  const { channel, edition, name, core, seen } = offered, choices = [$('core-check'), $('channel'), $('edition')];
   let again = false;
-  offer(`<p><b>正在准备 ${name}…</b></p>`); choices.forEach(x => { x.disabled = true; });
+  offer(`<p><b>正在准备 ${name}…</b></p>`); choices.forEach(x => { x.disabled = true; }); replacing = true;
   try {
-    const task = await operate('core_update', channel, edition, core, ...(force ? ['force'] : [])), words = task.message ? `<code>${esc(task.message)}</code>` : '';
-    // A newer core may have taken the place of the one that was offered.
+    const task = await operate('core_update', channel, edition, core, seen, ...(force ? ['force'] : [])), words = task.message ? `<code>${esc(task.message)}</code>` : '';
+    // A newer core may have taken the place of the one that was offered. The user decides about the one that was fetched.
+    if (task.core) adopt(task.core);
     if (task.state === 'ok') {
       await poll_full();
-      offer(`<p><b>已换成 ${S.lost ? name : `${S.core.id} ${S.core.edition}`}${!S.lost && S.enabled && S.phase === 'gaveup' ? '，但核心没有启动，原因见页面顶部' : ''}。</b></p>`);
+      offer(`<p><b>已换成 ${S.lost ? offered.name : `${S.core.id} ${S.core.edition}`}${!S.lost && S.enabled && S.phase === 'gaveup' ? '，但核心没有启动，原因见页面顶部' : ''}。</b></p>`);
     }
-    // The list offers another core by now, and an older one than the one in use: the user decides anew.
+    // The list offers another core by now, and an older one than the one in use, or the core in use is another one by now:
+    // the user decides anew.
     else if (task.error === 'changed') again = true;
-    else if (task.error === 'rejected') offer(`<p><b>新核心不接受现在的配置</b>${words}更换后代理会停下，改好配置才能恢复。</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore(true);
+    else if (task.error === 'rejected') offer(`<p><b>新核心${offered.core === core ? '' : ` ${offered.name} `}不接受现在的配置</b>${words}更换后代理会停下，改好配置才能恢复。</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore(true);
     else if (task.error === 'start_failed') offer(`<p><b>新核心启动失败，已换回原来的核心</b>${words}</p>`);
     else if (task.error === 'lost') offer(`<p><b>没能换好核心。</b>${refused(task)}</p>`);
     else offer(`<p><b>没有更换核心。</b>${refused(task)}</p>`);
   } catch (error) { offer(`<p><b>没有更换核心。</b>${said(error)}。</p>`); }
-  choices.forEach(x => { x.disabled = false; }); rows(); head();
+  replacing = false; choices.forEach(x => { x.disabled = false; }); rows(); head();
   if (again) await lookForCore();
 }
-// The progress of a replacement, with every poll.
+// The core that the router fetches instead of the one that was offered.
+const adopt = id => { if (id !== offered.core) offered = { ...offered, core: id, name: `${id} ${offered.edition}` }; };
+// The progress of this page's own replacement, with every poll.
 function step() {
-  const t = S.task; if (t.kind !== 'core_update' || !offered) return;
+  const t = S.task; if (t.kind !== 'core_update' || !offered || !replacing) return;
+  if (t.core) adopt(t.core);
   if (t.stage === 'download') offer(`<p><b>正在下载 ${offered.name}</b>，${mib(t.done || 0)} / ${mib(t.size)} MiB<progress max="${t.size}" value="${t.done || 0}"></progress></p>`);
   if (t.stage === 'check') offer('<p>正在核对和检查新核心…</p>');
   if (t.stage === 'switch') offer(`<p>正在换成 ${offered.name}…</p>`);

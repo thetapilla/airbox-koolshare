@@ -63,7 +63,24 @@ def nvram(args):
             print(values.get(args[1], ""))
 
 
+def job_lock_held():
+    """Whether somebody holds the plugin's lock for the page's actions."""
+    try:
+        with open(os.path.join(os.environ.get("AIRBOX_RUN", "/nonexistent"), "job.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    return False
+
+
 def dbus(args):
+    if args[0] == "list" and os.path.exists(f"{DIR}/note-job-lock"):
+        with open(f"{DIR}/job-lock-at-list", "a") as out:
+            out.write(f"{args[1]} {job_lock_held()}\n")
     if args[0] == "list" and os.path.exists(f"{DIR}/dbus-slow"):
         # The real one sends the settings one by one, and skips one when another goes away meanwhile.
         for place in range(1 << 20):
@@ -87,6 +104,9 @@ def dbus(args):
 
 def cru(args):
     with State("cru") as jobs:
+        # A firmware whose task list cannot be written says nothing about it.
+        if args[0] == "a" and os.path.exists(os.path.join(DIR, "cru.broken")):
+            return 0
         if args[0] == "a":
             jobs[args[1]] = args[2]
         elif args[0] == "d":
@@ -208,6 +228,10 @@ def ip(args):
             if action == "add":
                 rules.append([priority, text])
                 return 0
+            # A rule that nothing takes away, until the router restarts
+            if net.get("rules_stay"):
+                print("RTNETLINK answers: Operation not permitted", file=sys.stderr)
+                return 2
             found = [rule for rule in rules if rule[0] == priority and text in ("", rule[1])]
             if not found:
                 print("RTNETLINK answers: No such file or directory", file=sys.stderr)

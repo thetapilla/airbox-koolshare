@@ -13,6 +13,9 @@ change one run each:
     hang: true                it installs its rules and never gets any further
     hup, term: false          it ignores the signal
     only: [TABLE, ...]        its auto_redirect installs jumps in these tables only
+    occupy: [PATH, ...]       these paths become folders, so that no file can be written there: as on a full storage
+    linger: true              a process of its own keeps its output open after it has ended, as a core that hangs
+                              in the kernel would
 A config without a tun installs no rules, and one with auto_route alone only policy rules. At the log level "info" the first words come only after the rule sets,
 which may take their time. Without a level there are more words, and with a higher one, or when the log is off or
 goes to a file, there are none.
@@ -97,8 +100,12 @@ def run(path, rejects, fails):
         if level in ("trace", "debug", "info"):
             print(f"INFO[0000] {text}", flush=True)
 
+    for path in plan.get("occupy", []):
+        os.makedirs(path, exist_ok=True)
     if "fail" in plan:
         fatal(plan["fail"])
+    if plan.get("linger"):
+        subprocess.Popen(["sleep", "600"])
     numbers = {"redirect": str(100000 + os.getpid())}
     received, loads = [], list(plan.get("slow", []))
 

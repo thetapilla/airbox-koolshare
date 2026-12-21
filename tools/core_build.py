@@ -62,8 +62,9 @@ def tag_changes(upstream):
 
 
 def report(changes, github=os.environ.get("GITHUB_ACTIONS") == "true"):
+    """Warnings go to standard error: --resolve prints a plan on standard output."""
     for change in changes:
-        print(("::warning title=Core build tags::" if github else "Warning: ") + change, flush=True)
+        print(("::warning title=Core build tags::" if github else "Warning: ") + change, file=sys.stderr, flush=True)
 
 
 def check_size(path, edition):

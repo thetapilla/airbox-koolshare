@@ -9,6 +9,7 @@ series than 1.15 are not offered. In a GitHub workflow the plan also sets the
 outputs "build", "publish" and "cores".
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -41,7 +42,8 @@ def picks(found):
 
 
 def plan(found, github, public=core_index.PUBLIC_KEY):
-    """What the channels should offer, the versions without a release, and whether there is anything to publish."""
+    """What the channels should offer, the versions without a release, whether there is anything to publish, and the hash of the
+    list of cores that the plan was made from."""
     chosen = picks(found)
     channels = {name: version and core_id(version) for name, version in chosen.items()}
     wanted = sorted({version for version in chosen.values() if version}, key=key)
@@ -51,7 +53,8 @@ def plan(found, github, public=core_index.PUBLIC_KEY):
         return release is not None and not release["isDraft"]
     build = [version for version in wanted if not released(version)]
     feed = github.fetch("core-feed/index.txt", missing=True)
-    return {"channels": channels, "build": build, "publish": bool(build) or feed is None or core_index.read(feed.decode(), public)[0] != channels}
+    return {"channels": channels, "build": build, "publish": bool(build) or feed is None or core_index.read(feed.decode(), public)[0] != channels,
+            "feed": feed and hashlib.sha256(feed).hexdigest()}
 
 
 def main():

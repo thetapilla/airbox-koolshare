@@ -125,6 +125,20 @@ class StoreTests(Router):
         # Nothing but the config and the selection is left in the folder.
         self.assertEqual(sorted(path.name for path in self.conf.iterdir()), [".active", "a.json"])
 
+    def test_the_config_in_use_that_keeps_its_old_name(self):
+        # The storage does not take the old name away: the rename is undone and said to have failed.
+        self.put("a.json")
+        self.sh("ab_active_set a.json")
+        failing = 'rm() { case $2 in */a.json) return 1;; esac; /opt/busybox/rm "$@"; }; '
+        self.assertEqual(self.refused(failing + "ab_rename a.json b.json"), "no_space")
+        self.assertEqual((self.names(), self.active()), (["a.json"], "a.json"))
+
+    def test_a_copy_of_a_file_that_is_too_large(self):
+        # One that was copied by hand
+        self.put("big.json", " " * ((1 << 20) + 1))
+        self.assertEqual(self.refused("ab_copy big.json"), "too_big")
+        self.assertEqual(self.names(), ["big.json"])
+
     def test_limits(self):
         self.source.write_bytes(b" " * (1 << 20))
         self.sh('ab_add a.json "$1"', str(self.source))

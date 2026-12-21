@@ -18,7 +18,7 @@ ab_fail() { ab_reply "{\"ok\":false,\"error\":\"$1\"}"; exit 0; }
 # backslash before every quote and backslash. The log gets what the rest
 # leaves, from its newest line backwards.
 ab_poll() {
-    local generation at=${1#*:} reset=false full=${2:-0} item value enabled=false channel= dpi=false memory=0
+    local generation at=${1#*:} reset=false full=${2:-0} item value enabled=false channel= dpi=false memory=0 left=false
     read -r generation <"$RUN/log.gen"
     case $at in ''|0|*[!0-9]*|????????*) reset=true;; esac
     [ "${1%%:*}" = "$generation" ] || reset=true
@@ -28,6 +28,8 @@ ab_poll() {
     done
     ab_phase
     ab_uptime
+    # Rules of the core that could not be taken away
+    case $AB_PHASE in stopped|gaveup) [ ! -f "$RUN/net" ] || left=true;; esac
     if [ "$AB_PHASE" = running ] && ab_core; then
         while read -r item value _; do [ "$item" != VmRSS: ] || { memory=$value; break; }; done <"/proc/$AB_PID/status"
     fi
@@ -44,26 +46,32 @@ ab_poll() {
         echo
         tail -c "+$((at + 1))" "$RUN/log" 2>/dev/null
     } | awk -v full="$full" -v enabled="$enabled" -v since="$((AB_UPTIME - AB_SINCE))" -v memory="$memory" -v channel="$AB_CHANNEL" \
-            -v dpi="$dpi" -v size="$AB_SIZE" -v generation="$generation" -v at="$at" -v reset="$reset" '
+            -v dpi="$dpi" -v size="$AB_SIZE" -v generation="$generation" -v at="$at" -v reset="$reset" -v left="$left" '
         function quote(text) {
             gsub(/["\\]/, "\\\\&", text); gsub(/\t/, "\\t", text); gsub(/[[:cntrl:]]/, " ", text)
             return "\"" text "\""
         }
         # The bytes that JSON text takes in the answer.
         function cost(text) { return length(text) + gsub(/["\\]/, "&", text) }
-        !logging && $0 == "" { logging = 1; next }
         # The list has a share of its own: as much as 32 names of 64 characters take. Files copied by hand may have longer names, and
-        # there may be more of them.
+        # there may be more of them. The one in use is always there, in its place.
+        function list(   number, listed, text) {
+            listed = used ? cost(item[used]) + 1 : 0
+            for (number = 1; number <= items; number++)
+                if (number == used || (listed += cost(item[number]) + 1) <= 10500) text = (text == "" ? "" : text ",") item[number]
+            return text
+        }
+        !logging && $0 == "" { logging = 1; configs = list(); next }
         !logging {
-            end = index($0, "\t"); rest = substr($0, end + 1); next_end = index(rest, "\t")
-            entry = "{\"size\":" substr($0, 1, end - 1) ",\"time\":" substr(rest, 1, next_end - 1) ",\"name\":" quote(substr(rest, next_end + 1)) "}"
-            if ((listed += cost(entry) + 1) <= 10500) configs = (configs == "" ? "" : configs ",") entry
+            end = index($0, "\t"); rest = substr($0, end + 1); next_end = index(rest, "\t"); name = substr(rest, next_end + 1)
+            item[++items] = "{\"size\":" substr($0, 1, end - 1) ",\"time\":" substr(rest, 1, next_end - 1) ",\"name\":" quote(name) "}"
+            if (name == ENVIRON["AB_ACTIVE"]) used = items
             next
         }
         { line[++lines] = $0; at += length($0) + 1 }
         END {
             head = "{\"ok\":true,\"phase\":" quote(ENVIRON["AB_PHASE"]) ",\"for\":" since ",\"reason\":" quote(ENVIRON["AB_REASON"]) ",\"text\":" quote(ENVIRON["AB_TEXT"]) \
-                ",\"enabled\":" enabled ",\"memory\":" memory ",\"task\":" ENVIRON["AB_ITEM"]
+                ",\"enabled\":" enabled ",\"left\":" left ",\"memory\":" memory ",\"task\":" ENVIRON["AB_ITEM"]
             if (full == 1) head = head ",\"active\":" quote(ENVIRON["AB_ACTIVE"]) ",\"configs\":[" configs "],\"core\":{\"id\":" quote(ENVIRON["AB_ID"]) \
                 ",\"edition\":" quote(ENVIRON["AB_EDITION"]) ",\"arch\":" quote(ENVIRON["AB_ARCH"]) ",\"size\":" size "},\"channel\":" quote(channel) ",\"dpi\":" dpi
             left = 24000 - cost(head)
@@ -117,14 +125,15 @@ ab_begin() {
 }
 
 # Ends the action with STATE. WORDS are the core's, which often name a place in
-# the config at their end. So may its name, which is left out: only numbers
-# from the end are taken for one. EXTRA is JSON.
+# the config at their end. So may its name, which is left out when the action
+# has one: only "row N, column M" from the end counts, both numbers from the same
+# place and without a leading zero. EXTRA is JSON.
 ab_end_with() {
     local words=${2#*"$AB_ABOUT"} row column extra=${3:-}
     case $words in *"row "[1-9]*", column "[1-9]*)
-        row=${words##*row } column=${words##*, column }
-        row=${row%%,*} column=${column%%[!0-9]*}
-        case $row in *[!0-9]*) ;; *) [ -z "$column" ] || extra="${extra:+$extra,}\"row\":$row,\"column\":$column";; esac;;
+        column=${words##*, column } row=${words%, column *}
+        row=${row##*row } column=${column%%[!0-9]*}
+        case $row,$column in [1-9]*,[1-9]*) case $row in *[!0-9]*) ;; *) extra="${extra:+$extra,}\"row\":$row,\"column\":$column";; esac;; esac;;
     esac
     ab_task "$AB_KIND" "$1" "$2" "$AB_ABOUT" "$extra"
     # The number of this process goes to another one some day.
@@ -165,12 +174,26 @@ ab_on() {
 ab_off() {
     dbus set airbox_enable=0
     ab_stop
-    ab_log info "已停止，规则已撤掉"
+    ab_stopped
 }
 
+# Another page may have switched it off meanwhile: then it stays off.
 ab_restart_by_hand() {
+    ab_wanted || { echo off; return 3; }
     ab_log info "重启"
     ab_restart
+}
+
+# Sets the channel, but not while an installation or a removal holds the lock
+# for the page's actions: it copies or clears the settings, and would bring
+# back the old value or leave one.
+ab_channel_set() {
+    local tries=0
+    until (flock -n 8 && dbus set "airbox_channel=$1") 8>"$RUN/job.lock"; do
+        [ "$tries" -lt 10 ] || return 1
+        tries=$((tries + 1))
+        usleep 100000
+    done
 }
 
 # Saves AB_FILE as NAME. Only the config in use has to pass the check first.
@@ -199,11 +222,14 @@ ab_core_check() {
     fi
 }
 
+# The answer names the core that was fetched: the list may offer another one by
+# now than the user was shown, and the user decides about that one.
 ab_core_update() {
     local error more
+    AB_OFFER=
     if ab_run ab_update "$@"; then ab_end_with ok ""; return; fi
     error=${AB_WORDS%%[!a-z_]*} more=${AB_WORDS#"$error"}
-    ab_end_with failed "${more#?}" "\"error\":\"$error\""
+    ab_end_with failed "${more#?}" "\"error\":\"$error\"${AB_OFFER:+,\"core\":\"$AB_OFFER\"}"
 }
 
 ab_offer_args() {
@@ -257,7 +283,7 @@ case $action in
         ab_reply "{\"ok\":true,\"file\":\"$out\"}";;
     channel)
         ab_offer_args "${1:-}" lite
-        dbus set "airbox_channel=$1"
+        ab_channel_set "$1" || ab_fail busy
         ab_reply '{"ok":true}';;
 
     on) ab_begin on; ab_do ab_on;;
@@ -286,11 +312,13 @@ case $action in
         ab_begin core_check
         ab_core_check "$1" "$2";;
     core_update)
-        # The channel, the edition, the core that the user was shown and maybe "force"
+        # The channel, the edition, the core that the user was shown, the installed one that the page knew of then or
+        # "-", and maybe "force"
         ab_offer_args "$@"
         case ${3:-} in ''|*[!0-9a-z.-]*) ab_fail bad_request;; esac
-        case ${4:-} in ''|force) ;; *) ab_fail bad_request;; esac
+        case ${4:-} in ''|*[!0-9a-z.-]*) ab_fail bad_request;; esac
+        case ${5:-} in ''|force) ;; *) ab_fail bad_request;; esac
         ab_begin core_update
-        ab_core_update "$1" "$2" "$3" "${4:-}";;
+        ab_core_update "$1" "$2" "$3" "${5:-}" "$4";;
     *) ab_fail bad_request;;
 esac
