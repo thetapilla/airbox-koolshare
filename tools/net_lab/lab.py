@@ -477,7 +477,8 @@ def ipv6():
     start()
     works("with IPv6")
     count, through = asked(), tunnelled()
-    expect("a direct site over IPv6 stays in the kernel", (tcp(DIRECT6, port=8000), flow(DIRECT6, 5, port=8000), asked() - count, tunnelled() - through), ("direct", (5, "direct"), 2, 0))
+    # Ten packets and more if they took the tun. The kernel sends a few of its own through an interface with IPv6.
+    expect("a direct site over IPv6 stays in the kernel", (tcp(DIRECT6, port=8000), flow(DIRECT6, 5, port=8000), asked() - count, tunnelled() - through < 5), ("direct", (5, "direct"), 2, True))
     expect("a refused one is not reached", (tcp(REFUSED6, port=8000), flow(REFUSED6, port=8000)), ("nothing", (0, "nothing")))
     expect("a connection from outside gets the device's answers", ways()[-1], outside)
     service("stop")
