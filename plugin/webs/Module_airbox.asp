@@ -10,13 +10,13 @@
 <link rel="stylesheet" type="text/css" href="/index_style.css">
 <link rel="stylesheet" type="text/css" href="/form_style.css">
 <link rel="stylesheet" type="text/css" href="/res/softcenter.css">
-<link rel="stylesheet" type="text/css" href="/res/airbox.css?v=dev">
+<link rel="stylesheet" type="text/css" href="/res/airbox.css">
 <script type="text/javascript" src="/js/jquery.js"></script>
 <script type="text/javascript" src="/state.js"></script>
 <script type="text/javascript" src="/general.js"></script>
 <script type="text/javascript" src="/popup.js"></script>
 <script type="text/javascript" src="/res/softcenter.js"></script>
-<script type="text/javascript" src="/res/airbox.js?v=dev"></script>
+<script type="text/javascript" src="/res/airbox.js"></script>
 <script type="text/javascript">
 function menu_hook() {
     tabtitle[tabtitle.length - 1] = new Array('', 'Airbox');

@@ -282,7 +282,8 @@ def scenario(model):
         expect(f"removed: {what} as before", [f"-{line}" for line in old if line not in new] + [f"+{line}" for line in new if line not in old], [])
 
 
-# The pages, as the firmware's other web server gives them to a browser
+# The pages, as the firmware's other web server gives them to a browser. Files
+# whose tags it fills in come with or without a query, all others only without.
 
 TYPES = {".asp": "text/html; charset=utf-8", ".xml": "text/xml; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".gif": "image/gif", ".svg": "image/svg+xml"}
 # What that server puts in the place of its tags, as far as the frame around a plugin's page needs it
@@ -324,6 +325,8 @@ class Pages(http.server.BaseHTTPRequestHandler):
             elif path == "/lab/skin":
                 (FW / "lab/nvram/sc_skin").write_text(query + "\n")
                 answer, kind = b"", "text/plain"
+            elif query and not path.endswith((".asp", ".js", ".xml", ".htm", ".html", ".json")):
+                raise StopIteration
             else:
                 file = next(found for found in (FW / "jffs/.koolshare" / path[1:], FW / "jffs/.koolshare/webs" / path[1:], FW / "www" / path[1:]) if found.is_file())
                 answer, kind = file.read_bytes(), TYPES.get(file.suffix, "application/octet-stream")
@@ -332,7 +335,7 @@ class Pages(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
         except StopIteration:
             self.send_response(404)
-            answer, kind = b"", "text/plain"
+            answer, kind = b"<HTML>404 Not Found</HTML>", "text/html"
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(answer)))
         self.end_headers()

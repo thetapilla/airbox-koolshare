@@ -61,7 +61,7 @@ class PackageTests(unittest.TestCase):
                     program = name in ("install.sh", "uninstall.sh") or name.startswith(("scripts/", "init.d/")) or name.endswith("/sing-box")
                     self.assertEqual(member.mode, 0o755 if program else 0o644, name)
                 # Only what belongs to the plugin, and nothing secret
-                allowed = r"(\.valid|LICENSE|NOTICE|version|manifest|release\.pem|(un)?install\.sh|scripts/airbox_\w+(\.sh)?|init\.d/[SN]98airbox\.sh|webs/Module_airbox\.asp|res/(airbox\.(js|css)|icon-airbox\.png)|core/arm(64)?/(sing-box|info))"
+                allowed = r"(\.valid|LICENSE|NOTICE|version|manifest|release\.pem|(un)?install\.sh|scripts/airbox_\w+(\.sh)?|init\.d/[SN]98airbox\.sh|webs/Module_airbox\.asp|res/(airbox\.[0-9a-f]{12}\.(js|css)|icon-airbox\.png)|core/arm(64)?/(sing-box|info))"
                 self.assertEqual([name for name in files if not re.fullmatch(allowed, name)], [])
                 self.assertEqual([name for name, data in text.items() if b"PRIVATE KEY" in data], [])
 
@@ -74,15 +74,18 @@ class PackageTests(unittest.TestCase):
                 words = re.split(r"[\s,;|]+", tar.extractfile("airbox/.valid").read().decode())
                 self.assertEqual({"hnd" if word in ("hnd_v7", "hnd_v8") else word for word in words if word}, tags)
 
-    def test_browsers_fetch_the_scripts_of_this_package(self):
-        # The version stays the same while a package is replaced, so the address names the content.
+    def test_the_page_loads_the_files_of_this_package(self):
+        # The firmware's web server finds a style sheet only without a query, and lets browsers keep it for an hour.
+        # The version stays the same while a package is replaced, so the names of the files say what is in them.
         out = self.build("a")
-        with tarfile.open(out / "airbox_0.1.0_hnd.tar.gz") as tar:
-            page = tar.extractfile("airbox/webs/Module_airbox.asp").read().decode()
-            for name in ("airbox.js", "airbox.css"):
-                digest = hashlib.sha256(tar.extractfile(f"airbox/res/{name}").read()).hexdigest()[:12]
-                self.assertIn(f"/res/{name}?v={digest}\"", page)
-        self.assertNotIn("v=dev", page)
+        for platform in package.PLATFORMS:
+            with self.subTest(platform), tarfile.open(out / f"airbox_0.1.0_{platform}.tar.gz") as tar:
+                page = tar.extractfile("airbox/webs/Module_airbox.asp").read().decode()
+                own = re.findall(r'(?:href|src)="(/res/airbox[^"]*)"', page)
+                self.assertEqual(sorted(re.sub(r"[0-9a-f]{12}", "HASH", address) for address in own), ["/res/airbox.HASH.css", "/res/airbox.HASH.js"])
+                for address in own:
+                    data = tar.extractfile(f"airbox{address}").read()
+                    self.assertIn(f".{hashlib.sha256(data).hexdigest()[:12]}.", address)
 
     def test_scripts_are_valid(self):
         for path in sorted((ROOT / "plugin").rglob("*")):

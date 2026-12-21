@@ -155,6 +155,8 @@ export class Router {
       this.uploads.set(name, text.slice(start, text.lastIndexOf('\r\n--'))); return send('{"status":"ok"}');
     }
     if (path.startsWith('/_temp/')) { const lent = this.lent.get(path.slice(7)) ?? ''; await sleep(this.reads.shift() || 0); return send(lent); }
+    // The firmware's web server drops the query of a script or a page. It looks for everything else under the whole address.
+    if (request.url.includes('?') && !/\.(js|asp)$/.test(path)) { response.statusCode = 404; return send('<HTML>404 Not Found</HTML>', 'text/html'); }
     if (path === '/Module_airbox.asp') return send(readFileSync(new URL('webs/Module_airbox.asp', PLUGIN), 'utf8').replace('<% nvram_get("sc_skin"); %>', this.skin), 'text/html; charset=utf-8');
     if (/^\/res\/(airbox\.(js|css)|icon-airbox\.png)$/.test(path)) return send(readFileSync(new URL('.' + path, PLUGIN)), path.endsWith('js') ? 'text/javascript' : path.endsWith('css') ? 'text/css' : 'image/png');
     if (path === '/state.js') return send('var tabtitle = [[]], tablink = [[]]; function show_menu(hook) { tabtitle.push([]); tablink.push([]); hook();' + (this.broken === 'menu' ? ' throw new Error("the menu is broken");' : '') + ' }', 'text/javascript');

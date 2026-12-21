@@ -44,14 +44,18 @@ def stage(target, platform, cores):
         (target / "core" / arch).mkdir(parents=True)
         shutil.copyfile(file, target / "core" / arch / "sing-box")
         (target / "core" / arch / "info").write_text(info + "\n")
-    # A package may be replaced without a new version. The address of a script
-    # names its content, so that no browser shows an old one.
+    # A package may be replaced without a new version, and browsers keep a style
+    # sheet for an hour. So the name of each file says what is in it. A query
+    # would not do: the firmware's web server finds a style sheet only without one.
     page = target / "webs/Module_airbox.asp"
     text = page.read_text()
     for name in ("airbox.js", "airbox.css"):
-        if text.count(f"/res/{name}?v=dev") != 1:
-            raise SystemExit(f"the page has to load {name}?v=dev once")
-        text = text.replace(f"/res/{name}?v=dev", f"/res/{name}?v={sha256(target / 'res' / name)[:12]}")
+        if text.count(f'"/res/{name}"') != 1:
+            raise SystemExit(f"the page has to load {name} once")
+        file = target / "res" / name
+        named = f"{file.stem}.{sha256(file)[:12]}{file.suffix}"
+        text = text.replace(f'"/res/{name}"', f'"/res/{named}"')
+        file.rename(file.with_name(named))
     page.write_text(text)
     files = sorted(path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file())
     for name in files:

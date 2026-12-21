@@ -48,6 +48,7 @@ const three = { 'home.json': EXAMPLE, 'travel.json': EXAMPLE.replaceAll('example
 const tests = {
   async 'the page shows what runs'() {
     await open(three); router.say('INFO network: up'); router.say('检查 home.json：通过', 'i'); router.say('WARN old option'); router.say('FATAL no');
+    same('every file of the page loads', await js(`performance.getEntriesByType('resource').filter(e => e.responseStatus >= 400).map(e => e.name)`), []);
     same('state', await state(), '运行中|已运行 3 小时 12 分钟，占用内存 41 MiB');
     same('configs', [await names(), await using()], ['home.json,travel.json,draft.json', 'home.json']);
     ok('size and date', /^1\.6 KB，(今天|昨天) \d\d:\d\d 修改$/.test(await text(inRow('home.json', '.ab-sub'))), await text(inRow('home.json', '.ab-sub')));

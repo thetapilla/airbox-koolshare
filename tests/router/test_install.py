@@ -2,6 +2,7 @@
 import fcntl
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -80,6 +81,14 @@ class InstallTests(CoreSource):
     def mode(self, name):
         return (self.root / name).stat().st_mode & 0o777
 
+    def own_files(self):
+        """The script and the style sheet that the installed page asks the firmware's web server for: files that are there, without a query."""
+        page = (self.root / "webs/Module_airbox.asp").read_text()
+        own = re.findall(r'(?:href|src)="/(res/airbox[^"]*)"', page)
+        self.assertEqual([name for name in own if not (self.root / name).is_file()], [])
+        self.assertEqual(sorted(Path(name).suffix for name in own), [".css", ".js"])
+        return own
+
     def core_info(self):
         return " ".join((self.root / "airbox/core/info").read_text().split()[1:4])
 
@@ -97,7 +106,7 @@ class InstallTests(CoreSource):
         self.assertEqual({key: value for key, value in dbus.items() if "airbox" not in key}, self.bare["dbus"])
         for name in ("scripts/airbox_api", "scripts/airbox_service", "init.d/S98airbox.sh", "init.d/N98airbox.sh", "scripts/uninstall_airbox.sh", "airbox/core/sing-box"):
             self.assertEqual(self.mode(name), 0o755, name)
-        for name in ("webs/Module_airbox.asp", "res/airbox.js", "res/airbox.css", "res/icon-airbox.png", "airbox/release.pem", "airbox/LICENSE", "airbox/NOTICE"):
+        for name in ("webs/Module_airbox.asp", *self.own_files(), "res/icon-airbox.png", "airbox/release.pem", "airbox/LICENSE", "airbox/NOTICE"):
             self.assertEqual(self.mode(name), 0o644, name)
         # Nothing runs, and nothing of the installation stays.
         self.assertEqual((self.processes(), self.load("net")["iptables"]), ([], self.bare["net"]["iptables"]))
@@ -191,14 +200,17 @@ class InstallTests(CoreSource):
                 self.service("start")
                 self.reach("running")
                 kept = {path: path.read_bytes() for folder in ("airbox/core", "configs/airbox") for path in (self.root / folder).iterdir()}
-                # A file of the old version that the new one no longer has.
+                # Files of the old version that the new one no longer has. The names of its script and style sheet change with their content.
                 (self.root / "scripts/airbox_retired.sh").write_text("#!/bin/sh\n")
+                for name in ("airbox.0123456789ab.js", "airbox.0123456789ab.css", "airbox.css"):
+                    (self.root / "res" / name).write_text("old\n")
                 self.install()
                 self.assertEqual({path: path.read_bytes() for path in kept}, kept)
                 self.assertEqual(self.phase(), "running")
                 dbus = self.load("dbus")
                 self.assertEqual((dbus["airbox_enable"], dbus["airbox_channel"], dbus["softcenter_module_airbox_version"]), ("1", "alpha", "0.1.0"))
                 self.assertFalse((self.root / "scripts/airbox_retired.sh").exists())
+                self.assertEqual(sorted(f"res/{path.name}" for path in (self.root / "res").glob("airbox.*")), sorted(self.own_files()))
                 self.uninstall()
                 self.store("dbus", self.bare["dbus"])
 
