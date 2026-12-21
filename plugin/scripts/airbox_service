@@ -7,12 +7,11 @@ done
 ab_init || exit 1
 case ${1:-} in
     start)
-        # The WAN has connected. A core that runs or is about to needs nothing.
-        ab_lock_wait 10 && ab_enabled || exit 0
-        ab_phase
-        case $AB_PHASE in running|starting|waiting) ! ab_guard || exit 0;; esac
-        ab_stop
-        ab_start boot;;
+        # The WAN has connected. The firmware waits for the end of this, so a
+        # longer operation is waited for in the background.
+        ab_lock_wait 10 || { "$KSROOT/scripts/airbox_service" start_later </dev/null >/dev/null 2>&1 & exit 0; }
+        ab_wan_event;;
+    start_later) ab_lock_wait 900 && ab_wan_event;;
     stop)
         ab_lock_wait 60 || exit 1
         # Half a stop would be made up for by the minute task, as part of a restart.
