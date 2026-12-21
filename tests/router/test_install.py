@@ -100,7 +100,7 @@ class InstallTests(CoreSource):
         self.assertIn("Airbox 0.1.0", out)
         dbus = self.load("dbus")
         self.assertEqual({key.removeprefix("softcenter_module_airbox_"): value for key, value in dbus.items() if key.startswith("softcenter_module_airbox_")},
-                         {"install": "1", "version": "0.1.0", "name": "airbox", "title": "Airbox", "author": "thetapilla",
+                         {"install": "1", "version": "0.1.0", "name": "airbox", "title": "Airbox", "author": "ThetaPilla",
                           "description": "一份 sing-box 配置决定分流，直连流量留在内核", "link": "https://github.com/thetapilla/airbox-koolshare"})
         self.assertEqual(dbus["airbox_enable"], "0")
         self.assertEqual({key: value for key, value in dbus.items() if "airbox" not in key}, self.bare["dbus"])

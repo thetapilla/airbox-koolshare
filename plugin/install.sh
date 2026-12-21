@@ -161,7 +161,7 @@ register() {
     enable=$(dbus get airbox_enable) || fail "读不到插件的设置"
     [ -n "$enable" ] || dbus set airbox_enable=0 || fail "保存不了设置"
     for item in name=airbox title=Airbox "version=$version" "description=一份 sing-box 配置决定分流，直连流量留在内核" \
-            author=thetapilla link=https://github.com/thetapilla/airbox-koolshare install=1; do
+            author=ThetaPilla link=https://github.com/thetapilla/airbox-koolshare install=1; do
         dbus set "$KEYS$item" || fail "软件中心登记不了插件"
     done
 }
