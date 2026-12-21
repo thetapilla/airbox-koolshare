@@ -159,6 +159,16 @@ class InstallTests(CoreSource):
             result = self.run_sh('exec "$1"', str(folder / "install.sh"))
             self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
 
+    def test_registration_and_message_use_the_installed_version(self):
+        (self.bin / "mv").write_text('#!/opt/busybox/ash\n/opt/busybox/mv "$@" || exit 1\n'
+                                      'case $2 in */.airbox-install/new/airbox/version) echo 9.9.9 >"$AIRBOX_FAKES/airbox/version";; esac\n')
+        (self.bin / "mv").chmod(0o755)
+        for _ in range(2):
+            out = self.install()
+            self.assertEqual((self.dir / "airbox/version").read_text(), "9.9.9\n")
+            self.assertEqual(self.load("dbus")["softcenter_module_airbox_version"], package.VERSION)
+            self.assertIn(f"Airbox {package.VERSION} 已安装", out)
+
     # An upgrade
 
     def test_settings_are_copied_while_the_pages_wait(self):
@@ -275,6 +285,19 @@ class InstallTests(CoreSource):
         self.assertIn("登记不了", self.install(code=1))
         self.assertEqual(self.load("dbus"), self.bare["dbus"])
 
+    def test_undo_keeps_the_backup_when_settings_cannot_be_listed(self):
+        real = self.dir / "real" / "dbus"
+        real.parent.mkdir()
+        (self.bin / "dbus").rename(real)
+        (self.bin / "dbus").write_text(f'#!/opt/busybox/ash\ncase "$*" in\n    "set softcenter_module_airbox_install=1") : >{self.dir}/armed; exit 1;;\n'
+                                        f'    "list "*) [ ! -f {self.dir}/armed ] || exit 1;;\nesac\nexec {real} "$@"\n')
+        (self.bin / "dbus").chmod(0o755)
+        out = self.install(code=1)
+        self.assertIn("软件中心登记不了插件", out)
+        self.assertIn("没能全部恢复", out)
+        self.assertNotIn("已恢复成安装前的样子", out)
+        self.assertTrue((self.root / ".airbox-install/dbus").is_file())
+
     def test_undo_keeps_what_was_not_touched_yet(self):
         # A file that only the old version has is the last one to go.
         self.install()
@@ -308,6 +331,25 @@ class InstallTests(CoreSource):
     def test_failed_upgrade_is_undone_dbus(self):
         self.undone("dbus", upgrade=True)
 
+    def test_restore_is_incomplete_when_the_old_version_cannot_be_registered(self):
+        self.install()
+        self.failing("dbus")
+        (self.dir / "fail").write_text(f"softcenter_module_airbox_version={package.VERSION}\n")
+        out = self.install(code=2)
+        self.assertIn("软件中心登记不了插件", out)
+        self.assertNotIn("softcenter_module_airbox_version", self.load("dbus"))
+        self.assertNotIn("已恢复成安装前的样子。", out)
+        self.assertIn("文件和设置已恢复，但软件中心没能重新登记插件，请再装一次。", out)
+
+    def test_restore_is_incomplete_when_the_old_core_cannot_restart(self):
+        self.install_and_start()
+        self.store("core", {"plans": [{"fail": "create service: new"}, {"fail": "create service: old"}]})
+        out = self.install(code=2)
+        self.assertIn("create service: new", out)
+        self.assertEqual(self.reason(), ("config", "create service: old"))
+        self.assertNotIn("已恢复成安装前的样子。", out)
+        self.assertIn("已恢复成安装前的样子，但核心没能重新启动，原因见插件页面。", out)
+
     def test_upgrade_that_cannot_start_is_undone(self):
         self.install()
         self.config("home.json")
@@ -332,6 +374,18 @@ class InstallTests(CoreSource):
         before = self.state()
         self.assertIn("存储空间不够", self.install(code=1))
         self.assertEqual(self.state(), before)
+
+    def test_space_is_checked_after_discarding_leftover_copies(self):
+        stage = self.root / ".airbox-install"
+        leftover = stage / "new/airbox/core/sing-box"
+        leftover.parent.mkdir(parents=True)
+        leftover.write_bytes(b"x" * (4 << 20))
+        (stage / "old").mkdir()
+        (self.bin / "df").write_text(f'#!/opt/busybox/ash\nfree=1104\n[ -d "{stage}/old" ] && [ ! -d "{stage}/new" ] && free=5200\n'
+                                      'echo "/dev/mtdblock9 47104 46000 $free 98% /jffs"\n')
+        (self.bin / "df").chmod(0o755)
+        self.install()
+        self.assertFalse(leftover.exists())
 
     def test_another_installation_keeps_its_files(self):
         # The software center lets two of them run at the same time.
@@ -419,6 +473,24 @@ class InstallTests(CoreSource):
         (self.bin / "cp").chmod(0o755)
         before = self.state()
         self.assertIn("写不进", self.install(code=1))
+        self.assertEqual(self.state(), before)
+
+    def test_an_unwritable_list_of_retired_files_stops_the_upgrade(self):
+        self.install()
+        (self.root / "scripts/airbox_old").write_text("old")
+        (self.bin / "grep").write_text('#!/opt/busybox/ash\n[ "$2" != scripts/airbox_old ] || chmod 444 "$AIRBOX_ROOT/.airbox-install/retired"\n'
+                                        'exec /opt/busybox/grep "$@"\n')
+        (self.bin / "grep").chmod(0o755)
+        before = self.state()
+        self.assertIn("写不进", self.install(code=2))
+        self.assertEqual(self.state(), before)
+
+    def test_a_checked_script_that_disappears_stops_the_upgrade(self):
+        self.install()
+        (self.bin / "du").write_text('#!/opt/busybox/ash\nrm -f "$AIRBOX_FAKES/airbox/scripts/airbox_api"\nexec /opt/busybox/du "$@"\n')
+        (self.bin / "du").chmod(0o755)
+        before = self.state()
+        self.assertIn("安装包在安装途中被改动了，请重新安装", self.install(code=2))
         self.assertEqual(self.state(), before)
 
     def test_a_package_that_changes_while_it_is_installed(self):

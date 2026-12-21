@@ -85,7 +85,10 @@ check_space() {
 add() {
     local mode=$1 to=$2 path sum lines=
     shift 2
-    mkdir -p "$STAGE/new/$to" && cp "$@" "$STAGE/new/$to/" && chmod "$mode" "$STAGE/new/$to"/* || fail "写不进 $KSROOT"
+    mkdir -p "$STAGE/new/$to" && cp "$@" "$STAGE/new/$to/" 2>/dev/null && chmod "$mode" "$STAGE/new/$to"/* || {
+        for path in "$@"; do [ -f "$path" ] || fail "安装包在安装途中被改动了，请重新安装"; done
+        fail "写不进 $KSROOT"
+    }
     for path in "$@"; do
         sum=$(openssl dgst -sha256 -r "$STAGE/new/$to/${path##*/}" 2>/dev/null | cut -c 1-64)
         printf '%s\n' "$MANIFEST" | grep -qxF "$sum  ./${path#"$PKG/"}" || fail "安装包在安装途中被改动了，请重新安装"
@@ -95,28 +98,43 @@ add() {
     { printf '%s' "$lines" >>"$STAGE/files"; } 2>/dev/null || fail "写不进 $KSROOT"
 }
 
+# The same for the files of a folder of the package, MODE and TO as for add, as
+# the checked list names them: another package unpacked meanwhile may have taken
+# one away. The core comes from the folder of this router's architecture.
+add_folder() {
+    local folder=$2 path
+    [ "$folder" != airbox/core ] || folder=core/$arch
+    while read -r _ path; do
+        [ "${path%/*}" != "./$folder" ] || set -- "$@" "$PKG/${path#./}"
+    done <<EOT
+$MANIFEST
+EOT
+    add "$@"
+}
+
 prepare() {
     local path
     staged=1
     rm -rf "${STAGE:?}"
     mkdir -p "$STAGE/old" || fail "写不进 $KSROOT"
-    add 755 scripts "$PKG"/scripts/* "$PKG/uninstall.sh"
+    add_folder 755 scripts "$PKG/uninstall.sh"
     # The name under which the software center looks for it
     mv "$STAGE/new/scripts/uninstall.sh" "$STAGE/new/scripts/uninstall_airbox.sh" &&
         sed -i 's#^scripts/uninstall.sh$#scripts/uninstall_airbox.sh#' "$STAGE/files" || fail "写不进 $KSROOT"
-    add 755 init.d "$PKG"/init.d/*
-    add 644 webs "$PKG"/webs/*
-    add 644 res "$PKG"/res/*
+    add_folder 755 init.d
+    add_folder 644 webs
+    add_folder 644 res
     add 644 airbox "$PKG/release.pem" "$PKG/version" "$PKG/LICENSE" "$PKG/NOTICE"
     if [ "$new_core" = 1 ]; then
-        add 644 airbox/core "$PKG/core/$arch"/*
+        add_folder 644 airbox/core
         chmod 755 "$STAGE/new/airbox/core/sing-box" || fail "写不进 $KSROOT"
     fi
     # What an older version had and this one has not.
-    : >"$STAGE/retired"
+    { printf '' >"$STAGE/retired"; } 2>/dev/null || fail "写不进 $KSROOT"
     for path in "$KSROOT"/scripts/airbox_* "$KSROOT"/init.d/?98airbox.sh "$KSROOT"/res/airbox.*; do
         path=${path#"$KSROOT/"}
-        [ ! -f "$KSROOT/$path" ] || grep -qxF "$path" "$STAGE/files" || echo "$path" >>"$STAGE/retired"
+        [ ! -f "$KSROOT/$path" ] || grep -qxF "$path" "$STAGE/files" ||
+            { echo "$path" >>"$STAGE/retired"; } 2>/dev/null || fail "写不进 $KSROOT"
     done
     cat "$STAGE/retired" >>"$STAGE/files" || fail "写不进 $KSROOT"
     { dbus list airbox_ && dbus list "$KEYS"; } >"$STAGE/dbus" || fail "读不到软件中心的设置"
@@ -138,10 +156,12 @@ replace() {
 
 register() {
     local item enable
+    # The version that was checked and installed: another package may be in the package's folder by now.
+    version=$(cat "$KSROOT/airbox/version" 2>/dev/null) && [ -n "$version" ] || fail "软件中心登记不了插件"
     # A setting that cannot be read is not one that is missing.
     enable=$(dbus get airbox_enable) || fail "读不到插件的设置"
     [ -n "$enable" ] || dbus set airbox_enable=0 || fail "保存不了设置"
-    for item in name=airbox title=Airbox "version=$(cat "$PKG/version")" "description=一份 sing-box 配置决定分流，直连流量留在内核" \
+    for item in name=airbox title=Airbox "version=$version" "description=一份 sing-box 配置决定分流，直连流量留在内核" \
             author=thetapilla link=https://github.com/thetapilla/airbox-koolshare install=1; do
         dbus set "$KEYS$item" || fail "软件中心登记不了插件"
     done
@@ -161,17 +181,17 @@ undo() {
     [ ! -f "$STAGE/folders" ] || sort -r "$STAGE/folders" | while read -r path; do rmdir "${KSROOT:?}/${path:?}" 2>/dev/null; done
     # The whole list first: the database skips a setting when another goes away
     # meanwhile. Only what differs changes, so that a setting that is right stays.
-    settings=$(dbus list airbox_; dbus list "$KEYS")
+    settings=$(dbus list airbox_ && dbus list "$KEYS") || whole=0
     printf '%s\n' "$settings" | while IFS='=' read -r name value; do
         [ -z "$name" ] || grep -q "^$name=" "$STAGE/dbus" || dbus remove "$name"
     done
     while IFS= read -r line; do printf '%s\n' "$settings" | grep -qxF "$line" || dbus set "$line"; done <"$STAGE/dbus"
-    [ "$({ dbus list airbox_ && dbus list "$KEYS"; } 2>/dev/null)" = "$(cat "$STAGE/dbus")" ] || whole=0
+    settings=$({ dbus list airbox_ && dbus list "$KEYS"; } 2>/dev/null) && [ "$settings" = "$(cat "$STAGE/dbus")" ] || whole=0
     [ "$whole" = 1 ] || { echo "没能全部恢复，原来的文件和设置在 $STAGE"; return 1; }
 }
 
 finish() {
-    local code=$? version= restored=0
+    local code=$? version= restored=0 registered=1 started=1
     trap - EXIT HUP INT TERM
     if [ "$done" = 0 ]; then
         if undo; then restored=1; [ "$staged" = 0 ] || rm -rf "${STAGE:?}"; fi
@@ -180,14 +200,19 @@ finish() {
         [ -n "$version" ] || version=$old_version
         if [ -n "$version" ]; then
             code=2
-            dbus set "${KEYS}version=$version"
-            [ "$changed" = 0 ] || [ "$restored" = 0 ] || echo "已恢复成安装前的样子。"
+            dbus set "${KEYS}version=$version" || registered=0
         fi
         # Whatever the old version starts must not hold the lock for the page's actions.
         exec 8>&-
         if [ "$was" != stopped ] && [ "$changed" = 1 ]; then
             ab_unlock
-            "$KSROOT/scripts/airbox_service" restart >/dev/null 2>&1
+            "$KSROOT/scripts/airbox_service" restart >/dev/null 2>&1 || started=0
+        fi
+        if [ -n "$version" ] && [ "$changed" = 1 ] && [ "$restored" = 1 ]; then
+            if [ "$registered" = 0 ]; then echo "文件和设置已恢复，但软件中心没能重新登记插件，请再装一次。"
+            elif [ "$started" = 0 ]; then echo "已恢复成安装前的样子，但核心没能重新启动，原因见插件页面。"
+            else echo "已恢复成安装前的样子。"
+            fi
         fi
         [ "$had_run" = 1 ] || rm -rf "${RUN:?}"
     fi
@@ -211,6 +236,8 @@ for lib in lib store net core; do . "$PKG/scripts/airbox_$lib.sh"; done
 ab_init || fail "不能使用 $RUN，它不属于 root 或者是一个链接"
 umask 022
 ab_lock_wait 60 || fail "插件的另一个操作还没结束，请稍后再装"
+# Copies that an installation cut off by a power cut left: they only take space.
+rm -rf "${STAGE:?}/new"
 # Only a first installation may take away the folder that it made itself. Until
 # now another installer may have been at work.
 installed
@@ -242,6 +269,6 @@ fi
 done=1
 exec 8>&-
 rm -rf "${STAGE:?}"
-if [ "$new_core" = 1 ]; then echo "Airbox $(cat "$PKG/version") 已安装，核心是 $core_id ${core_edition}。"
-else echo "Airbox $(cat "$PKG/version") 已安装，核心和配置保持不变。"
+if [ "$new_core" = 1 ]; then echo "Airbox $version 已安装，核心是 $core_id ${core_edition}。"
+else echo "Airbox $version 已安装，核心和配置保持不变。"
 fi
