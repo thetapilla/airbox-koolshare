@@ -76,24 +76,40 @@ ab_put() {
 
 # Prints "size<TAB>time<TAB>name" lines. The names come from the shell, because
 # the firmware's ls prints only what precedes the first Chinese character. Both
-# sort by bytes, so the lines of ls belong to the names in order.
+# sort by bytes, so the lines of ls belong to the names in order. A file that
+# goes away meanwhile leaves ls a line short: then it looks once more, and after
+# that at one file at a time.
 ab_list() (
     cd "$CONF" 2>/dev/null || exit 0
-    set --
-    for file in *; do
-        ab_name_ok "$file" && [ -f "$file" ] && set -- "$@" "$file"
+    for try in 1 2; do
+        set --
+        for file in *; do
+            ab_name_ok "$file" && [ -f "$file" ] && set -- "$@" "$file"
+        done
+        [ $# -gt 0 ] || exit 0
+        ab_list_files "$@" && exit 0
     done
-    [ $# -gt 0 ] || exit 0
-    { ls -lndeL -- "$@"; printf '%s\n' "$@"; } | awk -v count=$# '
-        NR <= count {
+    for file in "$@"; do ab_list_files "$file"; done
+    exit 0
+)
+
+# The lines for these files, or a failure when ls has not one line for each.
+ab_list_files() {
+    local lines
+    lines=$(ls -lndeL -- "$@" 2>/dev/null) && [ -n "$lines" ] || return 1
+    printf '%s\n' "$@" "$lines" | awk -v count=$# '
+        NR <= count { name[NR] = $0; next }
+        {
             split($9, clock, ":")
             month = (index("JanFebMarAprMayJunJulAugSepOctNovDec", $7) + 2) / 3
-            size[NR] = $5
-            time[NR] = mktime($10 " " month " " $8 " " clock[1] " " clock[2] " " clock[3])
-            next
+            time = mktime($10 " " month " " $8 " " clock[1] " " clock[2] " " clock[3])
+            row[NR - count] = $5 "\t" time "\t" name[NR - count]
         }
-        { print size[NR - count] "\t" time[NR - count] "\t" $0 }'
-)
+        END {
+            if (NR != 2 * count) exit 1
+            for (i = 1; i <= count; i++) print row[i]
+        }'
+}
 
 # Sets AB_ACTIVE to the selected config, or to nothing when there is none.
 ab_active() {

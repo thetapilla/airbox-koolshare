@@ -200,6 +200,24 @@ class StoreTests(Router):
         self.assertEqual(int(rows[2][1]), at)
         self.assertLess(abs(int(rows[0][1]) - time.time()), 60)
 
+    def test_listing_keeps_the_right_sizes_when_a_config_disappears(self):
+        self.put("a.json", "1")
+        self.put("b.json", "22")
+        self.put("c.json", "333")
+        (self.bin / "ls").write_text('#!/opt/busybox/ash\nrm -f b.json\nexec /opt/busybox/ls "$@" 2>/dev/null\n')
+        (self.bin / "ls").chmod(0o755)
+        rows = [line.split("\t") for line in self.sh("ab_list").splitlines()]
+        self.assertEqual([(row[0], row[2]) for row in rows], [("1", "a.json"), ("3", "c.json")])
+
+    def test_listing_tries_each_file_after_two_short_listings(self):
+        self.put("a.json", "1")
+        self.put("b.json", "22")
+        (self.bin / "ls").write_text('#!/opt/busybox/ash\necho "$#" >>"$AIRBOX_FAKES/count"\nexec /opt/busybox/ls "$1" "$2" "$3"\n')
+        (self.bin / "ls").chmod(0o755)
+        rows = [line.split("\t") for line in self.sh("ab_list").splitlines()]
+        self.assertEqual([(row[0], row[2]) for row in rows], [("1", "a.json"), ("2", "b.json")])
+        self.assertEqual((self.dir / "count").read_text().split(), ["4", "4", "3", "3"])
+
     def test_listing_is_cheap(self):
         for number in range(32):
             self.put(f"{number}.json")
