@@ -87,7 +87,7 @@ dbus 里只有两项设置：`airbox_enable`（`1` 为启用）和 `airbox_chann
 
 - `install.sh` 失败时把文件、设置和运行状态都退回原样，退回以后核对设置，不一致就保留 `.airbox-install` 并说明。软件中心在返回 1 时把插件移出列表，所以升级失败返回 2，告诉软件中心的版本按那时装着的文件读。
 - 软件中心可能同时运行两个安装器。只有拿到操作锁的那个改动文件、清理 `.airbox-install`。升级从不删除 `RUN`，首次安装只删自己拿着锁建的。
-- 安装器在替换文件之前结束页面正在进行的下载，并一直占着 `job.lock`，到试启动或者退回结束为止；守护脚本不继承它。
+- 安装器在复制设置、替换文件之前结束页面正在进行的下载，并一直占着 `job.lock`，到试启动或者退回结束为止；守护脚本不继承它。
 - `uninstall.sh` 先用自己的办法拿操作锁，再在子 shell 里加载插件的脚本，每个文件的最后一个函数都在才算完整。删完再核对一遍，有剩下的就写明是哪些并返回 1。软件中心的登记最后删，其中 `install` 留到最后：只要它在，插件就还在列表里，可以再卸载一次。读不到设置时也返回 1。
 - 脚本不完整时也能卸载。守护脚本内存里还有全部函数，所以先结束核心，等它把网络恢复好，再结束它。
 
@@ -105,10 +105,10 @@ dbus 里只有两项设置：`airbox_enable`（`1` 为启用）和 `airbox_chann
 | `rename` | 旧名字、新名字 | |
 | `remove` | 名字 | |
 | `read` | 名字 | `file` 是 `/_temp/` 下的临时文件名，15 秒后删除 |
-| `channel` | 通道 | |
+| `channel` | 通道 | 安装或卸载占着 `job.lock` 时是 `busy` |
 | `log_clear` | 无 | |
 | `log_read` | 无 | `file` 是 `/_temp/` 下整份日志的副本，15 秒后删除 |
-| `on`、`off`、`restart` | 无 | 任务 |
+| `on`、`off`、`restart` | 无 | 任务。开关已经关了、核心也没在运行时，`restart` 不启动，`error` 是 `off` |
 | `use` | 名字 | 任务 |
 | `save` | 名字、上传号 | 任务，带 `saved` |
 | `check` | 名字、上传号或 `-` | 任务；`-` 表示检查已保存的内容。上传的超过 1 MiB 时回复 `too_big` |
@@ -126,7 +126,7 @@ dbus 里只有两项设置：`airbox_enable`（`1` 为启用）和 `airbox_chann
 | `id`、`kind`、`name` | 操作的号、动作、涉及的配置 |
 | `state` | `running`、`ok` 或 `failed` |
 | `message` | 核心的原话，最长 1000 字节；路径换成配置的名字 |
-| `row`、`column` | 原话末尾给出的位置，配置的名字里像位置的部分不算 |
+| `row`、`column` | 原话末尾给出的位置：同一处的 `row N, column M`，两个数都没有前导零；配置的名字里像位置的部分不算 |
 | `saved` | `save` 是否写进了文件。不在使用的配置即使没通过检查也会保存，这时 `state` 是 `ok`，`message` 是检查的结果 |
 | `relation` | `same`、`newer`、`older`、`different` 或 `none` |
 | `error` | 失败在哪一步：`check_failed` 是检查没通过，`start_failed` 是没能启动。`busy` 是等了 90 秒还没轮到。配置存不下或者已经不在时，是上面那几个代码。中途被打断的没有 `error`。更换核心时还有：`offline`、`bad_signature`、`none`、`no_space`、`no_memory`、`cannot_run`、`rejected`、`changed` 和 `lost`。`no_space` 和 `no_memory` 的 `message` 是还差多少 KiB；`changed` 是索引里的核心换成了比现在用的更旧的，或者已装的核心已经不是页面当时知道的那个，要用户重新确认；`lost` 是原来的核心没能放回存储，它留在内存里，下次更换时先放回去 |

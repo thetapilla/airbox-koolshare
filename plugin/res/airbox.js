@@ -72,7 +72,7 @@ const SAY = {
   offline: '连不上路由器，请稍后再试', login: '登录已过期，请刷新页面重新登录', busy: '有操作正在进行，请稍后再试',
   bad_name: '名字最长 64 个字，不能以点开头，也不能有斜杠', exists: '已经有同名的配置', not_found: '这份配置已经不在了',
   in_use: '使用中的配置不能删除', too_big: '文件超过 1 MiB', too_many: '最多放 32 份配置', no_space: '写不进去，存储空间可能满了',
-  no_upload: '上传没有成功，请再试一次', bad_request: '插件不认识这个操作，请刷新页面' };
+  no_upload: '上传没有成功，请再试一次', bad_request: '插件不认识这个操作，请刷新页面', off: '开关已经关了，没有重启' };
 const said = error => SAY[error.code] || SAY.offline;
 const LOST = '没等到结果，请刷新页面看看', SILENT = '核心没有说明原因';
 // Why a longer action did not do what it should.
@@ -197,7 +197,8 @@ const active = () => S.list.find(c => c.name === S.active);
 const busy = () => !!S.task && S.task.state === 'running';
 // Whether the switch is on. The command line can stop the core without touching it.
 const switched = () => S.enabled || S.phase !== 'stopped';
-const live = c => c.name === S.active && S.enabled;
+// Whether saving the config in use restarts the core, as the router decides it.
+const live = c => c.name === S.active && (S.enabled || !['stopped', 'gaveup'].includes(S.phase));
 const dirty = c => c.draft !== null && c.draft !== c.saved;
 const where = e => `第 ${e.row} 行，第 ${e.col} 列`;
 function when(time) {

@@ -104,6 +104,13 @@ const tests = {
     await open({ 'home.json': EXAMPLE });
     await click(inRow('home.json', '[data-a=edit]')); await until(`${inRow('home.json', 'textarea')}.value.length > 100`);
     same('the button says what it does', await text(inRow('home.json', '[data-a=save]')), '保存并应用');
+    // A core that runs while the switch reads off, because it could not be written: saving restarts it all the same.
+    const polls = () => router.requests.filter(x => x.params[0] === 'poll').length, before = polls();
+    router.enabled = false;
+    for (let k = 0; k < 1500 && polls() < before + 2; k++) await sleep(10);
+    await write('home.json', EXAMPLE + ' ');
+    same('and says so then too', await text(inRow('home.json', '[data-a=save]')), '保存并应用');
+    await click(inRow('home.json', '[data-a=undo]')); router.enabled = true;
     await write('home.json', '[' + EXAMPLE);
     await click(inRow('home.json', '[data-a=save]'));
     ok('a syntax error is not saved', (await text(message('home.json'))).startsWith('没有保存，仍在用原来的内容。'), await text(message('home.json')));

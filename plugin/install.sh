@@ -208,12 +208,14 @@ missing=$(echo $(ab_kernel_missing))
 [ -z "$missing" ] || fail "这台路由器的内核缺少核心需要的功能：$missing"
 choose_core
 check_space
+# The page's download of a new core holds no lock, and would go on with the old
+# scripts. Its actions wait from now on: a setting that one of them changed
+# after the copy would go back with a failed upgrade.
+ab_jobs_end
 prepare
 ab_phase
 was=$AB_PHASE
 case $was in stopped) ;; *) echo "正在停止核心…"; changed=1; ab_stop;; esac
-# The page's download of a new core holds no lock, and would go on with the old scripts.
-ab_jobs_end
 replace
 register
 if [ "$was" != stopped ]; then

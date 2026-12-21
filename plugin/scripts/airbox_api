@@ -125,14 +125,15 @@ ab_begin() {
 }
 
 # Ends the action with STATE. WORDS are the core's, which often name a place in
-# the config at their end. So may its name, which is left out: only numbers
-# from the end are taken for one. EXTRA is JSON.
+# the config at their end. So may its name, which is left out when the action
+# has one: only "row N, column M" from the end counts, both numbers from the same
+# place and without a leading zero. EXTRA is JSON.
 ab_end_with() {
     local words=${2#*"$AB_ABOUT"} row column extra=${3:-}
     case $words in *"row "[1-9]*", column "[1-9]*)
-        row=${words##*row } column=${words##*, column }
-        row=${row%%,*} column=${column%%[!0-9]*}
-        case $row in *[!0-9]*) ;; *) [ -z "$column" ] || extra="${extra:+$extra,}\"row\":$row,\"column\":$column";; esac;;
+        column=${words##*, column } row=${words%, column *}
+        row=${row##*row } column=${column%%[!0-9]*}
+        case $row,$column in [1-9]*,[1-9]*) case $row in *[!0-9]*) ;; *) extra="${extra:+$extra,}\"row\":$row,\"column\":$column";; esac;; esac;;
     esac
     ab_task "$AB_KIND" "$1" "$2" "$AB_ABOUT" "$extra"
     # The number of this process goes to another one some day.
@@ -176,9 +177,23 @@ ab_off() {
     ab_stopped
 }
 
+# Another page may have switched it off meanwhile: then it stays off.
 ab_restart_by_hand() {
+    ab_wanted || { echo off; return 3; }
     ab_log info "重启"
     ab_restart
+}
+
+# Sets the channel, but not while an installation or a removal holds the lock
+# for the page's actions: it copies or clears the settings, and would bring
+# back the old value or leave one.
+ab_channel_set() {
+    local tries=0
+    until (flock -n 8 && dbus set "airbox_channel=$1") 8>"$RUN/job.lock"; do
+        [ "$tries" -lt 10 ] || return 1
+        tries=$((tries + 1))
+        usleep 100000
+    done
 }
 
 # Saves AB_FILE as NAME. Only the config in use has to pass the check first.
@@ -268,7 +283,7 @@ case $action in
         ab_reply "{\"ok\":true,\"file\":\"$out\"}";;
     channel)
         ab_offer_args "${1:-}" lite
-        dbus set "airbox_channel=$1"
+        ab_channel_set "$1" || ab_fail busy
         ab_reply '{"ok":true}';;
 
     on) ab_begin on; ab_do ab_on;;

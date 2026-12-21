@@ -161,6 +161,14 @@ class InstallTests(CoreSource):
 
     # An upgrade
 
+    def test_settings_are_copied_while_the_pages_wait(self):
+        # A page that changed one after the copy would see it go back after a failed upgrade.
+        self.install()
+        (self.dir / "note-job-lock").write_text("")
+        self.install()
+        seen = (self.dir / "job-lock-at-list").read_text().splitlines()
+        self.assertTrue(seen and all(line.endswith(" True") for line in seen), seen)
+
     def test_upgrade_keeps_the_core(self):
         for name, edition, arch in (("1.15.0-alpha.9-r1", "lite", "arm64"), ("1.16.0-alpha.1-r1", "lite", "arm64"), (BETA, "full", "arm64"), (BETA, "lite", "arm")):
             with self.subTest(f"{name} {edition} {arch}"):

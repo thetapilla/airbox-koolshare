@@ -209,6 +209,23 @@ class ApiTests(CoreSource):
         self.task("off")
         self.assertFalse(self.poll()["left"])
 
+    def test_a_restart_from_a_page_that_has_not_heard_of_the_switch(self):
+        # Another page has switched it off meanwhile.
+        self.task("on")
+        self.task("off")
+        task = self.task("restart")
+        self.assertEqual((task["state"], task.get("error"), self.poll()["phase"], self.core_calls("run")), ("failed", "off", "stopped", 1))
+
+    def test_the_channel_waits_for_an_installation(self):
+        # An installation or a removal holds this lock while it copies or clears the settings.
+        other = self.start('exec 8>"$RUN/job.lock"; flock 8; echo held; sleep 600')
+        self.assertEqual(other.stdout.readline(), "held\n")
+        self.assertEqual(self.call("channel", "alpha"), {"ok": False, "error": "busy"})
+        self.assertNotEqual(self.load("dbus").get("airbox_channel"), "alpha")
+        self.kill(other)
+        self.assertEqual(self.call("channel", "alpha"), {"ok": True})
+        self.assertEqual(self.load("dbus").get("airbox_channel"), "alpha")
+
     def test_an_action_that_is_over_leaves_no_number(self):
         # The number of its process goes to another one some day, perhaps to a request of the page.
         self.task("on")
@@ -299,6 +316,17 @@ class ApiTests(CoreSource):
                 self.config(name, check=f"decode config at {name}: " + ("row 12, column 7" if place else "no such field"))
                 task = self.task("check", wire(name), "-")
                 self.assertEqual((task["row"], task["column"]) if "row" in task else None, place)
+
+    def test_a_name_that_looks_like_a_position_without_one(self):
+        # A new core that objects names the config in use, and no place in it. The action has no name to leave out.
+        name = "row 3, column 2, column 03.json"
+        self.config(name)
+        (self.conf / ".active").write_text(name + "\n")
+        self.offer(STABLE, rejects=True)
+        self.publish(release=STABLE)
+        task = self.task("core_update", "release", "lite", STABLE, BETA)
+        self.assertEqual((task["error"], "row" in task, "column" in task), ("rejected", False, False))
+        self.assertEqual(self.poll()["task"]["error"], "rejected")
 
     def test_the_longest_words_of_the_core(self):
         # The answer has to fit, or the page never gets another one. call() looks at its length.

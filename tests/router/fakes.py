@@ -63,7 +63,24 @@ def nvram(args):
             print(values.get(args[1], ""))
 
 
+def job_lock_held():
+    """Whether somebody holds the plugin's lock for the page's actions."""
+    try:
+        with open(os.path.join(os.environ.get("AIRBOX_RUN", "/nonexistent"), "job.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    return False
+
+
 def dbus(args):
+    if args[0] == "list" and os.path.exists(f"{DIR}/note-job-lock"):
+        with open(f"{DIR}/job-lock-at-list", "a") as out:
+            out.write(f"{args[1]} {job_lock_held()}\n")
     if args[0] == "list" and os.path.exists(f"{DIR}/dbus-slow"):
         # The real one sends the settings one by one, and skips one when another goes away meanwhile.
         for place in range(1 << 20):
