@@ -22,7 +22,7 @@ TAGS = ["1.12.13", "1.13.0-rc.4", "1.13.0", "1.13.2", "1.14.0-alpha.34", "1.14.0
 
 
 def beta():
-    """The bundled version under the build number of the recipe"""
+    """The version that is bundled here, under the build number of the recipe"""
     return core_release.core_id("1.15.0-beta.4")
 
 
@@ -109,6 +109,10 @@ class ReleaseTests(unittest.TestCase):
         subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", self.key], check=True)
         subprocess.run(["openssl", "ec", "-in", self.key, "-pubout", "-out", self.public], check=True, stderr=subprocess.DEVNULL)
         self.github, self.bucket = GitHub(), Bucket()
+        # The packages have another core by and by, and these tests always the same.
+        for patch in (mock.patch.dict(prepare_bundle.BUNDLED, version="1.15.0-beta.4", build=int(beta().rsplit("-r", 1)[1])), mock.patch.object(prepare_bundle, "NAME", beta())):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def built(self, version, text="core", build=None):
         """The four cores of VERSION as tools/core_build.py leaves them, with the build number of the recipe unless named."""
@@ -453,11 +457,10 @@ class ReleaseTestsWithAnotherBuild(ReleaseTests):
     """The same after the build number has gone up, in the recipe and for the bundled core, as after a new signing key."""
 
     def setUp(self):
+        patch = mock.patch.dict(core_release.core_id.__globals__["RECIPE"], build=7)
+        patch.start()
+        self.addCleanup(patch.stop)
         super().setUp()
-        for patch in (mock.patch.dict(core_release.core_id.__globals__["RECIPE"], build=7), mock.patch.dict(prepare_bundle.BUNDLED, build=7),
-                      mock.patch.object(prepare_bundle, "NAME", "1.15.0-beta.4-r7")):
-            patch.start()
-            self.addCleanup(patch.stop)
 
 
 if __name__ == "__main__":
