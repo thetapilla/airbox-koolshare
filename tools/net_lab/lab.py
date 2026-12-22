@@ -541,6 +541,29 @@ def rebuild():
     expect("each rule is there once", sorted(jumps()), whole)
 
 
+def trespass():
+    """Another plugin takes rules of the core along when it is switched off or removed: fancyss deletes every rule of the mangle tables that has 0x7 anywhere in it."""
+    build(dpi=11000)
+    tailscale()
+    start()
+    works("before")
+
+    def rules():
+        return [line for line in sh(f"{IPTABLES}/iptables -t mangle -S").splitlines() if "sing-box" in line]
+
+    def busy():
+        before = asked()
+        time.sleep(1)
+        return asked() - before
+    whole = rules()
+    for line in [line for line in whole if "0x7" in line]:
+        sh(f"{IPTABLES}/iptables -t mangle -D {line.removeprefix('-A ')}")
+    expect("the lab shows the damage", (len(rules()) < len(whole), flow(LISTED, 5)[0] < 5, busy() > 1000), (True, True, True))
+    service("watch")
+    recovers("the deleted rules")
+    expect("all of them are back, and the core is at rest", (rules(), busy() < 10), (whole, True))
+
+
 def rule_flush():
     """The firmware clears the policy rules."""
     build()
@@ -703,7 +726,7 @@ def package(file, model, machine):
 
 HELPERS = {"serve": serve, "packets": packets, "burst": burst, "rules": rules}
 SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "ipv6": ipv6, "crash": crash, "hang": hang, "rebuild": rebuild,
-             "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
+             "trespass": trespass, "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
 
 
 def main():

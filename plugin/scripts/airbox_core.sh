@@ -583,7 +583,9 @@ ab_repair() {
     [ "$AB_PHASE" = running ] && ab_core && ab_hooks_lost || return 0
     while [ "$tries" -lt 3 ]; do
         tries=$((tries + 1))
-        ab_log warn "固件重建了防火墙，正在补回规则"
+        if [ "$AB_LOST" = rules ]; then ab_log warn "别的程序删掉了核心的一部分规则，正在补回"
+        else ab_log warn "固件重建了防火墙，正在补回规则"
+        fi
         ab_events
         events=$AB_EVENTS
         ab_queue

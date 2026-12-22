@@ -286,35 +286,44 @@ ab_net_back() {
     ab_rules_clear && ab_net_restore || { ab_net_restore keep; return 1; }
 }
 
-# Prints the core's chains and the jumps into them, as "iptables nat -N ..."
-# and "iptables nat -A ..." lines, and fails when a table that the kernel has
+# Prints the core's chains as "iptables nat -N ..." lines, the jumps into them
+# as "iptables nat -A ..." and how many different rules each chain has as
+# "iptables nat rules CHAIN NUMBER". It fails when a table that the kernel has
 # cannot be listed: another program holds it for longer than the plugin tries.
-# The listing of a table ends at a target without a library. Its other chains
-# are listed one by one then. Only auto_redirect has the core install chains,
-# and with "old" also that of a run before whose rules stayed: those of another
-# program stay as they are.
+# The chains with the router's own addresses come without a number: the core
+# fills them anew when one changes. The listing of a table ends at a target
+# without a library. What else matters is listed chain by chain then. Only
+# auto_redirect has the core install chains: those of another program stay as
+# they are. With "old" it is about what has to go. The chains of a run before
+# whose rules stayed count then, too, and nothing is counted.
 ab_core_rules() {
-    local tool table chain code listing
+    local tool table chain chains code found listing
     if [ "${1:-}" = old ]; then ab_redirected; else ab_planned queue; fi || return 0
     listing=$(
         for tool in iptables ip6tables; do
             for table in nat mangle filter; do
                 echo "# $tool $table"
-                ab_ipt "$tool" -t "$table" -S
+                found=$(ab_ipt "$tool" -t "$table" -S)
                 code=$?
                 [ "$code" != 4 ] || exit 1
+                printf '%s\n' "$found"
                 # 3: the kernel has no such table
                 [ "$code" != 0 ] && [ "$code" != 3 ] || continue
-                for chain in PREROUTING INPUT FORWARD OUTPUT POSTROUTING; do
+                chains=
+                [ "${1:-}" = old ] || chains=$(printf '%s\n' "$found" | sed -n 's/^-N \(sing-box-[^ ]*\).*/\1/p')
+                for chain in PREROUTING INPUT FORWARD OUTPUT POSTROUTING $chains; do
                     ab_ipt "$tool" -t "$table" -S "$chain"
                     [ $? != 4 ] || exit 1
                 done
             done
         done
     ) || return 1
-    printf '%s\n' "$listing" | awk '
+    printf '%s\n' "$listing" | awk -v old="${1:-}" '
         $1 == "#" { at = $2 " " $3; next }
-        ($1 == "-N" && $2 ~ /^sing-box-/) || ($1 == "-A" && $2 !~ /^sing-box-/ && / -j sing-box-/) { if (!seen[at, $0]++) print at, $0 }'
+        ($1 != "-N" && $1 != "-A") || seen[at, $0]++ { next }
+        $2 ~ /^sing-box-/ ? $1 == "-N" : / -j sing-box-/ { print at, $0 }
+        old == "" && $1 == "-A" && $2 ~ /^sing-box-/ && $2 !~ /^sing-box-local-/ && !rules[at " rules " $2]++ { counted[++chains] = at " rules " $2 }
+        END { for (i = 1; i <= chains; i++) print counted[i], rules[counted[i]] }'
 }
 
 # Prints the core's policy rules as "4 PRIORITY RULE" and "6 PRIORITY RULE"
@@ -439,13 +448,14 @@ ab_rules_clear() {
     return "$code"
 }
 
-# Prints what must stay in place while the core runs: the jumps and the policy
-# rules, the one of priority 1 without its random table number. Fails when the
-# rules cannot be listed. HOOKS is as for ab_core_policy.
+# Prints what must stay in place while the core runs: the jumps, the numbers of
+# the rules in its chains, and the policy rules, the one of priority 1 without
+# its random table number. Fails when the rules cannot be listed. HOOKS is as
+# for ab_core_policy.
 ab_hooks() {
     local policy rules
     policy=$(ab_core_policy "${1:-}") && rules=$(ab_core_rules) || return 1
-    [ -z "$rules" ] || printf '%s\n' "$rules" | grep ' -A '
+    [ -z "$rules" ] || printf '%s\n' "$rules" | grep -v ' -N '
     [ -z "$policy" ] || printf '%s\n' "$policy" | sed 's/^\([46] 1 .*lookup\) [0-9][0-9]*/\1/'
 }
 
@@ -464,7 +474,7 @@ ab_hooks_whole() {
                 if (line ~ /^family /) { covered[substr(line, 8)] = 1; told = 1 }
             }
         }
-        / -j sing-box-unreachable-| unreachable$/ { next }
+        / -j sing-box-unreachable-| unreachable$/ || $3 == "rules" { next }
         $1 == "iptables" { seen[4, $2] = 1 } $1 == "ip6tables" { seen[6, $2] = 1 } $1 ~ /^[46]$/ { seen[$1, "rules"] = 1 }
         END {
             for (family = 4; family <= 6; family += 2) {
@@ -479,13 +489,28 @@ ab_hooks_whole() {
 }
 
 # True when something is missing that ab_hooks printed into RUN/hooks after the
-# start. When the rules cannot be listed, it cannot tell.
+# start. AB_LOST is "jumps" then, or "rules" when only chains of the core have
+# fewer rules than they had. The firmware replaces whole tables, so that was
+# another program: fancyss, for one, deletes every rule with a certain text in
+# it when it is switched off. A reload may change what the rules say, as the
+# port that the core listens on, but not how many there are. When the rules
+# cannot be listed, it cannot tell.
 ab_hooks_lost() {
     local hooks
+    AB_LOST=
     hooks=$(ab_hooks) || return 1
-    printf '%s\n' "$hooks" | awk -v file="$RUN/hooks" '
+    AB_LOST=$(printf '%s\n' "$hooks" | awk -v file="$RUN/hooks" '
+        $3 == "rules" { number[$1, $2, $4] = $5; next }
         { present[$0] = 1 }
-        END { while ((getline line < file) > 0) if (!(line in present)) exit 0; exit 1 }'
+        END {
+            while ((getline line < file) > 0) {
+                split(line, part, " ")
+                if (part[3] == "rules") { if (number[part[1], part[2], part[4]] + 0 < part[5] + 0) lost = lost ? lost : "rules" }
+                else if (!(line in present)) lost = "jumps"
+            }
+            print lost
+        }')
+    [ -n "$AB_LOST" ]
 }
 
 # Reads the core's packet queue: AB_BOUND is 1 while the core listens,

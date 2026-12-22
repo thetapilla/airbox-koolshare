@@ -694,6 +694,21 @@ class CoreTests(Router):
         self.service("watch")
         self.assertEqual(self.core_calls("SIGHUP"), 1)
 
+    def test_rules_that_another_program_deletes_are_restored(self):
+        # It has left the jumps where they are.
+        self.run_core()
+        pid, whole = self.pid(), self.load("net")
+        with self.state_of("net") as net:
+            for tool in ("iptables", "ip6tables"):
+                net[tool]["mangle"]["sing-box-prerouting-prematch"].pop(0)
+        for _ in range(2):
+            self.service("watch")
+            self.assertEqual((self.core_calls("SIGHUP"), self.pid(), self.core_calls("run")), (1, pid, 1))
+        self.assertEqual({tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}, {tool: whole[tool] for tool in ("iptables", "ip6tables")})
+        log = (self.run_dir / "log").read_text()
+        self.assertIn("别的程序删掉了核心的一部分规则，正在补回", log)
+        self.assertNotIn("固件重建了防火墙", log)
+
     def test_a_core_that_cannot_restore_its_rules_is_restarted(self):
         self.run_core({"hup": False}, {}, {"after": 0, "exit": 1})
         self.lose("nat")

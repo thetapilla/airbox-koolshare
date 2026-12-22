@@ -514,7 +514,10 @@ class NetTests(Router):
                                    (redirect + both, four + six, True), (redirect + both, four, False), (redirect + both, six, False),
                                    (redirect + v4, four, True), (redirect + v4, four + closed, True), (redirect + "family 6\n", six, True),
                                    (route + both, routes4 + routes6, True), (route + both, routes6, False), (route + both, routes4, False),
-                                   (route + v4, routes4, True), (route + v4, routes4 + closed[1:], True)):
+                                   (route + v4, routes4, True), (route + v4, routes4 + closed[1:], True),
+                                   # Rules inside a chain do not stand for the jump into it.
+                                   (redirect, four + six + ["iptables nat rules sing-box-prerouting 4"], True),
+                                   (redirect, four[1:] + six + ["iptables nat rules sing-box-prerouting 4"], False)):
             with self.subTest(plan=plan, hooks=hooks):
                 self.sh(":")
                 (self.run_dir / "plan").write_text(plan)
@@ -626,6 +629,31 @@ class NetTests(Router):
         net["iptables"]["nat"]["PREROUTING"].insert(0, "-p udp -j RETURN")
         self.store("net", net)
         self.assertFalse(self.lost())
+
+    def test_rules_missing_inside_the_chains_of_the_core_are_noticed(self):
+        # fancyss, for one, deletes every rule of the mangle table that has 0x7 anywhere in it when it is switched off or removed.
+        self.before_start()
+        self.install_rules()
+        # The table nat can only be listed up to a target without a library.
+        self.change(lambda net: net.update(missing=["FULLCONENAT"]))
+        self.sh('ab_hooks >"$RUN/hooks"')
+        whole = self.load("net")
+
+        def lost(edit):
+            net = copy.deepcopy(whole)
+            edit(net)
+            self.store("net", net)
+            return self.run_sh('ab_hooks_lost && echo "$AB_LOST"').stdout.strip()
+        self.assertEqual(lost(lambda net: None), "")
+        for tool, table, chain in (("iptables", "mangle", "prerouting-prematch"), ("iptables", "nat", "prerouting"), ("ip6tables", "filter", "reset")):
+            with self.subTest(f"{tool} {table} {chain}"):
+                self.assertEqual(lost(lambda net: net[tool][table][f"sing-box-{chain}"].pop(0)), "rules")
+        # A table that is replaced takes the jumps along: that is the firmware.
+        self.assertEqual(lost(lambda net: (net["iptables"]["mangle"]["PREROUTING"].pop(0), net["iptables"]["mangle"]["sing-box-cont-1"].clear())), "jumps")
+        # The core listens on another port after a reload, refills these chains when an address of the router changes, and others may add rules.
+        self.assertEqual(lost(lambda net: net["iptables"]["nat"].update({"sing-box-prerouting": ["-p tcp -j REDIRECT --to-ports 40001", "-j sing-box-local-7"]})), "")
+        self.assertEqual(lost(lambda net: net["iptables"]["mangle"]["sing-box-local-2"].clear()), "")
+        self.assertEqual(lost(lambda net: net["iptables"]["mangle"]["sing-box-cont-1"].append("-j ACCEPT")), "")
 
     def queue(self, total, handled, number=100):
         sequence = total + handled
