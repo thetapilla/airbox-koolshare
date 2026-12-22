@@ -417,6 +417,23 @@ class CoreTests(Router):
         self.sh('ab_give_up start "start service: port taken"')
         self.assertIn("\te\t核心连续启动失败\n", (self.run_dir / "log").read_text())
 
+    def test_a_core_waits_until_the_rules_of_the_run_before_are_gone(self):
+        # They could not be told apart from its own.
+        self.run_core({"term": False})
+        with self.state_of("net") as net:
+            net["rules_stay"] = True
+        self.service("stop")
+        self.assertEqual(self.locked("ab_start try").returncode, 0)
+        self.reach("gaveup")
+        self.assertEqual((self.reason(), self.core_calls("run")), (("try", "上次运行的规则还没能撤掉"), 1))
+        with self.state_of("net") as net:
+            net["rules_stay"] = False
+        self.service("start")
+        self.reach("running")
+        self.assertEqual((self.core_calls("run"), set(self.rules().values())), (2, {1}))
+        self.service("stop")
+        self.assertEqual((self.rules(), (self.run_dir / "net").exists()), ({}, False))
+
     def test_a_minute_task_that_does_not_register_is_told(self):
         (self.dir / "cru.broken").write_text("")
         self.run_core()
@@ -746,6 +763,15 @@ class CoreTests(Router):
         self.service("watch")
         self.assertEqual((self.core_calls("SIGHUP"), self.admitted()), (1, {"iptables": ["tun12"], "ip6tables": ["tun12"]}))
 
+    def test_the_old_name_of_the_tun_gets_nothing_through_during_a_reload(self):
+        # The core gives it up at once, and may take a while for its rule sets. Another program may use the name by then.
+        self.run_core({"slow": [[0, 0], [100000, 0]]})
+        self.assertEqual(self.admitted(), {"iptables": ["tun0"], "ip6tables": ["tun0"]})
+        self.lose("nat")
+        self.start('exec "$AIRBOX_ROOT/scripts/airbox_service" watch')
+        self.until(lambda: self.core_calls("SIGHUP") == 1, "the reload")
+        self.assertEqual(self.admitted(), {"iptables": [], "ip6tables": []})
+
     def test_a_core_that_cannot_restore_its_rules_is_restarted(self):
         self.run_core({"hup": False}, {}, {"after": 0, "exit": 1})
         self.lose("nat")
@@ -860,6 +886,15 @@ class CoreTests(Router):
         nat = lambda: [jump for jump in self.rules() if jump[1] == "nat"]
         self.lost_during_the_start(TUN, lambda: self.lose("nat"), nat)
         self.assertIn("iptables nat -A PREROUTING -j sing-box-prerouting", (self.run_dir / "hooks").read_text().splitlines())
+
+    def test_rules_deleted_during_the_start_are_noticed(self):
+        # fancyss is still busy with its own end when the user starts Airbox.
+        chain = lambda: self.load("net")["iptables"]["mangle"].get("sing-box-prerouting-prematch", [])
+
+        def delete():
+            with self.state_of("net") as net:
+                net["iptables"]["mangle"]["sing-box-prerouting-prematch"].pop(0)
+        self.lost_during_the_start(TUN, delete, lambda: len(chain()) == 2)
 
     def test_policy_rules_lost_during_the_start_are_noticed(self):
         def lose():

@@ -164,7 +164,9 @@ def iptables(args):
         if chains is None:
             return fail(3, f"can't initialize {tool} table `{table}': Table does not exist")
         command, chain, rule = args[0], args[1] if len(args) > 1 else None, " ".join(args[2:])
-        if command == "-S":
+        if command == "-S" and chain and chain not in chains:
+            return fail(1, "No chain/target/match by that name.")
+        elif command == "-S":
             shown = [chain] if chain else sorted(chains, key=lambda name: (name not in BUILT_IN[table], (BUILT_IN[table] + [name]).index(name), name))
             for name in shown:
                 print(f"-P {name} ACCEPT" if name in BUILT_IN[table] else f"-N {name}")

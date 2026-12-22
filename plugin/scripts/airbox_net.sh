@@ -1,8 +1,9 @@
 #!/bin/sh
 # The network around the core. sing-box installs its firewall and policy rules
 # itself and removes them when it stops. This file adds what the router needs:
-# an adapter for the firmware's iptables, the way back to the state before the
-# start, also after a crash, and the checks that notice a broken rule or queue.
+# an adapter for the firmware's iptables, a way through its filter for the tun,
+# the way back to the state before the start, also after a crash, and the checks
+# that notice a broken rule or queue.
 
 AB_TUN=${AIRBOX_TUN:-/dev/net/tun}
 # The software center's folder of additional iptables libraries.
@@ -26,6 +27,8 @@ AB_XT=${AIRBOX_XT:-/tmp/.xt}
 #    nothing but that mark, and would ask itself about the packet again, without
 #    an end. So it looks at no other bits than those that it uses in the marks of
 #    connections. Its next rules put the whole mark right.
+# They also note in RUN/made what the core puts into its chains. The first list
+# of its rules is measured by that: see ab_hooks_made.
 ab_wrapper() {
     local tool real wait
     mkdir -p "$RUN/bin"
@@ -66,10 +69,12 @@ while :; do
             esac;;
         *) $real $wait "\$@"; code=\$?;;
     esac
-    [ "\$code" = 4 ] && [ "\$tries" -lt 30 ] || exit "\$code"
+    [ "\$code" = 4 ] && [ "\$tries" -lt 30 ] || break
     tries=\$((tries + 1))
     usleep 100000
 done
+[ "\$code" != 0 ] || case "\$3 \$4" in "-A sing-box-local-"*) ;; "-A sing-box-"*) echo "$tool \$*" >>"$RUN/made";; esac
+exit "\$code"
 EOT
         chmod 700 "$RUN/bin/$tool"
     done
@@ -91,11 +96,10 @@ ab_ipt() {
 # Notes in RUN/plan what to expect from the core with its config: "queue N" for
 # its packet queue, "rules N" for the first of ten priorities of policy rules and
 # "rule N" for a single one, as far as a tun installs any, "family 4" and
-# "family 6" for the families of the addresses of a tun that routes, and "quiet"
-# when the log does not tell that the core has started. The core installs policy
-# rules only for those families. When the rules of the run before have stayed,
-# its plan goes to RUN/plan.old and its list of rules to RUN/hooks.old: they are
-# known by these. A run without a list counts as disturbed.
+# "family 6" for the families of the addresses of a tun that routes, "tproxy"
+# when one that redirects has an IPv6 address, and "quiet" when the log does not
+# tell that the core has started. The core installs policy rules only for those
+# families.
 #
 # A config has comments, as //, # and /* */, and a value may be on another line
 # than its name. The names that matter here are used nowhere else in a config, so
@@ -104,10 +108,6 @@ ab_ipt() {
 # matter are passed over, because a config may contain long lists. As the core,
 # it takes names in any case and with JSON escapes.
 ab_net_plan() {
-    if [ -f "$RUN/net" ] && [ -f "$RUN/plan" ]; then
-        cat "$RUN/plan" >>"$RUN/plan.old" || return 1
-        if [ -f "$RUN/hooks" ]; then cat "$RUN/hooks"; else echo disturbed; fi >>"$RUN/hooks.old" || return 1
-    fi
     awk '
         BEGIN {
             split("level disabled output auto_route auto_redirect auto_redirect_nfqueue iproute2_rule_index auto_redirect_iproute2_fallback_rule_index address", part, " ")
@@ -147,6 +147,7 @@ ab_net_plan() {
             if (tun["auto_redirect"] == "true") {
                 plan["queue " (tun["auto_redirect_nfqueue"] + 0 ? tun["auto_redirect_nfqueue"] + 0 : 100)] = 1
                 plan["rule 1"] = plan["rule " (tun["auto_redirect_iproute2_fallback_rule_index"] + 0 ? tun["auto_redirect_iproute2_fallback_rule_index"] + 0 : 32768)] = 1
+                if ("family 6" in tun) plan["tproxy"] = 1
             }
             split("", tun)
             owner = -1
@@ -195,7 +196,8 @@ ab_net_plan() {
                 # After an odd number of backslashes a quote belongs to the text.
                 text = part[++i]
                 while (i < count && match(part[i], /\\+$/) && RLENGTH % 2) text = text "\"" part[++i]
-                if (index(text, "\\")) text = decode(text)
+                # None that matters is longer than this, also when each letter is written as a number.
+                if (length(text) < 300 && index(text, "\\")) text = decode(text)
                 if (owner_name != "") note(owner_name, text)
                 else text = tolower(text)
                 if (!list) name = owner_name == "" && (text in wanted) ? text : ""
@@ -210,16 +212,13 @@ ab_net_plan() {
         }' "$RUN/config.json" >"$RUN/plan.new" && mv -f "$RUN/plan.new" "$RUN/plan"
 }
 
-# True when RUN/plan, or FILE, has a line of KIND.
+# True when RUN/plan has a line of KIND.
 ab_planned() {
-    local kind file=${2:-$RUN/plan}
-    [ -f "$file" ] || return 1
-    while read -r kind _; do [ "$kind" != "$1" ] || return 0; done <"$file"
+    local kind
+    [ -f "$RUN/plan" ] || return 1
+    while read -r kind _; do [ "$kind" != "$1" ] || return 0; done <"$RUN/plan"
     return 1
 }
-
-# True when the run has auto_redirect, or one before it whose rules stayed had.
-ab_redirected() { ab_planned queue || ab_planned queue "$RUN/plan.old"; }
 
 # Prints the kernel parameters that the core changes, as "NAME VALUE" lines.
 # The kernel answers only the first read of these files, so the shell's own
@@ -238,16 +237,12 @@ ab_rules_of() {
     case $list in "0:"*) printf '%s\n' "$list";; *) return 1;; esac
 }
 
-# Saves these parameters and the policy rules that are not the core's. Without
-# the whole list of the rules the core's could not be told later. While rules of
-# a run before stay, their notes stay too, and only the parameters are new: that
-# run's are back already.
+# Saves these parameters and the policy rules, which are not the core's, unless
+# they are saved already. Without the whole list of the rules the core's could
+# not be told later.
 ab_net_save() {
     local four six
-    if [ -f "$RUN/net" ]; then
-        grep -q '^ipv' "$RUN/net" || { ab_net_values; echo "ipv6_service $(nvram get ipv6_service)"; } >>"$RUN/net"
-        return
-    fi
+    [ ! -f "$RUN/net" ] || return 0
     four=$(ab_rules_of 4) && six=$(ab_rules_of 6) || return 1
     {
         ab_net_values
@@ -265,7 +260,7 @@ ab_net_save() {
 ab_net_restore() {
     local name value
     [ -f "$RUN/net" ] || return 0
-    [ -f "$RUN/plan" ] && ! ab_redirected || { echo "ipv6_service $(nvram get ipv6_service)"; ab_net_values; } | awk -v net="$RUN/net" '
+    [ -f "$RUN/plan" ] && ! ab_planned queue || { echo "ipv6_service $(nvram get ipv6_service)"; ab_net_values; } | awk -v net="$RUN/net" '
         BEGIN { while ((getline line < net) > 0) { split(line, part, " "); saved[part[1]] = part[2] } }
         $1 == "ipv6_service" { same = ($2 == saved[$1]); next }
         !($1 in saved) { next }
@@ -276,32 +271,31 @@ ab_net_restore() {
         while read -r name value; do echo "$value" >"$PROC/sys/net/$name"; done
     if [ "${1:-}" = keep ]; then
         grep -v '^ipv' "$RUN/net" >"$RUN/net.new" && mv -f "$RUN/net.new" "$RUN/net"
-    else rm -f "$RUN/net" "$RUN/plan.old" "$RUN/hooks.old"
+    else rm -f "$RUN/net"
     fi
 }
 
 # Puts the network back as it was before the start. Rules that stay keep the
-# notes about the start, so that they are known for the core's next time too.
+# notes about the start, by which they are known the next time.
 ab_net_back() {
     ab_rules_clear && ab_net_restore || { ab_net_restore keep; return 1; }
 }
 
 # Prints the core's chains as "iptables nat -N ..." lines, the jumps into them
 # as "iptables nat -A ..." and how many different rules each chain has as
-# "iptables nat rules CHAIN NUMBER". It fails when a table that the kernel has
-# cannot be listed: another program holds it for longer than the plugin tries.
-# The chains with the router's own addresses come without a number: the core
-# fills them anew when one changes. The listing of a table ends at a target
-# without a library. What else matters is listed chain by chain then. Only
-# auto_redirect has the core install chains: those of another program stay as
-# they are. With "old" it is about what has to go. The chains of a run before
-# whose rules stayed count then, too, as does the plugin's own chain, which
-# also comes with auto_route alone, and nothing is counted.
+# "iptables nat rules CHAIN NUMBER". The chains with the router's own addresses
+# come without a number: the core fills them anew when one changes. The listing
+# of a table ends at a target without a library. What else matters is listed
+# chain by chain then. Only auto_redirect has the core install chains: those of
+# another program stay as they are. With "all" it is about what has to go: the
+# plugin's own chain comes along, which auto_route alone has as well, and
+# nothing is counted. It fails when a table that the kernel has cannot be
+# listed, because another program holds it for longer than the plugin tries, and
+# prints what the others have.
 ab_core_rules() {
-    local tool table tables="nat mangle filter" ours="sing-box-" chain chains code found listing
-    if [ "${1:-}" != old ]; then ab_planned queue || return 0
-    elif ab_redirected; then ours="sing-box-|airbox-tun( |$)"
-    elif ab_planned rules || ab_planned rules "$RUN/plan.old"; then tables=filter ours="airbox-tun( |$)"
+    local tool table tables="nat mangle filter" redirect=1 failed=0 chain chains code found listing
+    if ab_planned queue; then :
+    elif [ "${1:-}" = all ] && ab_planned rules; then tables=filter redirect=0
     else return 0
     fi
     listing=$(
@@ -310,26 +304,30 @@ ab_core_rules() {
                 echo "# $tool $table"
                 found=$(ab_ipt "$tool" -t "$table" -S)
                 code=$?
-                [ "$code" != 4 ] || exit 1
+                [ "$code" != 4 ] || { failed=1; continue; }
                 printf '%s\n' "$found"
                 # 3: the kernel has no such table
                 [ "$code" != 0 ] && [ "$code" != 3 ] || continue
                 chains=
-                [ "${1:-}" = old ] || chains=$(printf '%s\n' "$found" | sed -n 's/^-N \(sing-box-[^ ]*\).*/\1/p')
+                [ "${1:-}" = all ] || chains=$(printf '%s\n' "$found" | sed -n 's/^-N \(sing-box-[^ ]*\).*/\1/p')
                 for chain in PREROUTING INPUT FORWARD OUTPUT POSTROUTING $chains; do
                     ab_ipt "$tool" -t "$table" -S "$chain"
-                    [ $? != 4 ] || exit 1
+                    [ $? != 4 ] || failed=1
                 done
             done
         done
-    ) || return 1
-    printf '%s\n' "$listing" | awk -v ours="$ours" -v old="${1:-}" '
-        BEGIN { chain = "^(" ours ")"; jump = " -j (" ours ")" }
+        exit "$failed"
+    ) || failed=1
+    printf '%s\n' "$listing" | awk -v redirect="$redirect" -v all="${1:-}" '
+        # The plugin has its chain in the table filter only.
+        function ours(chain) { return redirect && chain ~ /^sing-box-/ || all && at ~ / filter$/ && chain == "airbox-tun" }
         $1 == "#" { at = $2 " " $3; next }
         ($1 != "-N" && $1 != "-A") || seen[at, $0]++ { next }
-        $2 ~ chain ? $1 == "-N" : $0 ~ jump { print at, $0 }
-        old == "" && $1 == "-A" && $2 ~ /^sing-box-/ && $2 !~ /^sing-box-local-/ && !rules[at " rules " $2]++ { counted[++chains] = at " rules " $2 }
+        $1 == "-N" { if (ours($2)) print at, $0; next }
+        !ours($2) && match($0, / -j [^ ]+/) && ours(substr($0, RSTART + 4, RLENGTH - 4)) { print at, $0 }
+        !all && $2 ~ /^sing-box-/ && $2 !~ /^sing-box-local-/ && !rules[at " rules " $2]++ { counted[++chains] = at " rules " $2 }
         END { for (i = 1; i <= chains; i++) print counted[i], rules[counted[i]] }'
+    return "$failed"
 }
 
 # Prints the core's policy rules as "4 PRIORITY RULE" and "6 PRIORITY RULE"
@@ -339,46 +337,34 @@ ab_core_rules() {
 # program may add rules of the same priority later. A family that the list has
 # none of is then one that the core installs nothing in, unless the tun has an
 # address there. In a family that the tun has no address of, the core installs
-# only the rule with which strict_route closes it. With "old" the priorities of
-# a run before whose rules stayed count too, by its plan and its list.
+# only the rule with which strict_route closes it.
 ab_core_policy() {
     local four six
     [ -f "$RUN/net" ] && [ -f "$RUN/plan" ] || return 0
     four=$(ab_rules_of 4) && six=$(ab_rules_of 6) || return 1
-    printf '# 4\n%s\n# 6\n%s\n' "$four" "$six" | awk -v plan="$RUN/plan" -v hooks="${1:-$RUN/hooks}" -v net="$RUN/net" \
-            -v older="${2:+$RUN/plan.old}" -v olds="${2:+$RUN/hooks.old}" '
-        function read_plan(file, first, single, covered,   line, part) {
-            while ((getline line < file) > 0) {
+    printf '# 4\n%s\n# 6\n%s\n' "$four" "$six" | awk -v plan="$RUN/plan" -v hooks="${1:-$RUN/hooks}" -v net="$RUN/net" '
+        BEGIN {
+            while ((getline line < plan) > 0) {
                 split(line, part, " ")
                 if (part[1] == "rules") first[part[2]] = 1
                 if (part[1] == "rule") single[part[2]] = 1
-                if (part[1] == "family") { covered[part[2]] = 1; covered["told"] = 1 }
+                if (part[1] == "family") { covered[part[2]] = 1; told = 1 }
             }
-        }
-        function read_list(file, known, noted,   line) {
-            while ((getline line < file) > 0) {
-                if (line == "disturbed") noted["disturbed"] = 1
-                else noted["listed"] = 1
+            while ((getline line < hooks) > 0) {
+                if (line != "disturbed") listed = 1
                 if (line ~ /^[46] /) { known[line] = 1; noted[substr(line, 1, 1)] = 1 }
             }
-            # Several runs before, one of them without a whole list
-            if ("disturbed" in noted && file == olds) split("", noted)
-        }
-        BEGIN {
-            read_plan(plan, first, single, covered)
-            read_list(hooks, known, noted)
-            if (older != "") { read_plan(older, first_old, single_old, covered_old); read_list(olds, known_old, noted_old) }
             while ((getline line < net) > 0) saved[line] = 1
         }
-        function within(priority, first, single,   start) {
+        function within(priority,   start) {
             for (start in first) if (priority >= start + 0 && priority <= start + 10) return 1
             return priority in single
         }
-        function claimed(text, family, known, noted, covered) {
+        function claimed(text, family) {
             if (text in known) return 1
             if (family in noted) return 0
-            if (!("told" in covered) || family in covered) return 1
-            return !("listed" in noted) && text ~ / unreachable$/
+            if (!told || family in covered) return 1
+            return !listed && text ~ / unreachable$/
         }
         $1 == "#" { family = $2; next }
         $0 == "" { next }
@@ -391,22 +377,23 @@ ab_core_policy() {
             # As ab_hooks writes it. Only at the priority 1 the core picks a new table each time.
             text = family " " priority " " $0
             if (priority == 1) sub(/lookup [0-9]+/, "lookup", text)
-            if (within(priority, first, single) && claimed(text, family, known, noted, covered) ||
-                within(priority, first_old, single_old) && claimed(text, family, known_old, noted_old, covered_old)) print family, priority, $0
+            if (within(priority) && claimed(text, family)) print family, priority, $0
         }'
 }
 
-# Removes everything that the core installed, and nothing else. Fails when some
-# of it stays, or when the rules cannot be listed.
+# Removes everything that the core installed, and the plugin's own chain, and
+# nothing else. Fails when some of it stays, or when the rules cannot be listed.
+# RUN/gone keeps the policy rules that went until the tables that they named are
+# seen to as well.
 ab_rules_clear() {
     local left=3 tool table kind rule family priority code=0 redirect=0 listed list
-    : >"$RUN/gone"
+    : >>"$RUN/gone"
     # It looks again afterwards: a program that had read a table before and
     # writes it back now brings the jumps back.
     while
         listed=1
-        ab_core_rules old >"$RUN/rules" || listed=0
-        ab_core_policy "" old >"$RUN/policy" || listed=0
+        ab_core_rules all >"$RUN/rules" || listed=0
+        ab_core_policy >"$RUN/policy" || listed=0
         [ -s "$RUN/rules" ] || [ -s "$RUN/policy" ] || [ "$listed" = 0 ]
     do
         if [ "$left" = 0 ]; then
@@ -432,12 +419,15 @@ ab_rules_clear() {
         done
         [ "$listed" = 1 ] || usleep 200000
     done
+    rm -f "$RUN/rules" "$RUN/policy"
     # The routing tables have random numbers that only the rules know. When the
     # firmware cleared the rules first, no rule names the table any more, but only
     # the core picks numbers as large as that, and only for auto_redirect. Tables
     # with a name, and those that a rule still names, are not the core's. Without
-    # the whole list of the rules nobody can tell.
-    ! ab_redirected || redirect=1
+    # the whole list of the rules nobody can tell, and a table of the firewall that
+    # cannot be listed may still have a jump whose packets go there.
+    [ "$listed" = 1 ] || return 1
+    ! ab_planned queue || redirect=1
     for family in 4 6; do
         list=$(ab_rules_of "$family") || continue
         [ -n "$list" ] || continue
@@ -450,7 +440,7 @@ ab_rules_clear() {
                 END { for (number in found) if (!(number in named)) print number }' |
             while read -r table; do ip "-$family" route flush table "$table" 2>/dev/null; done
     done
-    rm -f "$RUN/rules" "$RUN/policy" "$RUN/gone"
+    rm -f "$RUN/gone"
     return "$code"
 }
 
@@ -519,45 +509,66 @@ ab_hooks_lost() {
     [ -n "$AB_LOST" ]
 }
 
+# True when no chain of the core has fewer rules, by RUN/hooks, than the core has
+# put into it, by the notes of the wrapper. Another program may have deleted some
+# before anybody has looked.
+ab_hooks_made() {
+    [ ! -f "$RUN/made" ] || awk '
+        FILENAME == ARGV[1] { if ($3 == "rules") number[$1, $2, $4] = $5; next }
+        !seen[$0]++ { made[$1, $3, $5]++ }
+        END { for (chain in made) if (number[chain] + 0 < made[chain]) exit 1 }' "$RUN/hooks" "$RUN/made"
+}
+
 # Prints the tuns that the core routes into, as "4 NAME" and "6 NAME" lines for
-# the families. The kernel tells which interfaces the core has open, and the
-# core's policy rules name the routing tables that lead into the tuns. The
-# interface of a WireGuard endpoint, through which others may come in, is only
-# among the former.
+# the families, and fails when not all lists came. The kernel tells which
+# interfaces the core has open, and the core's policy rules name the routing
+# tables that lead into the tuns. The interface of a WireGuard endpoint, through
+# which others may come in, is only among the former. The main table leads
+# everywhere. A name that ends with a plus sign means many names to iptables.
 ab_tuns() {
-    local open family table
+    local open rules family table
+    rules=$(ab_core_policy) || return 1
+    [ -n "$rules" ] || return 0
     open=$(grep -hs '^iff:' "$PROC/$AB_PID"/fdinfo/*)
     [ -n "$open" ] || return 0
     {
         printf '%s\n' "$open"
-        ab_core_policy | sed -n 's/^\([46]\) .* lookup \([0-9][0-9]*\).*/\1 \2/p' | sort -u |
-            while read -r family table; do echo "# $family"; ip "-$family" route show table "$table" 2>/dev/null; done
+        printf '%s\n' "$rules" | sed -n 's/^\([46]\) .* lookup \([^ ]*\).*/\1 \2/p' | sort -u | while read -r family table; do
+            case $table in local|main|default) continue;; esac
+            echo "# $family"
+            ip "-$family" route show table "$table" 2>/dev/null || echo failed
+        done
     } | awk '
-        $1 == "iff:" { open[$2] = 1; next }
+        $1 == "iff:" { if ($2 !~ /\+$/) open[$2] = 1; next }
         $1 == "#" { family = $2; next }
-        $1 != "local" { for (i = 1; i < NF; i++) if ($i == "dev" && ($(i + 1) in open)) print family, $(i + 1) }' | sort -u
+        $1 == "failed" { failed = 1; next }
+        $1 != "local" { for (i = 1; i < NF; i++) if ($i == "dev" && ($(i + 1) in open) && !seen[family, $(i + 1)]++) print family, $(i + 1) }
+        END { exit failed }'
 }
 
 # Lets what comes out of these tuns, or goes into them, pass the firmware's
 # filter. INPUT and FORWARD end with a rule that drops every new flow that they
 # do not know: an answer from an address that the device has not asked, for one,
 # and over IPv6 whatever a device sends into the tun. The core cares for that on
-# Android and OpenWrt only. The jump goes in front of this last rule, so that
-# what the firmware forbids before it, as its parental controls do, stays
-# forbidden. While all is in place, nothing is changed. With "new" the core has
-# started or loaded anew, and its tuns may have other names. Without any name it
-# looks for them each time: a list may not have come before.
+# Android and OpenWrt only. The jump goes right before this last rule, so that
+# whatever the firmware forbids, as its parental controls do, stays forbidden.
+# While all is in place, nothing is changed. RUN/tuns has the names. They are
+# looked for once, and again with "new", when the core has started or loaded
+# anew, or when not all lists came. The caller has set AB_PID.
 ab_admit() {
-    local tool family=4 tuns listing change changes tries
-    [ -z "${1:-}" ] && [ -s "$RUN/tuns" ] || ab_tuns >"$RUN/tuns"
+    local tool family=4 tuns listing change changes tries again= changed= core=$AB_PID
+    if [ -n "${1:-}" ] || [ ! -f "$RUN/tuns" ]; then ab_tuns >"$RUN/tuns" || again=1; fi
     for tool in iptables ip6tables; do
-        tuns=$(sed -n "s/^$family //p" "$RUN/tuns")
+        tuns=$(echo $(sed -n "s/^$family //p" "$RUN/tuns"))
         family=6 tries=0
         [ -n "$tuns" ] || continue
         # It looks again afterwards: another program may have written the table back as it was before.
-        while [ "$tries" -lt 3 ] && listing=$(ab_ipt "$tool" -t filter -S); do
+        while [ "$tries" -lt 3 ]; do
             tries=$((tries + 1))
-            changes=$(printf '%s\n' "$listing" | awk -v tuns="$(echo $tuns)" '
+            # The listing ends at a target without a library, which may be in a chain that does not matter.
+            listing=$(ab_ipt "$tool" -t filter -S) ||
+                listing=$(ab_ipt "$tool" -t filter -S INPUT && ab_ipt "$tool" -t filter -S FORWARD && { ab_ipt "$tool" -t filter -S airbox-tun || :; }) || break
+            changes=$(printf '%s\n' "$listing" | awk -v tuns="$tuns" '
                 BEGIN {
                     count = split(tuns, name, " ")
                     for (i = 1; i <= count; i++) wanted = wanted "-A airbox-tun -i " name[i] " -j ACCEPT\n-A airbox-tun -o " name[i] " -j ACCEPT\n"
@@ -566,21 +577,39 @@ ab_admit() {
                 $0 == "-N airbox-tun" { there = 1 }
                 $1 != "-A" { next }
                 $2 == "airbox-tun" { found = found $0 "\n" }
-                $3 " " $4 == "-j airbox-tun" { jumps[$2]++; if (!last[$2]) passes[$2] = 1; next }
+                $3 " " $4 == "-j airbox-tun" { jumps[$2]++; before[$2] = rules[$2] + 0; next }
                 { rules[$2]++; if (!last[$2] && $3 == "-j" && $4 ~ /^(DROP|REJECT|logdrop)$/) last[$2] = rules[$2] }
                 END {
                     if (found != wanted) printf "%s airbox-tun\n%s", there ? "-F" : "-N", wanted
                     split("INPUT FORWARD", base, " ")
                     for (i = 1; i <= 2; i++) {
                         at = base[i]
-                        if (jumps[at] == 1 && passes[at]) continue
+                        place = last[at] ? last[at] : rules[at] + 1
+                        if (jumps[at] == 1 && before[at] + 1 == place) continue
                         while (jumps[at]-- > 0) print "-D", at, "-j airbox-tun"
-                        print "-I", at, last[at] ? last[at] : rules[at] + 1, "-j airbox-tun"
+                        print "-I", at, place, "-j airbox-tun"
                     }
                 }')
             [ -n "$changes" ] || break
+            changed=1
             printf '%s\n' "$changes" | while read -r change; do ab_ipt "$tool" -t filter $change || break; done
         done
+    done
+    [ -z "$again" ] || rm -f "$RUN/tuns"
+    # The guard clears up without the lock when the core ends. What has come after that would stay.
+    [ -z "$changed" ] || { ab_core && [ "$AB_PID" = "$core" ]; } || ab_expel
+}
+
+# Closes this way again. The core gives its tun up when it loads anew, and
+# another program may get the name meanwhile.
+ab_expel() {
+    local tool chain
+    rm -f "$RUN/tuns"
+    for tool in iptables ip6tables; do
+        for chain in INPUT FORWARD; do
+            while ab_ipt "$tool" -t filter -D "$chain" -j airbox-tun; do :; done
+        done
+        ab_ipt "$tool" -t filter -F airbox-tun && ab_ipt "$tool" -t filter -X airbox-tun
     done
 }
 
@@ -640,7 +669,7 @@ ab_kernel_lacks() {
 # firmware does not load its module by itself. The plan tells about the tun.
 ab_kernel_ipv6() {
     local tries
-    grep -q '^queue ' "$RUN/plan" && grep -qx 'family 6' "$RUN/plan" || return 0
+    ab_planned tproxy || return 0
     for tries in 1 2; do
         grep -qx TPROXY "$PROC/net/ip6_tables_targets" 2>/dev/null && return 0
         [ "$tries" = 2 ] || modprobe xt_TPROXY 2>/dev/null

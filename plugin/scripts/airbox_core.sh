@@ -182,10 +182,11 @@ ab_settle() {
 # Notes in RUN/hooks which rules the core has installed. EVENTS is the number of
 # firewall events before it began. One that came later may have taken rules
 # along. The line for that is never found among the rules, so the next check
-# reloads the core. With "whole" the list also has to have at least what the
-# core always installs: the firmware may have taken rules away before it ran
-# the hook. After a reload the list is what it is. A list of the policy rules
-# that did not come counts as disturbed too.
+# reloads the core. So it is when a chain has fewer rules than the core put there.
+# With "whole" the list also has to have at least what the core always installs:
+# the firmware may have taken rules away before it ran the hook. After a reload
+# the list is what it is. A list of the policy rules that did not come counts as
+# disturbed too.
 ab_hooks_note() {
     local listed=1
     # The list from before must not decide which rules belong to the core.
@@ -193,7 +194,7 @@ ab_hooks_note() {
     mv -f "$RUN/hooks.new" "$RUN/hooks"
     ab_events
     AB_DISTURBED=0
-    [ "$listed" = 1 ] && [ "$AB_EVENTS" = "$1" ] && { [ "${2:-}" != whole ] || ab_hooks_whole; } || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
+    [ "$listed" = 1 ] && [ "$AB_EVENTS" = "$1" ] && ab_hooks_made && { [ "${2:-}" != whole ] || ab_hooks_whole; } || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
 }
 
 # The guard
@@ -227,9 +228,12 @@ ab_config_copy() {
 }
 
 # Gets everything ready for a start. When something is in the way, AB_REASON says
-# what. Without a reason it did not work this time, and AB_TEXT says what.
+# what. Without a reason it did not work this time, and AB_TEXT says what. Rules
+# of the run before have to go first, also those that a guard left which was
+# killed: they could not be told from what the core is about to install.
 ab_prepare() {
     AB_REASON= AB_TEXT=
+    [ ! -f "$RUN/net" ] || ab_net_back || { AB_TEXT="上次运行的规则还没能撤掉"; return 1; }
     # The page may be giving the config another name at this moment.
     if ! ab_config_copy && { ab_pause 1; ! ab_config_copy; }; then
         [ -n "$AB_ACTIVE" ] && AB_TEXT="读不到 $AB_ACTIVE" || AB_REASON=no_config
@@ -283,7 +287,7 @@ ab_core_run() {
     AB_RUN=$run
     echo "$run" >"$RUN/run"
     # What the last core installed tells nothing about this one.
-    rm -f "$RUN/started" "$RUN/fatal" "$RUN/hooks" "$RUN/tuns" "$RUN"/exit.*
+    rm -f "$RUN/started" "$RUN/fatal" "$RUN/hooks" "$RUN/made" "$RUN/tuns" "$RUN"/exit.*
     { read -r end </proc/sys/kernel/random/uuid; } 2>/dev/null
     end="$run $end"
     ab_events
@@ -358,10 +362,10 @@ ab_guard_run() {
     ulimit -n 65536 2>/dev/null
     [ "$1" != boot ] || ab_wait_for_network
     while :; do
-        # A guard that was killed leaves the network as it is.
-        [ ! -f "$RUN/net" ] || ab_net_back
         ab_phase_set starting
-        if ab_prepare; then ab_core_run
+        if ab_prepare; then
+            ab_core_run
+            [ ! -f "$RUN/net" ] || ab_net_back
         elif [ -n "$AB_REASON" ]; then
             ab_give_up "$AB_REASON" "$AB_TEXT"
             return
@@ -370,8 +374,6 @@ ab_guard_run() {
             ab_uptime
             AB_BEGAN=$AB_UPTIME
         fi
-        # Without the notes about the start no core of this run has installed anything.
-        [ ! -f "$RUN/net" ] || ab_net_back
         case $AB_TEXT in "read config"*|"decode config"*|"create service"*|*" is deprecated in sing-box "*) ab_give_up config "$AB_TEXT"; return;; esac
         [ "$AB_TRY" = 0 ] || { ab_give_up try "$AB_TEXT"; return; }
         [ $((AB_UPTIME - AB_BEGAN)) -lt 600 ] || failures=0
@@ -444,11 +446,11 @@ ab_started() {
 ab_files_clear() {
     local name
     rm -rf "${RUN:?}/bin"
-    for name in backlog config.json core events fatal hooks.new logger recheck run started stop tuns; do
+    for name in backlog config.json core events fatal hooks.new logger made recheck run started stop tuns; do
         rm -f "${RUN:?}/$name"
     done
     rm -f "${RUN:?}"/exit.*
-    [ -f "$RUN/net" ] || rm -f "$RUN/plan" "$RUN/plan.old" "$RUN/hooks" "$RUN/hooks.old"
+    [ -f "$RUN/net" ] || rm -f "$RUN/plan" "$RUN/hooks" "$RUN/gone"
 }
 
 # Ends processes and waits until they are gone. Those that do not react within
@@ -583,8 +585,7 @@ ab_repair() {
     { read -r AB_RUN <"$RUN/run"; } 2>/dev/null
     ab_phase
     [ "$AB_PHASE" = running ] && ab_core || return 0
-    ab_admit
-    ab_hooks_lost || return 0
+    ab_hooks_lost || { ab_admit; return 0; }
     while [ "$tries" -lt 3 ]; do
         tries=$((tries + 1))
         if [ "$AB_LOST" = rules ]; then ab_log warn "别的程序删掉了核心的一部分规则，正在补回"
@@ -593,7 +594,8 @@ ab_repair() {
         ab_events
         events=$AB_EVENTS
         ab_queue
-        rm -f "$RUN/started"
+        ab_expel
+        rm -f "$RUN/started" "$RUN/made"
         kill -HUP "$AB_PID"
         if ab_settle 20 "$AB_BOUND" "$AB_LISTENER"; then
             # What was noted after an undisturbed start stays the measure.

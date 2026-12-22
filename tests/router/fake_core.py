@@ -148,6 +148,10 @@ def run(path, rejects, fails):
             queue(pid=os.getpid())
             with State("net") as net:
                 network.install(net, tables=plan.get("only"), tun=name, **numbers)
+                # The wrapper of iptables notes the same.
+                with open(os.environ["RUN"] + "/made", "a") as made:
+                    made.writelines(f"{tool} -t {table} -A {chain} {rule}\n" for tool in ("iptables", "ip6tables") for table, chains in net[tool].items()
+                                    for chain, rules in chains.items() if chain.startswith("sing-box-") and "-local-" not in chain for rule in rules)
             for name in os.listdir(f"{PROC}/sys/net/ipv4/conf"):
                 with open(f"{PROC}/sys/net/ipv4/conf/{name}/rp_filter", "w") as out:
                     out.write("0\n")
