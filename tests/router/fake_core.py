@@ -13,6 +13,7 @@ change one run each:
     hang: true                it installs its rules and never gets any further
     hup, term: false          it ignores the signal
     only: [TABLE, ...]        its auto_redirect installs jumps in these tables only
+    names: [NAME, ...]        what its tun is called after the start, and then after each reload (default: tun0)
     occupy: [PATH, ...]       these paths become folders, so that no file can be written there: as on a full storage
     linger: true              a process of its own keeps its output open after it has ended, as a core that hangs
                               in the kernel would
@@ -25,6 +26,7 @@ whether it FAILS to start.
 """
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -68,6 +70,16 @@ def queue(total=0, handled=0, pid=None):
     kernel("netfilter/nfnetlink_queue", f"  100 {pid:6} {total:5} 2 65531     0     0 {total + handled:8}  1\n" if pid else "")
 
 
+def interfaces(*names):
+    """The files that this process has open, as the kernel lists them: for a tun with its name."""
+    folder = f"{PROC}/{os.getpid()}/fdinfo"
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    for number, text in enumerate(["", *(f"iff:\t{name}\n" for name in names)], 3):
+        with open(f"{folder}/{number}", "w") as out:
+            out.write("pos:\t0\nflags:\t0104002\nmnt_id:\t9\n" + text)
+
+
 def clock():
     with open(f"{PROC}/uptime") as source:
         return float(source.read().split()[0])
@@ -107,7 +119,7 @@ def run(path, rejects, fails):
     if plan.get("linger"):
         subprocess.Popen(["sleep", "600"])
     numbers = {"redirect": str(100000 + os.getpid())}
-    received, loads = [], list(plan.get("slow", []))
+    received, loads, names = [], list(plan.get("slow", [])), list(plan.get("names", []))
 
     def load(seconds):
         end = clock() + seconds
@@ -125,15 +137,17 @@ def run(path, rejects, fails):
         before, after = loads.pop(0) if loads else (0, 0)
         load(before)
         say("network: updated default interface ppp0, index 28")
+        name = names.pop(0) if names else "tun0"
+        interfaces(*[name] if tun else [])
         if tun and not redirects:
             with State("net") as net:
-                network.install_routes(net)
+                network.install_routes(net, name)
         if redirects:
             if os.environ.get("DISABLE_NFTABLES") != "1" or subprocess.run(["iptables", "-w", "-t", "nat", "-S"], stdout=subprocess.DEVNULL).returncode:
                 fatal("start service: start inbound/tun[tun-in]: iptables nat table is required")
             queue(pid=os.getpid())
             with State("net") as net:
-                network.install(net, tables=plan.get("only"), **numbers)
+                network.install(net, tables=plan.get("only"), tun=name, **numbers)
             for name in os.listdir(f"{PROC}/sys/net/ipv4/conf"):
                 with open(f"{PROC}/sys/net/ipv4/conf/{name}/rp_filter", "w") as out:
                     out.write("0\n")
@@ -142,6 +156,7 @@ def run(path, rejects, fails):
             say("sing-box started (0.10s)")
 
     def end(quick=False):
+        interfaces()
         with State("net") as net:
             network.remove(net, **numbers)
         if not quick:

@@ -709,6 +709,43 @@ class CoreTests(Router):
         self.assertIn("别的程序删掉了核心的一部分规则，正在补回", log)
         self.assertNotIn("固件重建了防火墙", log)
 
+    def admitted(self):
+        """The interfaces that the filter lets through, by family. All of it has to be in its place."""
+        found = {}
+        for tool in ("iptables", "ip6tables"):
+            chains = self.load("net")[tool]["filter"]
+            rules = chains.get("airbox-tun", [])
+            names = [rule.split()[1] for rule in rules[::2]]
+            whole = rules == [f"{way} {name} -j ACCEPT" for name in names for way in ("-i", "-o")]
+            found[tool] = names if whole and all(chains[chain].count("-j airbox-tun") == 1 for chain in ("INPUT", "FORWARD")) else []
+        return found
+
+    def test_the_filter_lets_the_tun_through_while_the_core_runs(self):
+        # With auto_route alone the core installs nothing in the firewall, so a rebuilt one is no reason to reload it.
+        for tun, reloads in ((TUN, 1), ({"type": "tun", "auto_route": True}, 0)):
+            with self.subTest(tun):
+                self.level("info", tun=tun)
+                before, signals = self.load("net"), self.core_calls("SIGHUP")
+                self.run_core()
+                self.assertEqual(self.admitted(), {"iptables": ["tun0"], "ip6tables": ["tun0"]})
+                self.lose("filter")
+                self.lose("filter", "ip6tables")
+                self.service("start_nat")
+                self.until(lambda: self.admitted() == {"iptables": ["tun0"], "ip6tables": ["tun0"]}, "the way out of the tun")
+                self.until(lambda: not [line for line in self.processes() if "airbox_service recheck" in line], "the rechecks")
+                self.assertEqual((self.admitted(), self.core_calls("SIGHUP") - signals), ({"iptables": ["tun0"], "ip6tables": ["tun0"]}, reloads))
+                self.service("stop")
+                after = self.load("net")
+                for tool in ("iptables", "ip6tables"):
+                    self.assertEqual((after[tool]["filter"], after[tool]["mangle"]), ({"INPUT": [], "FORWARD": [], "OUTPUT": []}, before[tool]["mangle"]))
+                self.store("net", before)
+
+    def test_a_tun_with_another_name_after_a_reload_gets_through(self):
+        self.run_core({"names": ["tun0", "tun12"]})
+        self.lose("nat")
+        self.service("watch")
+        self.assertEqual((self.core_calls("SIGHUP"), self.admitted()), (1, {"iptables": ["tun12"], "ip6tables": ["tun12"]}))
+
     def test_a_core_that_cannot_restore_its_rules_is_restarted(self):
         self.run_core({"hup": False}, {}, {"after": 0, "exit": 1})
         self.lose("nat")

@@ -19,12 +19,13 @@ ROUTE_ONLY = [[9000, f"from all to 172.19.0.0/30 lookup {TUN_TABLE}"], [9001, "f
               [9002, f"not from all dport 53 lookup {TUN_TABLE}"], [9010, "from all nop"]]
 
 
-def install_routes(net):
+def install_routes(net, tun="tun0"):
     for family in "46":
         net["rules" + family] += ROUTE_ONLY
+    net["routes"][TUN_TABLE] = [f"default via 172.19.0.2 dev {tun}"]
 
 
-def install(net, tables=None, **numbers):
+def install(net, tables=None, tun="tun0", **numbers):
     """Add the rules to the state "net" of the stand-ins, in all tables or in TABLES."""
     for tool, found in (("iptables", CHAINS), ("ip6tables", {name: CHAINS[name] for name in ("mangle", "filter")})):
         for table, chains in found.items():
@@ -38,6 +39,7 @@ def install(net, tables=None, **numbers):
     for family in "46":
         net["rules" + family] += policy(**numbers)
     net["routes"][numbers.get("redirect", REDIRECT_TABLE)] = ["local 127.0.0.1 dev br0"]
+    net["routes"][TUN_TABLE] = [f"default via 172.19.0.2 dev {tun}"]
 
 
 def remove(net, **numbers):
@@ -50,7 +52,8 @@ def remove(net, **numbers):
                 chains[chain] = [rule for rule in rules if " -j sing-box-" not in " " + rule]
     for family in "46":
         net["rules" + family] = [rule for rule in net["rules" + family] if rule not in policy(**numbers) + ROUTE_ONLY]
-    net["routes"].pop(numbers.get("redirect", REDIRECT_TABLE), None)
+    for table in (numbers.get("redirect", REDIRECT_TABLE), TUN_TABLE):
+        net["routes"].pop(table, None)
 
 
 def jumps(net):

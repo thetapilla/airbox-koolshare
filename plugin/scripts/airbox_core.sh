@@ -283,7 +283,7 @@ ab_core_run() {
     AB_RUN=$run
     echo "$run" >"$RUN/run"
     # What the last core installed tells nothing about this one.
-    rm -f "$RUN/started" "$RUN/fatal" "$RUN/hooks" "$RUN"/exit.*
+    rm -f "$RUN/started" "$RUN/fatal" "$RUN/hooks" "$RUN/tuns" "$RUN"/exit.*
     { read -r end </proc/sys/kernel/random/uuid; } 2>/dev/null
     end="$run $end"
     ab_events
@@ -297,6 +297,7 @@ ab_core_run() {
     echo "$job" >"$RUN/logger"
     if ab_settle "$AB_START_LIMIT"; then
         ab_hooks_note "$events" whole
+        ! ab_core || ab_admit new
         ab_phase_set running
         AB_BEGAN=$AB_UPTIME
         AB_TRY=0
@@ -443,7 +444,7 @@ ab_started() {
 ab_files_clear() {
     local name
     rm -rf "${RUN:?}/bin"
-    for name in backlog config.json core events fatal hooks.new logger recheck run started stop; do
+    for name in backlog config.json core events fatal hooks.new logger recheck run started stop tuns; do
         rm -f "${RUN:?}/$name"
     done
     rm -f "${RUN:?}"/exit.*
@@ -575,12 +576,15 @@ ab_apply() {
     ab_restart
 }
 
-# Has a running core install its rules anew when some are missing.
+# Has a running core install its rules anew when some are missing. The plugin's
+# own need no reload.
 ab_repair() {
     local tries=0 events
     { read -r AB_RUN <"$RUN/run"; } 2>/dev/null
     ab_phase
-    [ "$AB_PHASE" = running ] && ab_core && ab_hooks_lost || return 0
+    [ "$AB_PHASE" = running ] && ab_core || return 0
+    ab_admit
+    ab_hooks_lost || return 0
     while [ "$tries" -lt 3 ]; do
         tries=$((tries + 1))
         if [ "$AB_LOST" = rules ]; then ab_log warn "别的程序删掉了核心的一部分规则，正在补回"
@@ -594,6 +598,7 @@ ab_repair() {
         if ab_settle 20 "$AB_BOUND" "$AB_LISTENER"; then
             # What was noted after an undisturbed start stays the measure.
             ! grep -qx disturbed "$RUN/hooks" || ab_hooks_note "$events"
+            ab_admit new
             ab_hooks_lost || return 0
             AB_LOADING=0
         fi

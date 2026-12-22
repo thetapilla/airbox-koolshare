@@ -295,13 +295,18 @@ ab_net_back() {
 # without a library. What else matters is listed chain by chain then. Only
 # auto_redirect has the core install chains: those of another program stay as
 # they are. With "old" it is about what has to go. The chains of a run before
-# whose rules stayed count then, too, and nothing is counted.
+# whose rules stayed count then, too, as does the plugin's own chain, which
+# also comes with auto_route alone, and nothing is counted.
 ab_core_rules() {
-    local tool table chain chains code found listing
-    if [ "${1:-}" = old ]; then ab_redirected; else ab_planned queue; fi || return 0
+    local tool table tables="nat mangle filter" ours="sing-box-" chain chains code found listing
+    if [ "${1:-}" != old ]; then ab_planned queue || return 0
+    elif ab_redirected; then ours="sing-box-|airbox-tun( |$)"
+    elif ab_planned rules || ab_planned rules "$RUN/plan.old"; then tables=filter ours="airbox-tun( |$)"
+    else return 0
+    fi
     listing=$(
         for tool in iptables ip6tables; do
-            for table in nat mangle filter; do
+            for table in $tables; do
                 echo "# $tool $table"
                 found=$(ab_ipt "$tool" -t "$table" -S)
                 code=$?
@@ -318,10 +323,11 @@ ab_core_rules() {
             done
         done
     ) || return 1
-    printf '%s\n' "$listing" | awk -v old="${1:-}" '
+    printf '%s\n' "$listing" | awk -v ours="$ours" -v old="${1:-}" '
+        BEGIN { chain = "^(" ours ")"; jump = " -j (" ours ")" }
         $1 == "#" { at = $2 " " $3; next }
         ($1 != "-N" && $1 != "-A") || seen[at, $0]++ { next }
-        $2 ~ /^sing-box-/ ? $1 == "-N" : / -j sing-box-/ { print at, $0 }
+        $2 ~ chain ? $1 == "-N" : $0 ~ jump { print at, $0 }
         old == "" && $1 == "-A" && $2 ~ /^sing-box-/ && $2 !~ /^sing-box-local-/ && !rules[at " rules " $2]++ { counted[++chains] = at " rules " $2 }
         END { for (i = 1; i <= chains; i++) print counted[i], rules[counted[i]] }'
 }
@@ -511,6 +517,71 @@ ab_hooks_lost() {
             print lost
         }')
     [ -n "$AB_LOST" ]
+}
+
+# Prints the tuns that the core routes into, as "4 NAME" and "6 NAME" lines for
+# the families. The kernel tells which interfaces the core has open, and the
+# core's policy rules name the routing tables that lead into the tuns. The
+# interface of a WireGuard endpoint, through which others may come in, is only
+# among the former.
+ab_tuns() {
+    local open family table
+    open=$(grep -hs '^iff:' "$PROC/$AB_PID"/fdinfo/*)
+    [ -n "$open" ] || return 0
+    {
+        printf '%s\n' "$open"
+        ab_core_policy | sed -n 's/^\([46]\) .* lookup \([0-9][0-9]*\).*/\1 \2/p' | sort -u |
+            while read -r family table; do echo "# $family"; ip "-$family" route show table "$table" 2>/dev/null; done
+    } | awk '
+        $1 == "iff:" { open[$2] = 1; next }
+        $1 == "#" { family = $2; next }
+        $1 != "local" { for (i = 1; i < NF; i++) if ($i == "dev" && ($(i + 1) in open)) print family, $(i + 1) }' | sort -u
+}
+
+# Lets what comes out of these tuns, or goes into them, pass the firmware's
+# filter. INPUT and FORWARD end with a rule that drops every new flow that they
+# do not know: an answer from an address that the device has not asked, for one,
+# and over IPv6 whatever a device sends into the tun. The core cares for that on
+# Android and OpenWrt only. The jump goes in front of this last rule, so that
+# what the firmware forbids before it, as its parental controls do, stays
+# forbidden. While all is in place, nothing is changed. With "new" the core has
+# started or loaded anew, and its tuns may have other names. Without any name it
+# looks for them each time: a list may not have come before.
+ab_admit() {
+    local tool family=4 tuns listing change changes tries
+    [ -z "${1:-}" ] && [ -s "$RUN/tuns" ] || ab_tuns >"$RUN/tuns"
+    for tool in iptables ip6tables; do
+        tuns=$(sed -n "s/^$family //p" "$RUN/tuns")
+        family=6 tries=0
+        [ -n "$tuns" ] || continue
+        # It looks again afterwards: another program may have written the table back as it was before.
+        while [ "$tries" -lt 3 ] && listing=$(ab_ipt "$tool" -t filter -S); do
+            tries=$((tries + 1))
+            changes=$(printf '%s\n' "$listing" | awk -v tuns="$(echo $tuns)" '
+                BEGIN {
+                    count = split(tuns, name, " ")
+                    for (i = 1; i <= count; i++) wanted = wanted "-A airbox-tun -i " name[i] " -j ACCEPT\n-A airbox-tun -o " name[i] " -j ACCEPT\n"
+                }
+                { sub(/[ \t]+$/, "") }
+                $0 == "-N airbox-tun" { there = 1 }
+                $1 != "-A" { next }
+                $2 == "airbox-tun" { found = found $0 "\n" }
+                $3 " " $4 == "-j airbox-tun" { jumps[$2]++; if (!last[$2]) passes[$2] = 1; next }
+                { rules[$2]++; if (!last[$2] && $3 == "-j" && $4 ~ /^(DROP|REJECT|logdrop)$/) last[$2] = rules[$2] }
+                END {
+                    if (found != wanted) printf "%s airbox-tun\n%s", there ? "-F" : "-N", wanted
+                    split("INPUT FORWARD", base, " ")
+                    for (i = 1; i <= 2; i++) {
+                        at = base[i]
+                        if (jumps[at] == 1 && passes[at]) continue
+                        while (jumps[at]-- > 0) print "-D", at, "-j airbox-tun"
+                        print "-I", at, last[at] ? last[at] : rules[at] + 1, "-j airbox-tun"
+                    }
+                }')
+            [ -n "$changes" ] || break
+            printf '%s\n' "$changes" | while read -r change; do ab_ipt "$tool" -t filter $change || break; done
+        done
+    done
 }
 
 # Reads the core's packet queue: AB_BOUND is 1 while the core listens,

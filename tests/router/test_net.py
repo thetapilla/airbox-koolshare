@@ -1,6 +1,7 @@
 """The network: plugin/scripts/airbox_net.sh."""
 import copy
 from pathlib import Path
+import shutil
 import time
 
 import network
@@ -156,7 +157,8 @@ class NetTests(Router):
         before = self.load("net")["routes"]
         self.before_start()
         self.install_rules()
-        self.change(lambda net: [net[rules].remove(rule) for rules in ("rules4", "rules6") for rule in network.policy()])
+        # The tun has gone with the core, and so have the routes into it.
+        self.change(lambda net: (net["routes"].pop(TUN_TABLE), [net[rules].remove(rule) for rules in ("rules4", "rules6") for rule in network.policy()]))
         self.sh("ab_rules_clear")
         self.assertEqual(self.load("net")["routes"], before)
 
@@ -654,6 +656,127 @@ class NetTests(Router):
         self.assertEqual(lost(lambda net: net["iptables"]["nat"].update({"sing-box-prerouting": ["-p tcp -j REDIRECT --to-ports 40001", "-j sing-box-local-7"]})), "")
         self.assertEqual(lost(lambda net: net["iptables"]["mangle"]["sing-box-local-2"].clear()), "")
         self.assertEqual(lost(lambda net: net["iptables"]["mangle"]["sing-box-cont-1"].append("-j ACCEPT")), "")
+
+    # What comes out of the tun
+
+    ADMITTED = ["-i tun0 -j ACCEPT", "-o tun0 -j ACCEPT"]
+
+    def tuns(self, *names, routed=None, pid=4242):
+        """Let the core with the number PID have these interfaces open, and its policy rules lead into those in ROUTED, or into all of them."""
+        self.change(lambda net: (net.update({rules: [rule for rule in net[rules] if rule not in network.policy()] + network.policy() for rules in ("rules4", "rules6")}),
+                                 net["routes"].update({TUN_TABLE: [f"default via 172.19.0.2 dev {name}" for name in (names if routed is None else routed)],
+                                                       REDIRECT_TABLE: ["local 127.0.0.1 dev br0"]})))
+        folder = self.proc / str(pid) / "fdinfo"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        (folder / "3").write_text("pos:\t0\nflags:\t0100002\nmnt_id:\t9\n")
+        for number, name in enumerate(names, 7):
+            (folder / str(number)).write_text(f"pos:\t0\nflags:\t0104002\nmnt_id:\t17\niff:\t{name}\n")
+
+    def admit(self, new="new"):
+        """What the filter tables have after it, and how many of its calls changed something."""
+        before = len(self.calls("iptables") + self.calls("ip6tables"))
+        self.sh(f"AB_PID=4242; ab_admit {new}")
+        calls = (self.calls("iptables") + self.calls("ip6tables"))[before:]
+        net = self.load("net")
+        return {tool: net[tool]["filter"] for tool in ("iptables", "ip6tables")}, len([call for call in calls if "-S" not in call])
+
+    def test_the_tun_gets_through_the_firmwares_filter(self):
+        self.before_start()
+        self.tuns("tun0")
+        # Each table ends in a way of its own: with a log, without a rule, and with a rule that somebody added behind the end.
+        self.change(lambda net: (net["iptables"]["filter"].update(FORWARD=["-m mac --mac-source 02:00:00:00:00:01 -j DROP", "-i br0 -j ACCEPT", "-j logdrop"]),
+                                 net["ip6tables"]["filter"].update(INPUT=["-i br0 -j ACCEPT", "-j REJECT --reject-with icmp6-port-unreachable", "-j DROP", "-i wg0 -j ACCEPT"],
+                                                                   FORWARD=["-i br0 -o ppp0 -j ACCEPT"])))
+        found, _ = self.admit()
+        # What the firmware forbids stays forbidden, as with its parental controls.
+        self.assertEqual(found["iptables"], {"INPUT": ["-i br0 -j ACCEPT", "-j airbox-tun", "-j DROP"], "OUTPUT": [], "airbox-tun": self.ADMITTED,
+                                             "FORWARD": ["-m mac --mac-source 02:00:00:00:00:01 -j DROP", "-i br0 -j ACCEPT", "-j airbox-tun", "-j logdrop"]})
+        self.assertEqual(found["ip6tables"], {"INPUT": ["-i br0 -j ACCEPT", "-j airbox-tun", "-j REJECT --reject-with icmp6-port-unreachable", "-j DROP", "-i wg0 -j ACCEPT"],
+                                              "OUTPUT": [], "airbox-tun": self.ADMITTED, "FORWARD": ["-i br0 -o ppp0 -j ACCEPT", "-j airbox-tun"]})
+        # The minute task looks again, and changes nothing.
+        self.assertEqual(self.admit(""), (found, 0))
+
+    def test_the_way_out_of_the_tun_is_opened_again(self):
+        self.before_start()
+        self.tuns("tun0")
+        whole, _ = self.admit()
+        # The firmware writes the table anew, another program changes the chain or puts an end in front of it, and the tun has another name after a reload.
+        self.change(lambda net: net["iptables"].update(filter={"INPUT": ["-i br0 -j ACCEPT", "-j DROP"], "FORWARD": ["-i br0 -j ACCEPT"], "OUTPUT": []}))
+        self.assertEqual(self.admit("")[0], whole)
+        self.change(lambda net: net["ip6tables"]["filter"].update({"airbox-tun": ["-i tun0 -j ACCEPT"]}))
+        self.assertEqual(self.admit("")[0], whole)
+        self.change(lambda net: net["iptables"]["filter"]["FORWARD"].insert(0, "-j DROP"))
+        self.assertEqual(self.admit("")[0]["iptables"]["FORWARD"], ["-j airbox-tun", "-j DROP", "-i br0 -j ACCEPT"])
+        self.tuns("tun12", "home")
+        found, _ = self.admit()
+        self.assertEqual([found[tool]["airbox-tun"] for tool in found], [["-i home -j ACCEPT", "-o home -j ACCEPT", "-i tun12 -j ACCEPT", "-o tun12 -j ACCEPT"]] * 2)
+        self.assertEqual(self.admit(), (found, 0))
+
+    def test_only_the_tuns_that_the_core_routes_into_get_through(self):
+        # A WireGuard endpoint lets others in through an interface of its own, and nobody but the core opens the way for the WAN.
+        self.before_start()
+        self.tuns("tun0", "wg7", routed=["tun0", "ppp0"])
+        found, _ = self.admit()
+        self.assertEqual([found[tool]["airbox-tun"] for tool in found], [self.ADMITTED] * 2)
+
+    def test_a_tun_that_the_start_could_not_tell_gets_through_a_minute_later(self):
+        # The list of the policy rules did not come.
+        self.before_start()
+        self.tuns("tun0")
+        self.change(lambda net: net.update(ip_codes=[1]))
+        self.assertEqual(self.admit()[1], 0)
+        found, _ = self.admit("")
+        self.assertEqual([found[tool]["airbox-tun"] for tool in found], [self.ADMITTED] * 2)
+
+    def test_a_family_that_the_tun_has_no_address_of_stays_as_it_is(self):
+        self.before_start()
+        self.tuns("tun0")
+        self.change(lambda net: net.update(rules6=[rule for rule in net["rules6"] if rule not in network.policy()]))
+        before = self.load("net")["ip6tables"]["filter"]
+        found, _ = self.admit()
+        self.assertEqual((found["iptables"]["airbox-tun"], found["ip6tables"]), (self.ADMITTED, before))
+
+    def test_the_way_out_of_the_tun_waits_for_other_programs(self):
+        self.before_start()
+        self.tuns("tun0")
+        self.change(lambda net: net.update(codes=[4, 0, 4, 0, 4, 4, 0, 0, 4]))
+        found, _ = self.admit()
+        self.assertEqual([found[tool]["airbox-tun"] for tool in found], [self.ADMITTED] * 2)
+        # Between the look and the change, another program puts its own table back.
+        self.change(lambda net: net["iptables"].update(filter={"INPUT": ["-i br0 -j ACCEPT", "-j DROP"], "FORWARD": ["-j DROP"], "OUTPUT": []}))
+        self.change(lambda net: net.update(later=[3, "iptables", "filter", {"INPUT": ["-j DROP"], "FORWARD": ["-i br0 -j ACCEPT", "-j DROP"], "OUTPUT": []}]))
+        self.assertEqual(self.admit()[0]["iptables"], {"INPUT": ["-j airbox-tun", "-j DROP"], "OUTPUT": [], "FORWARD": ["-i br0 -j ACCEPT", "-j airbox-tun", "-j DROP"],
+                                                       "airbox-tun": self.ADMITTED})
+
+    def test_without_a_tun_the_filter_stays_as_it_is(self):
+        self.before_start('{ "inbounds": [{ "type": "mixed" }] }')
+        self.tuns()
+        before = self.load("net")
+        self.assertEqual(self.admit()[1], 0)
+        self.assertEqual(self.load("net"), before)
+
+    def test_clear_closes_the_way_out_of_the_tun(self):
+        # Also with auto_route alone, where the core has no chains. Those of another sing-box stay.
+        for text in (EXAMPLE, '{ "inbounds": [{ "type": "tun", "auto_route": true }] }'):
+            with self.subTest(text):
+                self.network_again()
+                self.before_start(text)
+                self.tuns("tun0")
+                if "auto_redirect" not in text:
+                    self.change(network.install)
+                before = self.load("net")
+                self.admit()
+                if "auto_redirect" in text:
+                    self.install_rules()
+                self.sh("ab_net_back")
+                self.assertEqual({tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}, {tool: before[tool] for tool in ("iptables", "ip6tables")})
+
+    def network_again(self):
+        shutil.rmtree(self.proc)
+        self.proc.mkdir()
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+        self.network()
 
     def queue(self, total, handled, number=100):
         sequence = total + handled

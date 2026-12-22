@@ -239,6 +239,8 @@ def ip(args):
             rules.remove(found[0])
         elif what == "route" and action == "show" and words == ["table", "all"]:
             print("".join(f"{route} table {name} scope host \n" for name, found in routes.items() for route in found), end="")
+        elif what == "route" and action == "show" and words[0] == "table":
+            print("".join(f"{route} \n" for route in routes.get(words[1], [])), end="")
         elif what == "route" and action == "flush" and words[0] == "table":
             if not routes.pop(words[1], None):
                 print("Flush terminated", file=sys.stderr)

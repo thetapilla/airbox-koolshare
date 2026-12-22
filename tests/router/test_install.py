@@ -581,6 +581,11 @@ class InstallTests(CoreSource):
             self.assertIsNone(other.poll())
             other.kill()
 
+    def wait_for_real(self):
+        """The guard needs its time to clear up, which the virtual clock would not give it. The router's commands take longer here than on a router."""
+        (self.bin / "usleep").write_text('#!/opt/busybox/ash\nexec /opt/busybox/usleep $(($1 * 2))\n')
+        (self.bin / "usleep").chmod(0o755)
+
     def test_uninstall_of_a_damaged_plugin(self):
         self.install()
         (self.root / "scripts/airbox_lib.sh").unlink()
@@ -588,9 +593,7 @@ class InstallTests(CoreSource):
         self.assertEqual(self.state(), self.bare)
 
     def test_uninstall_of_a_damaged_plugin_that_runs(self):
-        # The guard needs its time to clear up, which the virtual clock would not give it.
-        (self.bin / "usleep").unlink()
-        (self.bin / "usleep").symlink_to(BUSYBOX / "usleep")
+        self.wait_for_real()
         for what in ("as usual", "without an answer"):
             with self.subTest(what):
                 self.install_and_start()
@@ -614,8 +617,7 @@ class InstallTests(CoreSource):
 
     def test_uninstall_of_a_plugin_whose_scripts_are_cut_short(self):
         # A power cut has left a script empty, or half of it.
-        (self.bin / "usleep").unlink()
-        (self.bin / "usleep").symlink_to(BUSYBOX / "usleep")
+        self.wait_for_real()
         for what in ("empty", "half"):
             with self.subTest(what):
                 self.install_and_start()

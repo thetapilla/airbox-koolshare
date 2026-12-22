@@ -105,7 +105,7 @@ class Router(unittest.TestCase):
     def lose(self, table="nat", tool="iptables"):
         """Empty a table, as a firewall rebuild does."""
         with self.state_of("net") as net:
-            net[tool][table] = {chain: [] for chain in net[tool][table] if not chain.startswith("sing-box-")}
+            net[tool][table] = {chain: [] for chain in net[tool][table] if not chain.startswith(("sing-box-", "airbox-"))}
 
     def fake(self, name):
         fakes.install(self.bin / name)

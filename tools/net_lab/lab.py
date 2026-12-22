@@ -36,9 +36,11 @@ WAN_IP, WAN_GATEWAY, PROXY = "192.0.2.2", "192.0.2.1", "198.51.100.10"
 DIRECT, LISTED, LISTED_SITE, DNS = "93.184.216.34", "203.0.113.50", "142.250.1.1", "114.114.114.114"
 # Fake addresses that a device brings along from a proxy of its own. Such proxies count from the first one, too.
 STRAY = "198.18.0.2", "198.18.7.7"
-# The same for IPv6, which only the scenario ipv6 has
+# An address through which a device reaches itself, with the option loopback_address
+LOOPBACK = "10.7.0.1"
+# The same for IPv6, which only the scenarios ipv6 and route have
 LAN6, ROUTER6, WAN6, WAN_GATEWAY6 = "2600:1f00:50::100", "2600:1f00:50::1", "2600:1f00:1::2", "2600:1f00:1::1"
-DIRECT6, REFUSED6 = "2606:2800:21f::34", "2607:f8b0:1::50"
+DIRECT6, LISTED6, REFUSED6 = "2606:2800:21f::34", "2620:0:2d0::50", "2607:f8b0:1::50"
 WORK, RUN, ROOT = Path("/tmp/lab"), Path("/var/run/airbox"), Path("/koolshare")
 IPTABLES = "/opt/iptables/sbin"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "AIRBOX_PATH": "/opt/firmware:/opt/busybox", "AIRBOX_FAKES": str(WORK)}
@@ -125,6 +127,16 @@ def serve(port, *addresses):
     Server(("::" if ":" in addresses[0] else "0.0.0.0", int(port)), Who).serve_forever()
 
 
+def stranger(address, port, other):
+    """Answer the packets that come to ADDRESS from the address OTHER, as programs do that connect two devices."""
+    asked_at, answers_from = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+    asked_at.bind((address, int(port)))
+    answers_from.bind((other, int(port)))
+    while True:
+        peer = asked_at.recvfrom(2048)[1]
+        answers_from.sendto(f"peer={peer[0]}".encode(), peer)
+
+
 def packets(address, port, count, source):
     """Send COUNT packets over one flow, each after the answer to the one before, and print the answers."""
     client = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM)
@@ -173,10 +185,11 @@ def firewall(dpi=0, hook=False):
         time.sleep(1)
     # AiProtection's engine keeps a number for the flow in all but three bits of the connection mark of forwarded traffic.
     restore("mangle", [f"-A FORWARD -j CONNMARK --set-xmark {dpi << 3:#x}/0xfffffff8"] if dpi else [])
-    restore("filter", ["-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A INPUT -i br0 -j ACCEPT", "-A INPUT -i lo -j ACCEPT",
-                       "-A INPUT -i br1 -p udp -m udp --dport 53 -j ACCEPT", "-A INPUT -j DROP",
-                       "-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A FORWARD -i br0 -j ACCEPT",
-                       "-A FORWARD -i br1 -o eth0 -j ACCEPT", "-A FORWARD -m conntrack --ctstate DNAT -j ACCEPT", "-A FORWARD -j DROP"])
+    restore("filter", ["-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A INPUT -m conntrack --ctstate INVALID -j DROP",
+                       "-A INPUT -i br0 -j ACCEPT", "-A INPUT -i lo -j ACCEPT", "-A INPUT -i br1 -p udp -m udp --dport 53 -j ACCEPT", "-A INPUT -j DROP",
+                       "-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A FORWARD -m conntrack --ctstate INVALID -j DROP",
+                       "-A FORWARD -m conntrack --ctstate DNAT -j ACCEPT", "-A FORWARD -i br1 -o eth0 -j ACCEPT", "-A FORWARD -i br0 -j ACCEPT",
+                       "-A FORWARD -j DROP"])
 
 
 def flush_rules():
@@ -192,7 +205,9 @@ def config(marks=True, install=True, **extra):
     if not marks:
         for name in ("input", "output", "reset"):
             del value["inbounds"][0][f"auto_redirect_{name}_mark"]
+    value["inbounds"][0].update(extra.get("tun", {}))
     value["inbounds"] += extra.get("inbounds", [])
+    value["route"]["rules"][1:1] = extra.get("rules", [])
     value["route"]["rule_set"] += extra.get("rule_sets", [])
     if "remote" in extra:
         value["route"]["rule_set"][0] = {"type": "remote", "tag": "proxy-domains", "format": "source", "url": extra["remote"]}
@@ -244,6 +259,7 @@ def build(dpi=0, plugin=True):
 
     me = [sys.executable, __file__]
     spawn("wan", *me, "serve", "80", DIRECT, LISTED)
+    spawn("wan", *me, "stranger", LISTED, "9000", LISTED_SITE)
     spawn("lan", *me, "serve", "5000", LAN)
     spawn("guest", *me, "serve", "80", GUEST)
     spawn("rt", *me, "serve", "8080", ROUTER)
@@ -276,7 +292,8 @@ unused = itertools.count(10000)
 
 
 def way(answer):
-    return {f"peer={PROXY}": "proxy", f"peer={WAN_IP}": "direct", f"peer={LAN6}": "direct"}.get(answer.strip(), answer.strip() or "nothing")
+    return {f"peer={PROXY}": "proxy", f"peer={LISTED6}": "proxy", f"peer={WAN_IP}": "direct", f"peer={LAN6}": "direct",
+            f"peer={WAN6}": "direct"}.get(answer.strip(), answer.strip() or "nothing")
 
 
 def web(name, ns="lan"):
@@ -455,37 +472,115 @@ def marks():
     recovers("a rebuilt firewall")
 
 
-def ipv6():
-    """A tun with IPv6 addresses, too: some sites stay direct, others are refused, and whoever connects to a device from outside gets its answers."""
-    build()
+def dual():
+    """Give the lab IPv6: the router lets devices out, and lets in what is meant for one of them. The proxy, too, sends IPv6 on."""
     v6 = f"{IPTABLES}/ip6tables"
     sh(f"ip addr add {LAN6}/64 dev eth0 nodad; ip -6 route add default via {ROUTER6}", "lan")
     sh(f"ip addr add {ROUTER6}/64 dev br0 nodad; ip addr add {WAN6}/64 dev eth0 nodad; ip -6 route add default via {WAN_GATEWAY6}; echo 1 >/proc/sys/net/ipv6/conf/all/forwarding; "
-       f"{v6} -P FORWARD DROP; {v6} -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; {v6} -A FORWARD -i br0 -o eth0 -j ACCEPT; {v6} -A FORWARD -d {LAN6} -p tcp --dport 5000 -j ACCEPT")
-    sh(f"ip addr add {WAN_GATEWAY6}/64 dev eth0 nodad; ip -6 route add {LAN6}/64 via {WAN6}; " + "".join(f"ip addr add {a}/128 dev lo nodad; " for a in (DIRECT6, REFUSED6)), "wan")
-    spawn("wan", sys.executable, __file__, "serve", "8000", DIRECT6, REFUSED6)
+       f"{v6} -P FORWARD DROP; {v6} -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; {v6} -A FORWARD -m conntrack --ctstate INVALID -j DROP; "
+       f"{v6} -A FORWARD -d {LAN6} -p tcp --dport 5000 -j ACCEPT; {v6} -A FORWARD -i br0 -o eth0 -j ACCEPT; {v6} -A FORWARD -j DROP; "
+       f"{v6} -A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; {v6} -A INPUT -i br0 -j ACCEPT; {v6} -A INPUT -p ipv6-icmp -j ACCEPT; {v6} -A INPUT -j DROP")
+    # The kernel answers from the address that it was asked at only when the proxy has none of its own.
+    sh(f"ip addr add {WAN_GATEWAY6}/64 dev eth0 nodad; ip -6 route add {LAN6}/64 via {WAN6}; " + "".join(f"ip addr add {a}/128 dev lo nodad; " for a in (DIRECT6, LISTED6, REFUSED6)), "wan")
+    spawn("wan", sys.executable, __file__, "serve", "8000", DIRECT6, LISTED6, REFUSED6)
     spawn("lan", sys.executable, __file__, "serve", "5000", LAN6)
-
-    def ways():
-        return tcp(DIRECT6, port=8000), flow(DIRECT6, 5, port=8000), tcp(REFUSED6, port=8000), flow(REFUSED6, port=8000), sh(f"curl -s -g --max-time 3 --interface {REFUSED6} http://[{LAN6}]:5000/", "wan", check=False)
-    outside = f"peer={REFUSED6}"
-    until(lambda: ways() == ("direct", (5, "direct"), "direct", (1, "direct"), outside), "IPv6 without the core")
+    until(lambda: all((tcp(a, port=8000), flow(a, port=8000)) == ("direct", (1, "direct")) for a in (DIRECT6, LISTED6, REFUSED6)), "IPv6 without the core")
     # The modprobe of the lab loads nothing. The kernel loads what the core will need when a rule asks for it.
     sh(f"{v6} -t mangle -N load; {v6} -t mangle -A load -p tcp -j TPROXY --on-port 1; {v6} -t mangle -F load; {v6} -t mangle -X load")
+
+
+TUN6 = {"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]}
+
+
+def ipv6():
+    """A tun with IPv6 addresses, too: some sites take the proxy, some stay direct, others are refused, and whoever connects to a device from outside gets its answers."""
+    build()
+    dual()
     before = state()
-    value = json.loads(config(install=False))
-    value["inbounds"][0]["address"].append("fdfe:dcba:9876::1/126")
-    value["route"]["rules"].insert(1, {"ip_cidr": [f"{REFUSED6}/48"], "action": "reject"})
-    (ROOT / "configs/airbox/example.jsonc").write_text(json.dumps(value))
+    config(tun=TUN6, rules=[{"ip_cidr": [f"{LISTED6}/48"], "outbound": "proxy"}, {"ip_cidr": [f"{REFUSED6}/48"], "action": "reject"}])
     start()
     works("with IPv6")
     count, through = asked(), tunnelled()
     # Ten packets and more if they took the tun. The kernel sends a few of its own through an interface with IPv6.
     expect("a direct site over IPv6 stays in the kernel", (tcp(DIRECT6, port=8000), flow(DIRECT6, 5, port=8000), asked() - count, tunnelled() - through < 5), ("direct", (5, "direct"), 2, True))
+    expect("a listed one takes the proxy", (tcp(LISTED6, port=8000), flow(LISTED6, 5, port=8000)), ("proxy", (5, "proxy")))
     expect("a refused one is not reached", (tcp(REFUSED6, port=8000), flow(REFUSED6, port=8000)), ("nothing", (0, "nothing")))
-    expect("a connection from outside gets the device's answers", ways()[-1], outside)
+    expect("a connection from outside gets the device's answers", sh(f"curl -s -g --max-time 3 --interface {REFUSED6} http://[{LAN6}]:5000/", "wan", check=False), f"peer={REFUSED6}")
     service("stop")
     same_state(before, "stopped")
+
+
+def out_of_the_tun():
+    """The two ways in which the core sends a device something that no flow of it has asked for."""
+    return flow(LISTED, 3, port=9000), tcp(LOOPBACK, port=5000)
+
+
+def forward():
+    """The firmware drops new flows that it does not know. What the core sends to a device passes all the same, and what the firmware forbids stays forbidden."""
+    build(dpi=11000)
+    tailscale()
+    before = state()
+    config(tun={"loopback_address": LOOPBACK})
+    start()
+    works("forward")
+    passes = (3, "proxy"), f"peer={LOOPBACK}"
+    expect("answers from an address that nobody asked, and a device that connects to itself", out_of_the_tun(), passes)
+    # As when a device's access is blocked on the firmware's page
+    blocked = f"{IPTABLES}/iptables {{}} FORWARD -s {LAN} -p udp -j DROP"
+    sh(blocked.format("-I"))
+    expect("a blocked device stays blocked", flow(LISTED), (0, "nothing"))
+    sh(blocked.format("-D"))
+    firewall(dpi=11000, hook=True)
+    tailscale()
+    recovers("a rebuilt firewall")
+    expect("both pass again", out_of_the_tun(), passes)
+    service("stop")
+    same_state(before, "stopped")
+
+
+def route():
+    """With auto_route alone the core leaves the firewall as it is. Everything passes the tun, also with the stack that has the router's kernel handle TCP."""
+    build()
+    dual()
+    before = state()
+    config(marks=False, tun={**TUN6, "auto_redirect": False, "stack": "system"}, rules=[{"ip_cidr": [f"{LISTED6}/48"], "outbound": "proxy"}])
+    start()
+
+    def ways():
+        return [(tcp(a, port=port), flow(a, 5, port=port)) for a, port in ((LISTED, 80), (DIRECT, 80), (LISTED6, 8000), (DIRECT6, 8000))]
+    whole = [("proxy", (5, "proxy")), ("direct", (5, "direct"))] * 2
+    expect("listed and other sites, over IPv4 and IPv6", ways(), whole)
+    expect("answers from an address that nobody asked", flow(LISTED, 3, port=9000), (3, "proxy"))
+    pid = core()
+    firewall(hook=True)
+    until(lambda: ways() == whole, "a rebuilt firewall to let the tun through again")
+    time.sleep(10)
+    expect("the core went on meanwhile", (core(), (RUN / "log").read_text().count("sing-box started")), (pid, 1))
+    service("stop")
+    same_state(before, "stopped")
+
+
+def trespass():
+    """Another plugin takes rules of the core along when it is switched off or removed: fancyss deletes every rule of the mangle tables that has 0x7 anywhere in it."""
+    build(dpi=11000)
+    tailscale()
+    start()
+    works("before")
+
+    def rules():
+        return [line for line in sh(f"{IPTABLES}/iptables -t mangle -S").splitlines() if "sing-box" in line]
+
+    def busy():
+        before = asked()
+        time.sleep(1)
+        return asked() - before
+    whole = rules()
+    for line in [line for line in whole if "0x7" in line]:
+        sh(f"{IPTABLES}/iptables -t mangle -D {line.removeprefix('-A ')}")
+    expect("the lab shows the damage", (len(rules()) < len(whole), flow(LISTED, 5)[0] < 5, busy() > 1000), (True, True, True))
+    service("watch")
+    recovers("the deleted rules")
+    expect("all of them are back, and the core is at rest", (rules(), busy() < 10), (whole, True))
 
 
 def crash():
@@ -539,29 +634,6 @@ def rebuild():
     until(lambda: sorted(jumps()) == whole, "every rule, once", 60)
     recovers("after three rebuilds")
     expect("each rule is there once", sorted(jumps()), whole)
-
-
-def trespass():
-    """Another plugin takes rules of the core along when it is switched off or removed: fancyss deletes every rule of the mangle tables that has 0x7 anywhere in it."""
-    build(dpi=11000)
-    tailscale()
-    start()
-    works("before")
-
-    def rules():
-        return [line for line in sh(f"{IPTABLES}/iptables -t mangle -S").splitlines() if "sing-box" in line]
-
-    def busy():
-        before = asked()
-        time.sleep(1)
-        return asked() - before
-    whole = rules()
-    for line in [line for line in whole if "0x7" in line]:
-        sh(f"{IPTABLES}/iptables -t mangle -D {line.removeprefix('-A ')}")
-    expect("the lab shows the damage", (len(rules()) < len(whole), flow(LISTED, 5)[0] < 5, busy() > 1000), (True, True, True))
-    service("watch")
-    recovers("the deleted rules")
-    expect("all of them are back, and the core is at rest", (rules(), busy() < 10), (whole, True))
 
 
 def rule_flush():
@@ -724,9 +796,9 @@ def package(file, model, machine):
     expect("removed: settings as before", json.loads((WORK / "dbus.json").read_text()), dbus_before)
 
 
-HELPERS = {"serve": serve, "packets": packets, "burst": burst, "rules": rules}
-SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "ipv6": ipv6, "crash": crash, "hang": hang, "rebuild": rebuild,
-             "trespass": trespass, "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
+HELPERS = {"serve": serve, "stranger": stranger, "packets": packets, "burst": burst, "rules": rules}
+SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "ipv6": ipv6, "forward": forward, "route": route, "crash": crash, "hang": hang,
+             "rebuild": rebuild, "trespass": trespass, "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
 
 
 def main():
