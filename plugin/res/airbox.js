@@ -203,7 +203,7 @@ const busy = () => !!S.task && S.task.state === 'running';
 // Whether the switch is on. The command line can stop the core without touching it.
 const switched = () => S.enabled || S.phase !== 'stopped';
 // Whether saving the config in use restarts the core, as the router decides it.
-const live = c => c.name === S.active && (S.enabled || !['stopped', 'gaveup'].includes(S.phase));
+const live = c => c.name === S.active && (S.enabled || !['stopped', 'gaveup', 'stopping'].includes(S.phase));
 const dirty = c => c.draft !== null && c.draft !== c.saved;
 const where = e => `第 ${e.row} 行，第 ${e.col} 列`;
 function when(time) {
@@ -623,6 +623,8 @@ async function store(c) {
   try {
     const task = await operate('save', wire(c.name), await upload(text));
     if (task.saved) { c.loading = null; c.saved = text; if (c.draft === text) c.draft = null; c.fresh = new Blob([text]).size; c.err = task.state === 'ok' && task.message ? trouble(task) : null; }
+    // Nobody knows which text the router has now. Until it has been read again, whatever was typed here counts as not saved.
+    if (task.state === 'lost') { c.saved = null; await poll_full(); await load(c); }
     return task;
   } finally { hold(false); }
 }
@@ -732,6 +734,7 @@ async function replaceCore(force) {
     else if (task.error === 'changed') again = true;
     else if (task.error === 'rejected') offer(`<p><b>新核心${offered.core === core ? '' : ` ${offered.name} `}不接受现在的配置</b>${words}更换后代理会停下，改好配置才能恢复。</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore(true);
     else if (task.error === 'start_failed') offer(`<p><b>新核心启动失败，已换回原来的核心</b>${words}</p>`);
+    else if (task.state === 'lost') offer(`<p><b>${LOST}。</b></p>`);
     else if (task.error === 'lost') offer(`<p><b>没能换好核心。</b>${refused(task)}</p>`);
     else offer(`<p><b>没有更换核心。</b>${refused(task)}</p>`);
   } catch (error) { offer(`<p><b>没有更换核心。</b>${said(error)}。</p>`); }

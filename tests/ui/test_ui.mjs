@@ -239,6 +239,14 @@ const tests = {
     await click(`document.querySelector('#ab-restart')`); ok('which it does', await until(runs), await state());
     same('and can be started again later', await text(`document.querySelector('#ab-restart')`), '重启');
   },
+  async 'a stop that was cut off'() {
+    // The minute task does the rest. Until then the router only saves.
+    await open(three); await until(runs); Object.assign(router, { phase: 'stopping', enabled: false });
+    await until(`document.querySelector('#ab-power').getAttribute('aria-checked') === 'true' && document.querySelector('#ab-st').textContent !== '运行中'`);
+    await edit('home.json'); same('saving is only saving', await text(inRow('home.json', '[data-a=save]')), '保存');
+    await write('home.json', '{ "log": '); await click(inRow('home.json', '[data-a=save]'));
+    ok('also of a text with an error', await until(`${message('home.json')}.textContent.startsWith('已保存，但检查没通过：')`), await text(message('home.json')));
+  },
   async 'an action of another page'() {
     await open(three); await until(runs); await edit('travel.json'); await write('travel.json', EXAMPLE);
     const blocked = () => js(`[${inRow('draft.json', '.ab-slot button')}?.disabled, ${inRow('travel.json', '[data-a=save]')}.disabled, document.querySelector('#ab-power').disabled].join()`);
@@ -312,6 +320,24 @@ const tests = {
     end.resolve(); await over();
     same('the saved text and the draft', [router.configs.get('travel.json').text, await js(`${inRow('travel.json', 'textarea')}.value`)], ['{}', was]);
     ok('the draft is unsaved', (await text(inRow('travel.json', '.ab-sub'))).includes('有未保存的修改'));
+  },
+  async 'a save without a result keeps a draft changed back to the old text'() {
+    // Another page has begun something before this one could ask how its save went.
+    await open(three); await edit('travel.json');
+    const was = three['travel.json'], written = Promise.withResolvers(), end = Promise.withResolvers();
+    router.finish = async () => { written.resolve(); await end.promise; return { id: 'other', kind: 'core_check', state: 'ok', message: '', name: '' }; };
+    await write('travel.json', '{}'); await click(inRow('travel.json', '[data-a=save]')); await written.promise;
+    await write('travel.json', was); end.resolve();
+    ok('the result is lost', await until(`${message('travel.json')}.textContent === '没等到结果，请刷新页面看看'`), await text(message('travel.json')));
+    ok('the page sees the new file', await until(`${inRow('travel.json', '.ab-sub')}.textContent.startsWith('2 B，')`)); await sleep(300);
+    same('the saved text and the draft', [router.configs.get('travel.json').text, await js(`${inRow('travel.json', 'textarea')}.value`)], ['{}', was]);
+    ok('the draft is unsaved', (await text(inRow('travel.json', '.ab-sub'))).includes('有未保存的修改'), await text(inRow('travel.json', '.ab-sub')));
+    await click(inRow('travel.json', '[data-a=undo]'));
+    same('giving it up shows what the router has', await js(`${inRow('travel.json', 'textarea')}.value`), '{}');
+    // Nothing was saved, and nothing was typed meanwhile.
+    router.finish = async () => ({ id: 'third', kind: 'core_check', state: 'ok', message: '', name: '' }); router.full = true;
+    await write('travel.json', '{ }'); await click(inRow('travel.json', '[data-a=save]')); await until(`${message('travel.json')}.textContent === '没等到结果，请刷新页面看看'`); await sleep(300);
+    ok('what was not saved is still a draft', (await text(inRow('travel.json', '.ab-sub'))).includes('有未保存的修改'), await text(inRow('travel.json', '.ab-sub')));
   },
   async 'an editor and a file that changes on the router'() {
     // The page reads the config in use first.
@@ -562,7 +588,7 @@ const tests = {
     await js(`{ const o = document.querySelector('#ab-offer'); window.other = false;
       new MutationObserver(() => { if (o.textContent.includes('1.16.0-r1') || o.querySelector('progress')?.value === 1234567) window.other = true; }).observe(o, { childList: true }); }`);
     await click(button('#ab-offer', '下载并更换'));
-    ok('the result is lost', await until(`document.querySelector('#ab-offer').textContent.includes('没等到结果，请刷新页面看看')`), await text(`document.querySelector('#ab-offer')`));
+    ok('the result is lost, and nothing is said about the core', await until(`document.querySelector('#ab-offer').textContent === '没等到结果，请刷新页面看看。'`), await text(`document.querySelector('#ab-offer')`));
     same('the other download is still running', [router.task.id, router.task.state], ['other', 'running']);
     same('none of its progress or core was shown', await js(`window.other`), false);
     same('this replacement has ended', await js(`document.querySelector('#ab-edition').disabled`), false);
