@@ -84,8 +84,9 @@ ab_log_new() { echo $(($(cat "$RUN/log.gen") + 1)) >"$RUN/log.gen.new" && mv -f 
 AB_TRIM='tail -c "$2" "$1" | sed 1d >"$1.new" && mv -f "$1.new" "$1" &&
     echo $(($(cat "$1.gen") + 1)) >"$1.gen.new" && mv -f "$1.gen.new" "$1.gen"'
 
-# Writes the core's output from stdin to the log, without the core's own time
-# and with NAME for the copy of the config that it runs, until the line END.
+# Writes the core's output from stdin to the log, without empty lines and the
+# core's own time, and with NAME for the copy of the config that it runs, until
+# the line END.
 # Two files tell the guard how the start went: "started", and "fatal" with the
 # reason for an exit; as in ab_check, it is cut to a length that fits into an
 # answer, and an outdated option is in the line before the last one. This ends
@@ -101,6 +102,7 @@ ab_logger() {
             close(log_file)
         }
         $0 == end { exit }
+        $0 == "" { next }
         {
             sub(/^[+-][0-9][0-9][0-9][0-9] [0-9]+-[0-9]+-[0-9]+ [0-9:]+ /, "")
             if (match($0, /^[A-Z]+\[[0-9]+\] /)) $0 = substr($0, 1, index($0, "[") - 1) substr($0, RLENGTH)

@@ -296,7 +296,7 @@ ab_core_run() {
     {
         PATH="$RUN/bin:$PATH" DISABLE_NFTABLES=1 sh -c "$AB_LAUNCH" "$DATA/core/sing-box" "$run"
         ab_core_ended $? "$run"
-        # The core may have been cut off halfway through a line.
+        # The core may have been cut off halfway through a line. The log takes no empty ones.
         printf '\n%s\n' "$end"
     } 2>&1 | ab_logger "$AB_ACTIVE" "$end" &
     job=$!

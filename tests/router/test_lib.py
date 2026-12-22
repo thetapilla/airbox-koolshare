@@ -88,10 +88,10 @@ class LibTests(Router):
         self.assertEqual(int((self.run_dir / "log.gen").read_text()), generation + 1)
 
     def core_says(self, *lines, name="home.json", **env):
-        self.sh('printf "%s\n" "$@" | (shift $#; ab_logger "$NAME")', *lines, env={"NAME": name, **env})
+        self.sh('printf "%s\n" "$@" | (shift $#; ab_logger "$NAME" "the end")', *lines, env={"NAME": name, **env})
 
     def test_core_output_gets_a_time_and_loses_the_cores_own(self):
-        self.core_says("+0800 2026-12-20 12:00:01 INFO network: up", "INFO[0003] tab\there", "plain", "WARN[0012] [88 5ms] x[0]")
+        self.core_says("+0800 2026-12-20 12:00:01 INFO network: up", "INFO[0003] tab\there", "", "plain", "WARN[0012] [88 5ms] x[0]")
         self.assertEqual([row[1:] for row in self.log_lines()],
                          [["c", "INFO network: up"], ["c", "INFO tab here"], ["c", "plain"], ["c", "WARN [88 5ms] x[0]"]])
 
