@@ -353,6 +353,18 @@ class InstallTests(CoreSource):
         self.assertNotIn("已恢复成安装前的样子。", out)
         self.assertIn("文件和设置已恢复，但软件中心没能重新登记插件，请再装一次。", out)
 
+    def test_a_version_that_cannot_be_registered_again_is_told_also_when_nothing_has_changed(self):
+        # The software center has already forgotten it when the installer finds the package damaged.
+        self.install()
+        self.failing("dbus")
+        (self.dir / "fail").write_text(f"softcenter_module_airbox_version={package.VERSION}\n")
+        folder = self.unpack()
+        (folder / "scripts/airbox_net.sh").unlink()
+        self.sh("dbus remove softcenter_module_airbox_version")
+        result = self.run_sh('exec "$1"', str(folder / "install.sh"))
+        self.assertEqual((result.returncode, result.stdout.splitlines()),
+                         (2, ["安装失败：安装包不完整，请重新下载", "插件没有变化，但软件中心没能重新登记它，请再装一次。"]))
+
     def test_restore_is_incomplete_when_the_old_core_cannot_restart(self):
         self.install_and_start()
         self.store("core", {"plans": [{"fail": "create service: new"}, {"fail": "create service: old"}]})

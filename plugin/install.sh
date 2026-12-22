@@ -207,8 +207,10 @@ finish() {
             ab_unlock
             "$KSROOT/scripts/airbox_service" restart >/dev/null 2>&1 || started=0
         fi
-        if [ -n "$version" ] && [ "$changed" = 1 ] && [ "$restored" = 1 ]; then
-            if [ "$registered" = 0 ]; then echo "文件和设置已恢复，但软件中心没能重新登记插件，请再装一次。"
+        if [ -n "$version" ] && [ "$restored" = 1 ]; then
+            if [ "$changed" = 0 ]; then
+                [ "$registered" = 1 ] || echo "插件没有变化，但软件中心没能重新登记它，请再装一次。"
+            elif [ "$registered" = 0 ]; then echo "文件和设置已恢复，但软件中心没能重新登记插件，请再装一次。"
             elif [ "$started" = 0 ]; then echo "已恢复成安装前的样子，但核心没能重新启动，原因见插件页面。"
             else echo "已恢复成安装前的样子。"
             fi
