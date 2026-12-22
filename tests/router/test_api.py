@@ -455,6 +455,14 @@ class ApiTests(CoreSource):
         self.installed.unlink()
         self.assertEqual(self.task("core_check", "release", "lite")["installed"], "-")
 
+    def test_core_check_puts_the_old_core_back_without_the_net(self):
+        # The page tells to look for an update once there is room again. The proxy may be what the router would need to reach the lists.
+        self.source.files = {}
+        folder = self.installed.parent
+        self.installed.replace(folder / "sing-box.old")
+        self.assertEqual(self.task("core_check", "release", "lite")["error"], "offline")
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+
     def test_core_check_repairs_an_interrupted_rename_before_comparing(self):
         self.offer(BETA)
         self.publish(beta=BETA)
@@ -516,7 +524,8 @@ class ApiTests(CoreSource):
         self.assertEqual(other.stdout.readline(), "held\n")
         task = self.task("core_check", "release", "lite")
         self.assertEqual((task["state"], task["error"]), ("failed", "busy"))
-        self.assertEqual(self.source.asked, ["/github/core-feed/index.txt"])
+        # What an update may have left comes first, and nobody can see to that now.
+        self.assertEqual(self.source.asked, [])
         task = self.task("core_update", "release", "lite", STABLE, BETA)
         self.assertEqual((task["state"], task["error"], self.current()), ("failed", "busy", f"{BETA} lite arm64"))
         self.assertEqual([path.name for path in self.run_dir.glob("*.core")], [])

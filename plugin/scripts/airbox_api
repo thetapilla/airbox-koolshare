@@ -214,13 +214,16 @@ ab_save_and_tell() {
     fi
 }
 
-# Compares what CHANNEL offers in EDITION with the installed core, after what an
-# update that was cut off left has been cleared up. The answer names that core.
+# Compares what CHANNEL offers in EDITION with the installed core, and names that
+# core in the answer. What an update that was cut off left is cleared up first,
+# which needs no network. A download does not hold the lock.
 ab_core_check() {
     local error extra
-    error=$(ab_index_fetch) || { ab_end_with failed "" "\"error\":\"$error\""; return; }
     ab_lock_wait 90 || { ab_end_with failed "" '"error":"busy"'; return; }
     ab_core_left || { ab_unlock; ab_end_with failed "" '"error":"lost"'; return; }
+    ab_unlock
+    error=$(ab_index_fetch) || { ab_end_with failed "" "\"error\":\"$error\""; return; }
+    ab_lock_wait 90 || { ab_end_with failed "" '"error":"busy"'; return; }
     ab_core_info
     set -- $(ab_index_pick "$1" "$2")
     ab_unlock

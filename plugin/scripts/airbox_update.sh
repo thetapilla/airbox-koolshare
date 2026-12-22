@@ -210,10 +210,12 @@ ab_core_exchange() {
 }
 
 # Puts back the note about the old core, which LINE has as well. It waits at
-# info.old, so that this takes no space.
+# info.old, so that this takes no space. When neither works, there is none.
 ab_core_note_back() {
     [ -f "$DATA/core/info.old" ] && mv -f "$DATA/core/info.old" "$DATA/core/info" && return 0
-    ab_core_note "$1" || rm -f "$DATA/core/info"
+    ab_core_note "$1" && return 0
+    rm -f "$DATA/core/info"
+    return 1
 }
 
 # Brings back the core that waits at AB_KEEP, which LINE describes. Beside the
@@ -242,14 +244,18 @@ ab_core_back() {
 # cut between a core and its note, the note that fits the core counts. A note
 # at info.old means that the exchange did not come to its end, or that the new
 # core did not start and the old one could not be put back: the old one goes
-# back. When no core is in place, the old one goes back too.
+# back, and takes the place of one that runs. When no core is in place, the old
+# one goes back too.
 ab_core_left() {
-    local core=$DATA/core/sing-box info=$DATA/core/info note sha
+    local core=$DATA/core/sing-box info=$DATA/core/info note sha back=
     if [ -f "$core" ] && { [ -f "$info.new" ] || [ -f "$info.old" ]; }; then
         sha=$(openssl dgst -sha256 -r "$core" | cut -c 1-64)
         for note in "$info.new" "$info.old"; do
             [ -f "$note" ] && [ "$(cut -d ' ' -f 6 "$note" 2>/dev/null)" = "$sha" ] || continue
             mv -f "$note" "$info" || return 1
+            # To mv, two names of the same file are the same, and both stay. When the old note
+            # fits, the old core never left its place, or is back there.
+            rm -f "$note"
             break
         done
     fi
@@ -257,15 +263,18 @@ ab_core_left() {
         for AB_KEEP in "$core.old" "$RUN/core.old"; do
             [ -f "$AB_KEEP" ] || continue
             ab_core_back "$(cat "$info.old")" || return 1
+            back=1
             break
         done
     fi
     for AB_KEEP in "$core.old" "$RUN/core.old"; do
-        [ -f "$core" ] || ab_core_back "$(cat "$info" 2>/dev/null)"
+        [ -f "$core" ] || ab_core_back "$(cat "$info" 2>/dev/null)" || return 1
     done
     [ ! -f "$core" ] || rm -f "$core.old" "$RUN/core.old"
     # A download whose action was ended takes up memory.
     rm -f "$core.new" "$info.new" "$info.old" "$RUN/try.core" "$RUN/new.core"
+    [ -z "$back" ] || ! ab_core || ab_restart >/dev/null
+    return 0
 }
 
 # Replaces the core by the one that CHANNEL offers in EDITION. CORE is the one

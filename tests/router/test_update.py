@@ -1,4 +1,5 @@
 """Replacing the core: plugin/scripts/airbox_update.sh."""
+import os
 from pathlib import Path
 import subprocess
 
@@ -319,6 +320,62 @@ exec /opt/busybox/mv "$@"
                 self.assertEqual(self.update("beta", "lite", "", BETA), "")
                 self.assertEqual(self.current(), f"{BETA} lite arm64")
                 self.assertFalse(kept.exists())
+
+    def test_an_exchange_that_was_cut_off_at_its_first_step_changes_nothing(self):
+        # The note had its second name already, and half of the core had a copy in memory. The core itself was still in its place.
+        self.sh(":")
+        folder = self.installed.parent
+        old, line = self.installed.read_bytes(), (folder / "info").read_text()
+        os.link(folder / "info", folder / "info.old")
+        (self.run_dir / "core.old").write_bytes(old[:len(old) // 2])
+        self.sh("ab_core_left")
+        self.assertEqual((self.installed.read_bytes(), (folder / "info").read_text()), (old, line))
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+        self.assertFalse((self.run_dir / "core.old").exists())
+
+    def test_an_old_core_that_comes_back_also_runs_again(self):
+        # The action was ended after the new core had started, and before the old one was given up.
+        self.offer(BETA)
+        self.publish(beta=BETA)
+        self.fetch()
+        folder = self.installed.parent
+        self.installed.replace(folder / "sing-box.old")
+        (folder / "info").replace(folder / "info.old")
+        self.have(STABLE, "lite", "arm64")
+        self.running()
+        pid = (self.run_dir / "core").read_text()
+        self.assertEqual(self.update("beta", "lite", "", BETA), "")
+        self.assertEqual((self.current(), self.phase(), self.core_calls("run")), (f"{BETA} lite arm64", "running", 2))
+        self.assertNotEqual((self.run_dir / "core").read_text(), pid)
+        # Without one that runs there is nothing to start.
+        self.service("stop")
+        self.installed.replace(folder / "sing-box.old")
+        (folder / "info").replace(folder / "info.old")
+        self.have(STABLE, "lite", "arm64")
+        self.assertEqual(self.update("beta", "lite", "", BETA), "")
+        self.assertEqual((self.current(), self.phase(), self.core_calls("run")), (f"{BETA} lite arm64", "stopped", 2))
+
+    def test_a_note_that_cannot_be_put_back_is_tried_again(self):
+        self.sh(":")
+        folder = self.installed.parent
+        self.installed.replace(folder / "sing-box.old")
+        (folder / "info").replace(folder / "info.old")
+        self.have(STABLE, "lite", "arm64")
+        stub = 'mv() { case $2 in */info.old|*/info.new) return 1;; esac; /opt/busybox/mv "$@"; }; '
+        self.assertEqual(self.run_sh(stub + "ab_core_left").returncode, 1)
+        self.assertTrue((folder / "info.old").exists())
+        self.sh("ab_core_left")
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
+
+    def test_an_old_core_without_a_note_of_its_own_is_tried_again(self):
+        # The storage was so full that its note got no second name, and it cannot be written back yet either.
+        self.sh(":")
+        self.installed.replace(self.run_dir / "core.old")
+        stub = 'cat() { case $1 in *core.old) return 1;; esac; /opt/busybox/cat "$@"; }; '
+        self.assertEqual(self.run_sh(stub + "ab_core_left").returncode, 1)
+        self.assertTrue((self.run_dir / "core.old").exists())
+        self.sh("ab_core_left")
+        self.assertEqual(self.current(), f"{BETA} lite arm64")
 
     def test_a_failed_exchange_keeps_the_note_if_rollback_fails(self):
         self.store("dbus", {"airbox_enable": "0"})
