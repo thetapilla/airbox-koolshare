@@ -455,11 +455,22 @@ class CoreTests(Router):
         # where it notes its number, it waits for a reader.
         (self.dir / "other").mkdir()
         os.mkfifo(self.dir / "other/core")
-        shell = self.start(f'RUN={self.dir}/other exec sh -c "$AB_LAUNCH" "$DATA/core/sing-box"')
+        (self.dir / "other/run").write_text("7.1\n")
+        shell = self.start(f'RUN={self.dir}/other exec sh -c "$AB_LAUNCH" "$DATA/core/sing-box" 7.1')
         self.until(lambda: Path(f"/proc/{shell.pid}/cmdline").read_bytes().startswith(b"sh\0-c\0"), "the shell")
         (self.run_dir / "core").write_text(f"{shell.pid}\n")
         self.service("stop")
         self.until(lambda: shell.poll() is not None, "the end of the shell", 10)
+
+    def test_a_start_that_comes_too_late_does_nothing(self):
+        # The shell that would become the core got no time until the stop was over, and until another core was running.
+        self.run_core()
+        pid = self.pid()
+        self.assertEqual(self.sh('sh -c "$AB_LAUNCH" "$DATA/core/sing-box" 7.1; echo "$?"'), "0\n")
+        self.assertEqual((self.pid(), self.core_calls("run")), (pid, 1))
+        self.service("stop")
+        self.assertEqual(self.sh('sh -c "$AB_LAUNCH" "$DATA/core/sing-box" 7.1; echo "$?"'), "0\n")
+        self.assertEqual((self.core_calls("run"), (self.run_dir / "core").exists()), (1, False))
 
     def test_a_core_that_has_just_started_is_stopped_too(self):
         # It became the core after the look at all processes, and before the look at the number that it noted.
@@ -506,6 +517,13 @@ class CoreTests(Router):
     def test_a_core_that_ends_while_its_output_stays_open_is_noticed(self):
         self.run_core({"after": 0, "exit": 2, "linger": True})
         self.until(lambda: self.core_calls("run") == 2 and self.phase() == "running", "the second start", 60)
+
+    def test_the_end_is_noticed_after_half_a_line(self):
+        # The core was cut off while it wrote, and a process of its own keeps the output open.
+        self.run_core({"after": 0, "exit": 2, "linger": True, "half": "goroutine 1 [run"})
+        self.until(lambda: self.core_calls("run") == 2 and self.phase() == "running", "the second start", 60)
+        self.assertIn("\tc\tgoroutine 1 [run\n", (self.run_dir / "log").read_text())
+        self.assertNotIn("\tc\t\n", (self.run_dir / "log").read_text())
 
     def test_a_stop_leaves_no_logger_of_the_run_behind(self):
         # A process of the core keeps its output open. The logger would mark the start of the next run.

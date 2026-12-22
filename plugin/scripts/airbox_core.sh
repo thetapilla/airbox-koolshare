@@ -7,10 +7,11 @@
 
 # The seconds that a start may take
 AB_START_LIMIT=${AIRBOX_START_LIMIT:-180}
-# The shell that becomes the core, unless a stop has begun. It notes its number
-# before it looks for the stop file. All of it is on one line: the shell's read
-# of a command line ends at the first line's end.
-AB_LAUNCH='echo $$ >"$RUN/core"; [ -f "$RUN/stop" ] || exec "$0" run --disable-color -D "$DATA/work" -c "$RUN/config.json"'
+# The shell that becomes the core of the run $1, unless a stop has begun. It notes
+# its number before it looks for the stop file. When it got no time until the
+# stop was over, its run is no longer the present one. All of it is on one line:
+# the shell's read of a command line ends at the first line's end.
+AB_LAUNCH='{ read -r run <"$RUN/run"; } 2>/dev/null; [ "$run" = "$1" ] || exit 0; echo $$ >"$RUN/core"; [ -f "$RUN/stop" ] || exec "$0" run --disable-color -D "$DATA/work" -c "$RUN/config.json"'
 
 ab_enabled() { [ "$(dbus get airbox_enable)" = 1 ]; }
 
@@ -83,7 +84,7 @@ ab_cores() {
     local pid= line=
     ab_processes "$DATA/core/sing-boxrun"
     { read -r pid <"$RUN/core"; read -r line <"/proc/$pid/cmdline"; } 2>/dev/null
-    case $line in *"$DATA/core/sing-boxrun"*|*"$DATA/core/sing-box") echo "$pid";; esac
+    case $line in *"$DATA/core/sing-boxrun"*|*"$DATA/core/sing-box"[0-9]*) echo "$pid";; esac
 }
 
 # Sets AB_OTHER to another plugin that handles the LAN's traffic now.
@@ -293,9 +294,10 @@ ab_core_run() {
     ab_events
     events=$AB_EVENTS
     {
-        PATH="$RUN/bin:$PATH" DISABLE_NFTABLES=1 sh -c "$AB_LAUNCH" "$DATA/core/sing-box"
+        PATH="$RUN/bin:$PATH" DISABLE_NFTABLES=1 sh -c "$AB_LAUNCH" "$DATA/core/sing-box" "$run"
         ab_core_ended $? "$run"
-        echo "$end"
+        # The core may have been cut off halfway through a line.
+        printf '\n%s\n' "$end"
     } 2>&1 | ab_logger "$AB_ACTIVE" "$end" &
     job=$!
     echo "$job" >"$RUN/logger"

@@ -14,6 +14,7 @@ change one run each:
     hup, term: false          it ignores the signal
     only: [TABLE, ...]        its auto_redirect installs jumps in these tables only
     names: [NAME, ...]        what its tun is called after the start, and then after each reload (default: tun0)
+    half: TEXT                the last thing that it writes before it crashes, without the end of the line
     occupy: [PATH, ...]       these paths become folders, so that no file can be written there: as on a full storage
     linger: true              a process of its own keeps its output open after it has ended, as a core that hangs
                               in the kernel would
@@ -176,6 +177,8 @@ def run(path, rejects, fails):
             os.replace(f"{PROC}/uptime.new", f"{PROC}/uptime")
             # The kernel closes the queue of a process that has ended. Its rules stay.
             queue()
+            sys.stdout.write(plan.get("half", ""))
+            sys.stdout.flush()
             sys.exit(plan["exit"])
         while received:
             number = received.pop(0)
