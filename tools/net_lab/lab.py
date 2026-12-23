@@ -493,7 +493,8 @@ TUN6 = {"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]}
 
 
 def ipv6():
-    """A tun with IPv6 addresses, too: some sites take the proxy, some stay direct, others are refused, and whoever connects to a device from outside gets its answers."""
+    """A tun with IPv6 addresses, too: some sites take the proxy, some stay direct, others are refused. Whoever connects to a device from outside
+    gets its answers, and names asked at the router's IPv6 addresses get the core's."""
     build()
     dual()
     before = state()
@@ -506,6 +507,10 @@ def ipv6():
     expect("a listed one takes the proxy", (tcp(LISTED6, port=8000), flow(LISTED6, 5, port=8000)), ("proxy", (5, "proxy")))
     expect("a refused one is not reached", (tcp(REFUSED6, port=8000), flow(REFUSED6, port=8000)), ("nothing", (0, "nothing")))
     expect("a connection from outside gets the device's answers", sh(f"curl -s -g --max-time 3 --interface {REFUSED6} http://[{LAN6}]:5000/", "wan", check=False), f"peer={REFUSED6}")
+    link_local = re.search(r"fe80[\da-f:]+", sh("ip -6 -o addr show dev br0 scope link")).group()
+    for what, server in (("global", ROUTER6), ("link-local", f"{link_local}%eth0")):
+        expect(f"a name asked at the router's {what} address gets the core's answer", sh(f"dig +short +time=2 +tries=1 @{server} www.example.org A", "lan", check=False).strip(),
+               lambda found: found.startswith("198.19."))
     service("stop")
     same_state(before, "stopped")
 
