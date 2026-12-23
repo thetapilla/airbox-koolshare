@@ -97,20 +97,12 @@ class NetTests(Router):
                         self.sh(f'"$RUN/bin/{tool}" -w -t mangle -A {chain} {rule}')
                     self.assertEqual(self.load("net")[tool]["mangle"][chain], [*rules.values(), *kept])
 
-    def test_wrapper_leaves_the_answers_to_connections_from_outside_alone(self):
-        # The core takes over the IPv6 connections of the devices in this chain. What a device answers to a connection from outside comes by, too.
-        chain, answers, takes = "sing-box-prerouting-tproxy", "-m conntrack --ctdir REPLY -j RETURN", "-p tcp -j TPROXY --on-port 4000 --tproxy-mark 0x1/0xffffffff"
-        # Also while another program changes the rules, at either step.
-        for codes in ([], [4, 0, 0, 0], [0, 4, 0, 0]):
-            with self.subTest(codes):
-                self.sh("ab_wrapper")
-                self.change(lambda net: (net["ip6tables"]["mangle"].pop(chain, None), net.update(codes=codes)))
-                self.assertEqual(self.sh(f'"$RUN/bin/ip6tables" -w -t mangle -N {chain} 2>/dev/null; echo $?'), "0\n")
-                self.sh(f'"$RUN/bin/ip6tables" -w -t mangle -A {chain} {takes}')
-                self.assertEqual(self.load("net")["ip6tables"]["mangle"][chain], [answers, takes])
-        # Another chain is as the core makes it.
-        self.sh('"$RUN/bin/ip6tables" -w -t mangle -N sing-box-prerouting-prematch')
-        self.assertEqual(self.load("net")["ip6tables"]["mangle"]["sing-box-prerouting-prematch"], [])
+    def test_wrapper_puts_no_rule_of_its_own_into_a_chain_of_the_core(self):
+        self.sh("ab_wrapper")
+        for chain in ("sing-box-prerouting-prematch", "sing-box-prerouting-tproxy", "sing-box-prerouting-dns"):
+            with self.subTest(chain):
+                self.assertEqual(self.sh(f'"$RUN/bin/ip6tables" -w -t mangle -N {chain}; echo $?'), "0\n")
+                self.assertEqual(self.load("net")["ip6tables"]["mangle"][chain], [])
 
     def test_wrapper_notes_what_the_core_installs(self):
         self.sh("ab_wrapper")

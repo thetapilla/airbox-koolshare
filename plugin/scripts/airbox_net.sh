@@ -53,11 +53,6 @@ while :; do
             place=\$("\$0" -t mangle -S PREROUTING | awk '/^-A/ { rules++; if (/ -j CONNMARK --restore-mark/) last = rules } END { print last + 1 }')
             (shift 4; exec $real $wait -t mangle -I PREROUTING "\$place" "\$@")
             code=\$?;;
-        ' -t mangle -N '*'-prerouting-tproxy ')
-            # The core takes the devices' IPv6 connections over with this chain. What a device answers
-            # to a connection from outside comes by as well, and has to go back the way it came.
-            $real $wait "\$@" && set -- -t mangle -A "\$4" -m conntrack --ctdir REPLY -j RETURN && $real $wait "\$@"
-            code=\$?;;
         *' -S '*)
             exec 3>&1
             error=\$($real $wait "\$@" 2>&1 >&3 3>&-)
