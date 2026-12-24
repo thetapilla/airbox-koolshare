@@ -97,11 +97,19 @@ python3 tools/smoke_httpdb.py --firmware-root .../RT-AX86U_PRO/rootfs --page --s
 | 页面读一次状态 | 0.07 秒 |
 | 每分钟检查一次 | 0.2 秒 |
 
+同月在 RT-BE86U（4.19 内核，开着 AiProtection 和 HW AQM，固件的 IPv6 关着）上，用同一套组件和一块单独的网卡做过：
+
+- 流量：名单内外的 TCP 和 UDP、连到路由器自己的长连接、`loopback_address`。直连和走代理的上传都进 AQM 管的那个硬件队列。
+- 恢复：核心崩溃、规则丢失。临时给测试网卡打开 IPv6，IPv6 的长连接和 DNS 也正常。
+- 管理：经过软件中心安装、运行中升级、lite 和 full 互换、更换到一半被中断、卸载。卸载后的文件、设置和网络都与安装前一致。
+
+没有接管真实局域网，也没有重启路由器。
+
 不方便动用真实局域网时，可以把 `AIRBOX_ROOT`、`AIRBOX_RUN`、`AIRBOX_WEB` 和 `AIRBOX_PATH` 指向临时目录，配置里的 `include_interface` 写一块单独的网卡，这样只有那块网卡上的流量会被接管。
 
 ## 没有覆盖的范围
 
-- 除 RT-AX86U Pro 以外的真机，以及 4.1 内核。
+- 除 RT-AX86U Pro 和 RT-BE86U 以外的真机，以及 4.1 内核。
 - 在真机上接管真实局域网：长时间负载、硬件加速。
 - 在真机上接管路由器自己的流量，以及和固件的传统 QoS 一起用。
 - OpenVPN、OpenConnect、IKEv2 和 SSTP 的实际连接。

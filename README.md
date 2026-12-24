@@ -54,7 +54,7 @@ Koolshare 软件中心基于 sing-box 内核的代理插件<br>
 TUF GAMING 小旋风 Pro WiFi7（TUF-BE6500）的内核缺少核心需要的功能，不能使用。
 
 > [!IMPORTANT]
-> 真机只在 RT-AX86U Pro 上测试过。其他机型用固件里的组件和模拟环境测试，详见[测试指南](docs/TESTING.md)。
+> 真机只在 RT-AX86U Pro 和 RT-BE86U 上测试过。其他机型用固件里的组件和模拟环境测试，详见[测试指南](docs/TESTING.md)。
 
 ## 文档
 
