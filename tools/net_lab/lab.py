@@ -472,6 +472,17 @@ def core():
     return int((RUN / "core").read_text())
 
 
+def freeze():
+    """Make the core hang. On a busy machine its threads go on for a moment after the signal."""
+    os.kill(core(), signal.SIGSTOP)
+
+    def still():
+        # A thread may just have ended.
+        with contextlib.suppress(OSError):
+            return all(path.read_text().rsplit(") ", 1)[1][0] == "T" for path in Path(f"/proc/{core()}/task").glob("*/stat"))
+    until(still, "the core to stand still")
+
+
 def start():
     service("start")
     until(lambda: phase() in ("running", "gaveup"), "the start")
@@ -954,7 +965,7 @@ def hang():
     """A core that hangs is replaced by the minute task."""
     build()
     start()
-    os.kill(core(), signal.SIGSTOP)
+    freeze()
     sh(f"{sys.executable} {__file__} burst {DIRECT} 80 200", "lan")
     expect("the device is cut off", tcp(DIRECT), "nothing")
     stopped = core()
@@ -962,7 +973,7 @@ def hang():
     recovers("after the hang")
     expect("another core runs", core() != stopped, True)
     # With little traffic only the next look, a minute later, can tell.
-    os.kill(core(), signal.SIGSTOP)
+    freeze()
     expect("the device is cut off again", tcp(DIRECT), "nothing")
     stopped = core()
     service("watch")
