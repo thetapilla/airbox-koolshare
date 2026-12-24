@@ -18,7 +18,7 @@ ab_fail() { ab_reply "{\"ok\":false,\"error\":\"$1\"}"; exit 0; }
 # backslash before every quote and backslash. The log gets what the rest
 # leaves, from its newest line backwards.
 ab_poll() {
-    local generation at=${1#*:} reset=false full=${2:-0} item value enabled=false channel= dpi=false memory=0 left=false
+    local generation at=${1#*:} reset=false full=${2:-0} item value enabled=false channel= dpi=false qos=false memory=0 left=false
     read -r generation <"$RUN/log.gen"
     case $at in ''|0|*[!0-9]*|????????*) reset=true;; esac
     [ "${1%%:*}" = "$generation" ] || reset=true
@@ -40,6 +40,8 @@ ab_poll() {
         ab_core_info
         ab_channel "$channel"
         ! grep -q '^tdts_udb ' "$PROC/modules" 2>/dev/null || dpi=true
+        # The type 0 is the traditional one.
+        [ "$(nvram get qos_enable)" != 1 ] || [ "$(nvram get qos_type)" != 0 ] || qos=true
     fi
     export AB_ITEM AB_PHASE AB_REASON AB_TEXT AB_ACTIVE AB_ID AB_EDITION AB_ARCH
     ab_reply "$({
@@ -47,7 +49,7 @@ ab_poll() {
         echo
         tail -c "+$((at + 1))" "$RUN/log" 2>/dev/null
     } | awk -v full="$full" -v enabled="$enabled" -v since="$((AB_UPTIME - AB_SINCE))" -v memory="$memory" -v channel="$AB_CHANNEL" \
-            -v dpi="$dpi" -v size="$AB_SIZE" -v generation="$generation" -v at="$at" -v reset="$reset" -v left="$left" '
+            -v dpi="$dpi" -v qos="$qos" -v size="$AB_SIZE" -v generation="$generation" -v at="$at" -v reset="$reset" -v left="$left" '
         function quote(text) {
             gsub(/["\\]/, "\\\\&", text); gsub(/\t/, "\\t", text); gsub(/[[:cntrl:]]/, " ", text)
             return "\"" text "\""
@@ -74,7 +76,7 @@ ab_poll() {
             head = "{\"ok\":true,\"phase\":" quote(ENVIRON["AB_PHASE"]) ",\"for\":" since ",\"reason\":" quote(ENVIRON["AB_REASON"]) ",\"text\":" quote(ENVIRON["AB_TEXT"]) \
                 ",\"enabled\":" enabled ",\"left\":" left ",\"memory\":" memory ",\"task\":" ENVIRON["AB_ITEM"]
             if (full == 1) head = head ",\"active\":" quote(ENVIRON["AB_ACTIVE"]) ",\"configs\":[" configs "],\"core\":{\"id\":" quote(ENVIRON["AB_ID"]) \
-                ",\"edition\":" quote(ENVIRON["AB_EDITION"]) ",\"arch\":" quote(ENVIRON["AB_ARCH"]) ",\"size\":" size "},\"channel\":" quote(channel) ",\"dpi\":" dpi
+                ",\"edition\":" quote(ENVIRON["AB_EDITION"]) ",\"arch\":" quote(ENVIRON["AB_ARCH"]) ",\"size\":" size "},\"channel\":" quote(channel) ",\"dpi\":" dpi ",\"qos\":" qos
             left = 24000 - cost(head)
             for (first = lines + 1; first > 1; first--) {
                 text = quote(line[first - 1])

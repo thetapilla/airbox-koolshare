@@ -64,15 +64,15 @@ class ApiTests(CoreSource):
         self.sh("ab_log info 你好; ab_phase_set gaveup config 'bad \"x\"'")
         answer = self.poll(full="1")
         info = (self.installed.parent / "info").read_text().split()
-        self.assertEqual({name: answer[name] for name in ("ok", "phase", "reason", "text", "enabled", "task", "active", "channel", "dpi", "memory")},
+        self.assertEqual({name: answer[name] for name in ("ok", "phase", "reason", "text", "enabled", "task", "active", "channel", "dpi", "qos", "memory")},
                          {"ok": True, "phase": "gaveup", "reason": "config", "text": 'bad "x"', "enabled": False, "task": None, "active": "home.json",
-                          "channel": "beta", "dpi": False, "memory": 0})
+                          "channel": "beta", "dpi": False, "qos": False, "memory": 0})
         self.assertEqual(answer["core"], {"id": BETA, "edition": "lite", "arch": "arm64", "size": int(info[4])})
         self.assertEqual([config["name"] for config in answer["configs"]], ["home.json"])
         self.assertLess(abs(answer["configs"][0]["time"] - time.time()), 60)
         self.assertEqual(answer["configs"][0]["size"], (self.conf / "home.json").stat().st_size)
         # Without the second part only what changes by itself.
-        self.assertFalse({"configs", "core", "channel", "dpi"} & set(self.poll()))
+        self.assertFalse({"configs", "core", "channel", "dpi", "qos"} & set(self.poll()))
 
     def test_poll_tells_how_long_the_core_runs_and_how_much_memory_it_takes(self):
         self.store("dbus", {"airbox_enable": "1"})
@@ -87,6 +87,13 @@ class ApiTests(CoreSource):
     def test_poll_notices_ai_protection(self):
         (self.proc / "modules").write_text("tdts_udb 12345 2 - Live 0x0 (P)\ntdts 999 1 tdts_udb, Live 0x0\n")
         self.assertTrue(self.poll(full="1")["dpi"])
+
+    def test_poll_notices_the_traditional_qos(self):
+        # The other kinds do not use the marks of connections: 1 is the adaptive one, 2 limits devices, 8 is the hardware's and 9 is Cake.
+        for enabled, kind, found in (("1", "0", True), ("0", "0", False), ("1", "1", False), ("1", "2", False), ("1", "8", False), ("1", "9", False), ("", "", False)):
+            with self.subTest(enabled=enabled, kind=kind):
+                self.store("nvram", {"qos_enable": enabled, "qos_type": kind})
+                self.assertEqual(self.poll(full="1")["qos"], found)
 
     def test_poll_reports_rules_left_while_the_guard_waits(self):
         self.sh(': >"$RUN/net"')
@@ -108,13 +115,14 @@ class ApiTests(CoreSource):
             (counted / applet.name).write_text(f'#!/opt/busybox/ash\necho {applet.name} >>"$AIRBOX_FAKES/used"\nexec /opt/busybox/{applet.name} "$@"\n')
             (counted / applet.name).chmod(0o755)
         self.env["AIRBOX_PATH"] = f"{self.bin}:{counted}"
-        for full in ("0", "1"):
+        # The whole answer, which the page asks for only now and then, also takes a look at the firmware's settings.
+        for full, most in (("0", 7), ("1", 9)):
             before = len(self.calls())
             (self.dir / "used").write_text("")
             self.poll(full=full)
             used = [call[0] for call in self.calls()[before:]] + (self.dir / "used").read_text().split()
             self.assertNotIn("core", used)
-            self.assertLessEqual(len(used), 8, used)
+            self.assertLessEqual(len(used), most, used)
 
     def test_poll_returns_only_new_log_lines(self):
         self.sh("ab_log info one")

@@ -564,6 +564,16 @@ const tests = {
       ok(words, await until(`${row('home.json')} && ${inRow('home.json', '.ab-hints')}.innerText === ${JSON.stringify(words)}`), await text(row('home.json')));
       ok('does not get in the way', await until(runs));
     }
+    // Which marks last depends on what else the router runs.
+    const marks = (...values) => ['0x3', '0x4', '0x5'].reduce((text, old, k) => text.replace(`"${old}"`, JSON.stringify(values[k])), EXAMPLE), high = marks('0x3000', '0x4000', '0x5000');
+    const low = '路由器开着 AiProtection，三行标记要照示例写 0x3、0x4、0x5，更大的值它不会保留。', up = '路由器开着传统 QoS，三行标记要写成 0x3000、0x4000、0x5000，否则有的连接会不通。',
+      none = '路由器同时开着传统 QoS 和 AiProtection，没有哪组标记能用，有的连接会不通，要关掉其中一个。';
+    for (const [dpi, qos, config, words] of [[true, false, high, low], [true, false, marks('0x3', '0x4', '0x2025'), low], [true, false, marks(1, '2', '0X6'), ''], [false, true, EXAMPLE, up], [false, true, cases[0][1], up],
+      [false, true, high, ''], [true, true, EXAMPLE, none], [true, true, high, none], [true, true, cases[0][1], none], [false, false, high, '']]) {
+      router.reset({ 'home.json': config }); router.run(); Object.assign(router, { dpi, qos }); router.requests.length = 0; await b.go(router.url);
+      await until(`${runs}`); while (!actions().includes('read')) await sleep(20); await sleep(100);
+      same(`marks with ${dpi ? 'AiProtection' : 'no engine'}, ${qos ? 'QoS' : 'no QoS'}, ${/"auto_redirect_output_mark": [^\n,]*/.exec(config)[0]}`, await text(inRow('home.json', '.ab-hints')), words);
+    }
     router.reset({ 'home.json': EXAMPLE }); router.run(); router.dpi = true; router.requests.length = 0; await b.go(router.url);
     await until(`${runs}`); while (!actions().includes('read')) await sleep(20); await sleep(100);
     same('the example has none', await text(inRow('home.json', '.ab-hints')), '');

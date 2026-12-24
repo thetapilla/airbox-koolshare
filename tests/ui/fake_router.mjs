@@ -26,7 +26,7 @@ export class Router {
   calm() { Object.assign(this, { skin: 'ASUSWRT', pause: 120, late: {}, reads: [], waits: [], uploads_late: [], full: false, refuse: null, finish: null, frozen: null }); }
   stamp() { return this.frozen ?? now(); }
   reset(configs = {}) {
-    Object.assign(this, { configs: new Map(), active: '', phase: 'stopped', reason: '', text: '', since: now(), enabled: false, memory: 0, task: null, channel: 'beta', dpi: false, left: false,
+    Object.assign(this, { configs: new Map(), active: '', phase: 'stopped', reason: '', text: '', since: now(), enabled: false, memory: 0, task: null, channel: 'beta', dpi: false, qos: false, left: false,
       core: { id: '1.15.0-beta.4-r1', edition: 'lite', arch: 'arm64', size: 9363456 }, generation: (this.generation || 100) + 1, log: '', broken: '', offers: {}, update: null });
     for (const [name, text] of Object.entries(configs)) { this.configs.set(name, { text, time: now() - 7200 }); this.active ||= name; }
   }
@@ -131,7 +131,7 @@ export class Router {
   poll([place, full]) {
     const [generation, at] = place.split(':'), reset = generation !== String(this.generation) || at === '0', bytes = Buffer.from(this.log), from = reset ? 0 : Number(at);
     return { phase: this.phase, for: now() - this.since, reason: this.reason, text: this.text, enabled: this.enabled, memory: this.memory, task: this.task, left: !!this.left,
-      ...(full === '1' ? { active: this.active, configs: [...this.configs].map(([name, c]) => ({ name, size: Buffer.byteLength(c.text), time: c.time })), core: this.core, channel: this.channel, dpi: this.dpi } : {}),
+      ...(full === '1' ? { active: this.active, configs: [...this.configs].map(([name, c]) => ({ name, size: Buffer.byteLength(c.text), time: c.time })), core: this.core, channel: this.channel, dpi: this.dpi, qos: this.qos } : {}),
       log: { at: `${this.generation}:${bytes.length}`, reset, text: bytes.subarray(from).toString() } };
   }
 

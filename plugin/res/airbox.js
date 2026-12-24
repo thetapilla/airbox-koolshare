@@ -161,14 +161,20 @@ function parse(src) {
 }
 
 // What works, but differently from what most people expect. Nothing is blocked or changed because of it.
-function hints(src, dpi) {
+// DPI is whether AiProtection's engine runs, QOS whether the firmware's traditional QoS does.
+function hints(src, dpi, qos) {
   const config = parse(src).value, list = x => x == null ? [] : [].concat(x);
   const tun = list(config && config.inbounds).find(x => x && x.type === 'tun');
   if (!tun) return [];
   const found = [], rules = list(config.route && config.route.rules).filter(x => x && typeof x === 'object');
   const bypass = rules.findIndex(x => x.action === 'bypass'), sniff = rules.findIndex(x => x.action === 'sniff');
   const home = rules.some(x => x.action === 'bypass' && (x.ip_is_private === true || list(x.ip_cidr).some(y => /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(y))));
-  if (dpi && tun.auto_redirect && !['input', 'output', 'reset'].every(x => tun[`auto_redirect_${x}_mark`])) found.push('路由器开着 AiProtection，tun 里要加三行标记，否则直连 UDP 会逐包经过核心，端口转发会失效。');
+  // The core remembers by the marks of connections what it has decided. The engine leaves it three bits, which are the ones that QoS takes.
+  const marks = ['input', 'output', 'reset'].map(x => Number(tun[`auto_redirect_${x}_mark`])), all = marks.every(x => x > 0);
+  if (tun.auto_redirect && dpi && qos) found.push('路由器同时开着传统 QoS 和 AiProtection，没有哪组标记能用，有的连接会不通，要关掉其中一个。');
+  else if (tun.auto_redirect && dpi && !all) found.push('路由器开着 AiProtection，tun 里要加三行标记，否则直连 UDP 会逐包经过核心，端口转发会失效。');
+  else if (tun.auto_redirect && dpi && marks.some(x => x > 7)) found.push('路由器开着 AiProtection，三行标记要照示例写 0x3、0x4、0x5，更大的值它不会保留。');
+  else if (tun.auto_redirect && qos && !(all && marks.every(x => x % 64 === 0))) found.push('路由器开着传统 QoS，三行标记要写成 0x3000、0x4000、0x5000，否则有的连接会不通。');
   if (!list(tun.include_interface).length) found.push('tun 没写 include_interface，会连路由器自己和访客网络一起接管。');
   if (!tun.auto_redirect) found.push('tun 没开 auto_redirect，直连流量也会全部经过核心。');
   if (!home) found.push('没有让内网地址走 bypass，访问其他网段和端口回流可能不通。');
@@ -194,7 +200,7 @@ function paint(src, bad) {
 
 /* ---------- State ---------- */
 
-const S = { list: [], active: '', phase: 'stopped', reason: '', text: '', since: 0, enabled: false, memory: 0, core: null, channel: '', dpi: false,
+const S = { list: [], active: '', phase: 'stopped', reason: '', text: '', since: 0, enabled: false, memory: 0, core: null, channel: '', dpi: false, qos: false,
   task: null, doing: '', lost: '', ready: false, left: false };
 const size = n => n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB';
 const mib = n => (n / 1048576).toFixed(1);
@@ -246,7 +252,7 @@ function take(answer, whole) {
   if (S.ready && S.task && !busy() && (worked || !ran || ran.id !== S.task.id)) full = true;
   logs(answer.log);
   if (whole) {
-    Object.assign(S, { active: answer.active, core: answer.core, dpi: answer.dpi });
+    Object.assign(S, { active: answer.active, core: answer.core, dpi: answer.dpi, qos: answer.qos });
     if (!S.channel) { $('channel').value = S.channel = answer.channel; $('edition').value = answer.core.edition || 'lite'; }
     reconcile(answer.configs);
     core();
@@ -397,7 +403,7 @@ function sync(c) {
       sub.querySelector('button').onclick = async () => { await open(c); jump(c, c.err); };
     } else put(sub, (c.size === null ? '' : `${size(c.size)}，${when(c.time)}`) + (dirty(c) ? '，<span class="warn">有未保存的修改</span>' : ''));
   }
-  put(q('.ab-hints'), c.saved === null || c.err ? '' : hints(c.saved, S.dpi).map(text => `<div class="ab-hint">${esc(text)}</div>`).join(''));
+  put(q('.ab-hints'), c.saved === null || c.err ? '' : hints(c.saved, S.dpi, S.qos).map(text => `<div class="ab-hint">${esc(text)}</div>`).join(''));
   const slot = q('.ab-slot');
   if (c.slot) put(slot, `<span class="ab-wait">${c.slot}</span>`);
   else if (c.gone) put(slot, '');
