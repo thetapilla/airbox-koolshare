@@ -231,10 +231,10 @@ def restore(table, rules):
     sh(f"{IPTABLES}/iptables-restore", text=text)
 
 
-def tailscale():
+def tailscale(tool="iptables"):
     """The rule that tailscaled puts first whenever it starts: the bits of a connection's mark that it takes for its own go to the packet."""
     rule = "PREROUTING {} -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
-    sh(f"{IPTABLES}/iptables -t mangle -D {rule.format('')} 2>/dev/null; {IPTABLES}/iptables -t mangle -I {rule.format(1)}")
+    sh(f"{IPTABLES}/{tool} -t mangle -D {rule.format('')} 2>/dev/null; {IPTABLES}/{tool} -t mangle -I {rule.format(1)}")
 
 
 # What AiProtection's engine does in this scenario: the number that it gives the flows, or 0 without it, and whether one of its features counts packets
@@ -700,6 +700,39 @@ def router_idle():
     router(dpi=11000, counts=False)
 
 
+def leaving():
+    """No packet leaves with the core's mark: the network drivers choose the queue of the port by it. The firmware's own rules for the way out come after that."""
+    build(dpi=11000)
+    dual()
+    for tool in ("iptables", "ip6tables"):
+        tailscale(tool)
+    before = state()
+    config(tun=TUN6, rules=SPLIT6)
+    start()
+
+    def count():
+        """Which marks the packets have at the very end"""
+        for tool in ("iptables", "ip6tables"):
+            sh(f"{IPTABLES}/{tool} -t mangle -N PORT; " + "; ".join(f"{IPTABLES}/{tool} -t mangle -A PORT -m mark --mark {queue}/0x7" for queue in range(8))
+               + f"; {IPTABLES}/{tool} -t mangle -A POSTROUTING ! -o tun0 -j PORT")
+        expect("both ways work", (tcp(DIRECT), flow(DIRECT, 20), tcp(LISTED), flow(LISTED, 20), flow(DIRECT6, 20, port=8000), flow(LISTED6, 20, port=8000), flow(WAN_IP, 20, "wan", 5000)),
+               ("direct", (20, "direct"), "proxy", (20, "proxy"), (20, "direct"), (20, "proxy"), (20, f"peer={WAN_GATEWAY}")))
+        found = {queue: 0 for queue in range(8)}
+        for tool in ("iptables", "ip6tables"):
+            for packets, queue in re.findall(r"^ *(\d+) .* mark match 0x(\d)/0x7", sh(f"{IPTABLES}/{tool} -t mangle -nvxL PORT"), re.M):
+                found[int(queue)] += int(packets)
+            sh(f"{IPTABLES}/{tool} -t mangle -D POSTROUTING ! -o tun0 -j PORT; {IPTABLES}/{tool} -t mangle -F PORT; {IPTABLES}/{tool} -t mangle -X PORT")
+        return {queue for queue in found if found[queue]}
+    expect("every packet takes the first queue", count(), {0})
+    # As when the firmware sets up a QoS of its own
+    sh(f"{IPTABLES}/iptables -t mangle -F POSTROUTING")
+    expect("the lab shows what the rule is for", count(), {0, 4})
+    service("watch")
+    expect("the minute task brings it back", count(), {0})
+    service("stop")
+    same_state(before, "stopped")
+
+
 def qos():
     """The firmware's traditional QoS keeps a class in the low three bits of the marks. With the core's marks higher up both work."""
     build()
@@ -1031,7 +1064,7 @@ def package(file, model, machine):
 
 HELPERS = {"serve": serve, "echo": echo, "talk": talk, "volley": volley, "ask": ask, "stranger": stranger, "packets": packets, "burst": burst, "rules": rules}
 SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "ipv6": ipv6, "ipv6_dpi": ipv6_dpi, "ipv6_idle": ipv6_idle, "router": router,
-             "router_dpi": router_dpi, "router_idle": router_idle, "qos": qos, "forward": forward, "route": route, "crash": crash, "hang": hang, "rebuild": rebuild, "trespass": trespass, "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
+             "router_dpi": router_dpi, "router_idle": router_idle, "leaving": leaving, "qos": qos, "forward": forward, "route": route, "crash": crash, "hang": hang, "rebuild": rebuild, "trespass": trespass, "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
 
 
 def main():

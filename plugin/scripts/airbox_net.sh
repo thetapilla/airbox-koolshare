@@ -367,10 +367,10 @@ ab_net_back() {
 # of a table ends at a target without a library. What else matters is listed
 # chain by chain then. Only auto_redirect has the core install chains: those of
 # another program stay as they are. With "all" it is about what has to go: the
-# plugin's own chain comes along, which auto_route alone has as well, and
-# nothing is counted. It fails when a table that the kernel has cannot be
-# listed, because another program holds it for longer than the plugin tries, and
-# prints what the others have.
+# plugin's own chain, which auto_route alone has as well, and the rule of
+# ab_unmark come along, and nothing is counted. It fails when a table that the
+# kernel has cannot be listed, because another program holds it for longer than
+# the plugin tries, and prints what the others have.
 ab_core_rules() {
     local tool table tables="nat mangle filter" redirect=1 failed=0 chain chains code found listing
     if ab_planned queue; then :
@@ -403,6 +403,7 @@ ab_core_rules() {
         $1 == "#" { at = $2 " " $3; next }
         ($1 != "-N" && $1 != "-A") || seen[at, $0]++ { next }
         $1 == "-N" { if (ours($2)) print at, $0; next }
+        all && at ~ / mangle$/ && /^-A POSTROUTING -m mark --mark 0x[0-9a-f]+\/0xff00ffff -j MARK --set-xmark 0x0\/0xff00ffff *$/ { print at, $0; next }
         !ours($2) && match($0, / -j [^ ]+/) && ours(substr($0, RSTART + 4, RLENGTH - 4)) { print at, $0 }
         !all && $2 ~ /^sing-box-/ && $2 !~ /^sing-box-local-/ && !rules[at " rules " $2]++ { counted[++chains] = at " rules " $2 }
         END { for (i = 1; i <= chains; i++) print counted[i], rules[counted[i]] }'
@@ -625,6 +626,28 @@ ab_tuns() {
         END { exit failed }'
 }
 
+# Takes the core's mark off what leaves the router, before the firmware may give
+# it one for its way out. Broadcom's network drivers choose the queue of a port by
+# the low three bits. The first queue is the one for everything: the others go
+# before it, and the firmware's queue management leaves them out. The core
+# remembers by the marks of connections, so nothing depends on this one any more.
+# The bits 16 to 23 are Tailscale's. AB_UNMARK is the rule for it. True when it
+# was not there.
+ab_unmark() {
+    local tool found=1
+    ab_marks
+    AB_UNMARK=
+    [ $((${AB_OUT:-0} & 7)) != 0 ] || return 1
+    AB_UNMARK="-m mark --mark $AB_OUT/0xff00ffff -j MARK --set-xmark 0x0/0xff00ffff"
+    for tool in iptables ip6tables; do
+        case "$(ab_ipt "$tool" -t mangle -S POSTROUTING)" in *"-A POSTROUTING $AB_UNMARK"*) continue;; esac
+        # The listing ends at a target without a library, and there may be one in front of it by now.
+        ab_ipt "$tool" -t mangle -D POSTROUTING $AB_UNMARK
+        ab_ipt "$tool" -t mangle -I POSTROUTING $AB_UNMARK && found=0
+    done
+    return "$found"
+}
+
 # Lets what comes out of these tuns, or goes into them, pass the firmware's
 # filter. INPUT and FORWARD end with a rule that drops every new flow that they
 # do not know: an answer from an address that the device has not asked, for one,
@@ -636,6 +659,7 @@ ab_tuns() {
 # anew, or when not all lists came. The caller has set AB_PID.
 ab_admit() {
     local tool family=4 tuns listing change changes tries again= changed= core=$AB_PID
+    ! ab_unmark || changed=1
     if [ -n "${1:-}" ] || [ ! -f "$RUN/tuns" ]; then ab_tuns >"$RUN/tuns" || again=1; fi
     for tool in iptables ip6tables; do
         tuns=$(echo $(sed -n "s/^$family //p" "$RUN/tuns"))
@@ -676,7 +700,10 @@ ab_admit() {
     done
     [ -z "$again" ] || rm -f "$RUN/tuns"
     # The guard clears up without the lock when the core ends. What has come after that would stay.
-    [ -z "$changed" ] || { ab_core && [ "$AB_PID" = "$core" ]; } || ab_expel
+    [ -z "$changed" ] || { ab_core && [ "$AB_PID" = "$core" ]; } || {
+        ab_expel
+        [ -z "$AB_UNMARK" ] || for tool in iptables ip6tables; do ab_ipt "$tool" -t mangle -D POSTROUTING $AB_UNMARK; done
+    }
 }
 
 # Closes this way again. The core gives its tun up when it loads anew, and

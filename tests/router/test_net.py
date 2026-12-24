@@ -906,6 +906,47 @@ class NetTests(Router):
         self.assertEqual(self.admit()[1], 0)
         self.assertEqual(self.load("net"), before)
 
+    # What goes out
+
+    def leaving(self, new=""):
+        """The rules that the packets pass last, by tool, and the number of changes."""
+        found, changes = self.admit(new, "mangle")
+        return {tool: found[tool]["POSTROUTING"] for tool in found}, changes
+
+    def test_packets_leave_without_the_mark_of_the_core(self):
+        # Its low three bits choose the queue of the network port. Tailscale's own bits in between are left alone.
+        rule = "-m mark --mark {}/0xff00ffff -j MARK --set-xmark 0x0/0xff00ffff"
+        for text, mark in ((EXAMPLE_MARKS, "0x4"), (EXAMPLE, "0x2024")):
+            with self.subTest(mark):
+                self.network_again()
+                other = "-o ppp0 -j QOSO"
+                self.change(lambda net: [net[tool]["mangle"].update(POSTROUTING=[other]) for tool in ("iptables", "ip6tables")])
+                self.before_start(text)
+                self.tuns("tun0")
+                # In front of the others: the firmware may give the packet a mark of its own there.
+                whole = dict.fromkeys(("iptables", "ip6tables"), [rule.format(mark), other])
+                self.assertEqual(self.leaving("new")[0], whole)
+                self.assertEqual(self.leaving(), (whole, 0))
+                # The firmware writes one of the tables anew, and another program puts something in front that ends the listing.
+                self.change(lambda net: net["iptables"]["mangle"].update(POSTROUTING=[other]))
+                self.assertEqual(self.leaving()[0], whole)
+                self.change(lambda net: (net["ip6tables"]["mangle"]["POSTROUTING"].insert(0, "-p tcp -j NOTHERE"), net.update(missing=["NOTHERE"])))
+                self.assertEqual(self.leaving()[0]["ip6tables"], [rule.format(mark), "-p tcp -j NOTHERE", other])
+                self.change(lambda net: (net["ip6tables"]["mangle"]["POSTROUTING"].remove("-p tcp -j NOTHERE"), net.update(missing=[])))
+                self.sh("ab_net_back")
+                net = self.load("net")
+                self.assertEqual({tool: net[tool]["mangle"]["POSTROUTING"] for tool in whole}, dict.fromkeys(whole, [other]))
+
+    def test_a_mark_that_no_queue_looks_at_stays(self):
+        # Those for the firmware's own QoS have their bits higher up. Without auto_redirect there are none.
+        for text in (EXAMPLE_MARKS.replace('0x3"', '0x3000"').replace('0x4"', '0x4000"').replace('0x5"', '0x5000"'),
+                     '{ "inbounds": [{ "type": "tun", "auto_route": true }] }', EXAMPLE.replace('"type"', '"auto_redirect_output_mark": "0b100", "type"')):
+            with self.subTest(text):
+                self.network_again()
+                self.before_start(text)
+                self.tuns("tun0")
+                self.assertEqual(self.leaving("new"), ({"iptables": [], "ip6tables": []}, 0))
+
     def test_clear_closes_the_way_out_of_the_tun(self):
         # Also with auto_route alone, where the core has no chains. Those of another sing-box stay.
         for text in (EXAMPLE, '{ "inbounds": [{ "type": "tun", "auto_route": true }] }'):
