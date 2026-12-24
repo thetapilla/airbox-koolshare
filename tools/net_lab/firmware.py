@@ -136,8 +136,8 @@ def poll():
     return api("poll", "0:0", "1")
 
 
-def job(*params, timeout=90, meanwhile=lambda: None):
-    """Start an action that takes longer, and return how it ended."""
+def job(*params, timeout=300, meanwhile=lambda: None):
+    """Start an action that takes longer, and return how it ended. A start takes a minute in the emulator, and more on a busy machine."""
     answer = api(*params)
     if not answer.get("task"):
         raise RuntimeError(f"{params}: {answer}")
