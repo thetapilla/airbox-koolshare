@@ -540,7 +540,8 @@ const tests = {
       [{ reason: 'config', text: 'decode config at home.json: row 3, column 7' }, 'home.json 有问题，核心没有启动\ndecode config at home.json: row 3, column 7\n改好以后点“再试一次”，或者换一份配置。'],
       [{ reason: 'conflict', text: 'fancyss' }, 'fancyss 正在运行，Airbox 没有启动\n两个插件同时接管流量会互相影响。先停用它，再回来打开。'],
       [{ reason: 'start', text: 'start service: port taken' }, '核心连续启动失败，已撤掉全部规则\nstart service: port taken\n现在上网不受影响，但不走代理。处理好以后点“再试一次”，或者换一份配置。'],
-      [{ reason: 'kernel', text: 'addrtype' }, '这台路由器跑不了核心\n内核里缺少 addrtype。']];
+      [{ reason: 'kernel', text: 'addrtype' }, '这台路由器跑不了核心\n内核里缺少 addrtype。'],
+      [{ reason: 'ipv6', text: 'tun 写了 IPv6 地址，但固件没有开启 IPv6' }, '固件没有开启 IPv6，核心没有启动\nhome.json 的 tun 写了 IPv6 地址。在固件里打开 IPv6，或者删掉这个地址，再点“再试一次”。']];
     for (const [set, words] of cases) {
       Object.assign(router, { phase: 'gaveup', ...set });
       ok(set.reason, await until(`document.querySelector('#ab-notice p')?.innerText === ${JSON.stringify(words)}`), await text(`document.querySelector('#ab-notice p')`));

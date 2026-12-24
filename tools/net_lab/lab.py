@@ -682,6 +682,36 @@ def ipv6_idle():
     ipv6(dpi=715, counts=False)
 
 
+def ipv6_off():
+    """While the firmware's IPv6 is off, a tun cannot have an IPv6 address: the plugin says so and does not try. When the firmware only restarts its network, the core gets another chance."""
+    build()
+
+    def switch(off):
+        sh(f"for i in all default lo; do echo {off:d} >/proc/sys/net/ipv6/conf/$i/disable_ipv6; done; "
+           f"for i in INPUT OUTPUT FORWARD; do {IPTABLES}/ip6tables -P $i {'DROP' if off else 'ACCEPT'}; done")
+    switch(True)
+    before = state()
+    config(tun=TUN6)
+    service("start")
+    until(lambda: phase() in ("gaveup", "retrying", "running"), "the outcome")
+    expect("the reason is told", (RUN / "phase").read_text().rstrip("\n").split("|")[::2], ["gaveup", "ipv6"])
+    expect("the core has not been tried", "FATAL" in (RUN / "log").read_text(), False)
+    same_state(before, "given up")
+    config()
+    start()
+    works("IPv4 alone")
+    service("stop")
+    same_state(before, "stopped")
+    (WORK / "nvram.json").write_text(json.dumps({"wan0_state_t": "2", "ntp_ready": "1", "ipv6_service": "dhcp6"}))
+    config(tun=TUN6)
+    service("start")
+    until(lambda: phase() in ("gaveup", "retrying", "running"), "the first attempt")
+    expect("the lab shows what the kernel says then", (RUN / "phase").read_text(), lambda text: text.startswith("retrying|") and "permission denied" in text)
+    switch(False)
+    recovers("once IPv6 is back")
+    service("stop")
+
+
 def router(**options):
     """The core covers the router itself and the guest network, too, over both families. Nobody else's connection to or from the router suffers."""
     build(**options)
@@ -1117,7 +1147,7 @@ def package(file, model, machine):
 
 
 HELPERS = {"serve": serve, "echo": echo, "talk": talk, "volley": volley, "ask": ask, "stranger": stranger, "packets": packets, "burst": burst, "rules": rules}
-SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "ipv6": ipv6, "ipv6_dpi": ipv6_dpi, "ipv6_idle": ipv6_idle, "router": router,
+SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "ipv6": ipv6, "ipv6_dpi": ipv6_dpi, "ipv6_idle": ipv6_idle, "ipv6_off": ipv6_off, "router": router,
              "router_dpi": router_dpi, "router_idle": router_idle, "leaving": leaving, "qos": qos, "forward": forward, "route": route, "crash": crash, "hang": hang, "rebuild": rebuild, "trespass": trespass, "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
 
 

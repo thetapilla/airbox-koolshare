@@ -287,6 +287,45 @@ class CoreTests(Router):
         after = self.load("net")
         self.assertEqual([after[tool]["mangle"]["POSTROUTING"] for tool in ("iptables", "ip6tables")], [before[tool]["mangle"]["POSTROUTING"] for tool in ("iptables", "ip6tables")])
 
+    def test_a_tun_with_ipv6_addresses_needs_the_ipv6_of_the_firmware(self):
+        # While that is off, the kernel lets no interface have such an address, and lo no such route.
+        both, four = ({"inbounds": [{**TUN, "address": addresses}], "fake": {}} for addresses in (["172.19.0.1/30", "fdfe:dcba:9876::1/126"], ["172.19.0.1/30"]))
+        (self.proc / "net/ip6_tables_targets").write_text("NFQUEUE\n")
+        for name in ("all", "default", "lo"):
+            self.sysctl(f"ipv6/conf/{name}/disable_ipv6", "1")
+        before = self.load("net")
+        self.config("home.json", json.dumps(both))
+        self.service("start")
+        self.reach("gaveup")
+        self.assertEqual(self.reason(), ("ipv6", "tun 写了 IPv6 地址，但固件没有开启 IPv6"))
+        self.assertIn("\te\ttun 写了 IPv6 地址，但固件没有开启 IPv6，没有启动\n", (self.run_dir / "log").read_text())
+        # Nothing is tried, nothing is loaded into the kernel, and nothing is left.
+        self.assertEqual((self.core_calls("run"), self.slept(), self.calls("modprobe"), (self.run_dir / "net").exists()), (0, [], [], False))
+        self.assertEqual({tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}, {tool: before[tool] for tool in ("iptables", "ip6tables")})
+        # The page tells it as the outcome of a switch as well.
+        self.config("travel.json", json.dumps(both))
+        self.config("home.json", json.dumps(four))
+        self.service("start")
+        self.reach("running")
+        result = self.locked("ab_use travel.json")
+        self.assertEqual((result.returncode, result.stdout), (2, "tun 写了 IPv6 地址，但固件没有开启 IPv6\n"))
+        self.assertEqual((self.active(), self.phase()), ("home.json", "running"))
+
+    def test_only_the_firmwares_setting_makes_a_start_with_ipv6_hopeless(self):
+        # The firmware switches IPv6 off for a moment, too, when it restarts the network. Then the core tries, and tries again.
+        plan = {"redirect": "queue 100\nrules 9000\nfamily 4\nfamily 6\nredirect 4\nredirect 6\n", "route": "rules 9000\nfamily 4\nfamily 6\n", "four": "queue 100\nrules 9000\nfamily 4\nredirect 4\n"}
+        self.sh(":")
+        for what, setting, default, lo, off in (("redirect", "disabled", "1", "1", True), ("route", "disabled", "1", "1", True), ("four", "disabled", "1", "1", False),
+                                                ("redirect", "dhcp6", "1", "1", False), ("redirect", "disabled", "0", "0", False),
+                                                # Only the connections that the core takes over need a route on lo.
+                                                ("redirect", "disabled", "0", "1", True), ("route", "disabled", "0", "1", False)):
+            with self.subTest(what=what, setting=setting, default=default, lo=lo):
+                (self.run_dir / "plan").write_text(plan[what])
+                self.store("nvram", {"ipv6_service": setting})
+                self.sysctl("ipv6/conf/default/disable_ipv6", default)
+                self.sysctl("ipv6/conf/lo/disable_ipv6", lo)
+                self.assertEqual(self.run_sh("ab_ipv6_off").returncode == 0, off)
+
     # Failures
 
     def test_crash_clears_rules_before_retrying(self):

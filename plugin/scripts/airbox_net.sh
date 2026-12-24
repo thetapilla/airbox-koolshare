@@ -862,6 +862,17 @@ ab_kernel_ipv6() {
     ab_kernel_has targets TPROXY || echo TPROXY
 }
 
+# True when a tun has an IPv6 address and the firmware's IPv6 is off. The kernel
+# lets no new interface have such an address then, and lo no route for the
+# connections that the core takes over. The firmware switches it off for a moment
+# as well, when it restarts the network: its setting has to say the same.
+ab_ipv6_off() {
+    local lo=
+    ab_planned family 6 && [ "$(nvram get ipv6_service)" = disabled ] || return 1
+    ! ab_planned redirect 6 || lo=$PROC/sys/net/ipv6/conf/lo/disable_ipv6
+    grep -qs 1 "$PROC/sys/net/ipv6/conf/default/disable_ipv6" $lo
+}
+
 # Loads the kernel modules that the core needs and prints what is still
 # missing, one name per line.
 ab_kernel_missing() {
