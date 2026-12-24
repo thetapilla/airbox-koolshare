@@ -4,7 +4,7 @@
 
 # Airbox
 
-Koolshare 软件中心的 sing-box 插件<br>
+Koolshare 软件中心基于 sing-box 内核的代理插件<br>
 一份配置决定分流，直连流量留在内核
 
 [![Plugin checks](https://github.com/thetapilla/airbox-koolshare/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/thetapilla/airbox-koolshare/actions/workflows/test.yml)
