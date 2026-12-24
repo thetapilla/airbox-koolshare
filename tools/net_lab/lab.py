@@ -38,7 +38,7 @@ DIRECT, LISTED, LISTED_SITE, DNS = "93.184.216.34", "203.0.113.50", "142.250.1.1
 # Fake addresses that a device brings along from a proxy of its own. Such proxies count from the first one, too.
 STRAY = "198.18.0.2", "198.18.7.7"
 # An address through which a device reaches itself, with the option loopback_address
-LOOPBACK = "10.7.0.1"
+LOOPBACK, LOOPBACK6 = "10.7.0.1", "fd07::1"
 # The same for IPv6, which only the scenarios ipv6 and route have
 LAN6, ROUTER6, WAN6, WAN_GATEWAY6 = "2600:1f00:50::100", "2600:1f00:50::1", "2600:1f00:1::2", "2600:1f00:1::1"
 DIRECT6, LISTED6, REFUSED6 = "2606:2800:21f::34", "2620:0:2d0::50", "2607:f8b0:1::50"
@@ -682,11 +682,12 @@ def router(**options):
     build(**options)
     dual()
     before = state()
-    config(tun={**TUN6, "include_interface": ["br0", "br1", "lo"], "loopback_address": LOOPBACK}, rules=SPLIT6)
+    config(tun={**TUN6, "include_interface": ["br0", "br1", "lo"], "loopback_address": [LOOPBACK, LOOPBACK6]}, rules=SPLIT6)
     start()
     works("devices")
     # Out of the tun and into the router: the answers have to go back there.
-    expect("the router and a device connect to themselves", (lasting(LOOPBACK, "rt"), tcp(LOOPBACK, port=5000)), (f"peer={LOOPBACK}",) * 2)
+    for family, address in ((4, LOOPBACK), (6, LOOPBACK6)):
+        expect(f"IPv{family}: the router and a device connect to themselves", (lasting(address, "rt"), tcp(address, port=5000)), (f"peer={address}",) * 2)
     expect("guests are covered as well", (web("www.example.org", "guest"), web("www.example.net", "guest"), tcp(LISTED, "guest")), ("proxy", "direct", "proxy"))
     # Without a feature that counts, the engine writes over the marks each time, and nothing tells the router's own connection over IPv6 that the core has taken over.
     known = engine["counts"]

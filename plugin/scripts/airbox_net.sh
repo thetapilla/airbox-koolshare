@@ -123,6 +123,9 @@ case $rule in
         fi;;
     '-t mangle -A '*"-output-prematch -m mark --mark $out/"*' -j CONNMARK '*)
         rule="${rule%%-m *}! -p tcp -m ${rule#* -m }";;
+    '-t mangle -A '*'-output-tproxy -m connmark --mark '*' -j MARK '*)
+        # A connection into the tun, through loopback_address, has the same mark. What it sends is marked for the tun by now.
+        [ -z "$out" ] || rule="${rule%%-m *}-m mark ! --mark $in/0xffffffff -m ${rule#* -m }";;
     '-t mangle -A '*'-prerouting-tproxy -m mark --mark '*' -j TPROXY '*)
         put ${rule%%-m *}-m socket --transparent -p tcp -j ${rule#* -j } 2>/dev/null;;
     '-t mangle -A '*'-prerouting-tproxy -m connmark --mark '*' -j TPROXY '*)

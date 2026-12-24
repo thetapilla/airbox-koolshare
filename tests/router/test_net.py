@@ -154,8 +154,7 @@ class NetTests(Router):
                 self.assertEqual(self.fill(f"{chain} {asked}"), [f"{chain} {wanted or asked}"])
                 self.change(lambda net: net["ip6tables"]["mangle"].pop(chain))
         # So do the chains that such a chain leads into, until the core goes on with the devices' connections.
-        rules = ["sing-box-output-tproxy -m connmark --mark {1} -m conntrack --ctdir ORIGINAL -j MARK --set-xmark 0x1/0xffffffff",
-                 "sing-box-cont-12 -j CONNMARK --set-xmark {1}", "sing-box-cont-12 -m connmark ! --mark {7} -j CONNMARK --set-xmark {3}"]
+        rules = ["sing-box-output-tproxy -m connmark --mark {1} -j RETURN", "sing-box-cont-12 -j CONNMARK --set-xmark {1}", "sing-box-cont-12 -m connmark ! --mark {7} -j CONNMARK --set-xmark {3}"]
         low, high = {str(n): f"0x{n}/0x7" for n in (1, 3, 7)}, dict.fromkeys("137", core)
         fill = lambda rules, marks: [rule.format(None, *(marks.get(str(n)) for n in range(1, 8))) for rule in rules]
         self.assertEqual(self.fill(*fill(rules, low)), fill(rules, high))
@@ -163,6 +162,10 @@ class NetTests(Router):
         self.assertEqual(self.fill(*fill(rules, low)), fill(rules, low))
         rule = "sing-box-output -p tcp -m connmark --mark {} -j RETURN"
         self.assertEqual(self.fill(rule.format("0x7/0x7"), tool="iptables", table="nat"), [rule.format(core)])
+        # A connection into the tun, to an address of loopback_address, has the same mark. Its packets have theirs by then: only the others are for the core to take over.
+        rule = "sing-box-output-tproxy {}-m connmark --mark {} -m conntrack --ctdir ORIGINAL -j MARK --set-xmark 0x1/0xffffffff"
+        self.change(lambda net: net["ip6tables"]["mangle"].pop("sing-box-output-tproxy"))
+        self.assertEqual(self.fill(rule.format("", "0x1/0x7")), [rule.format("-m mark ! --mark 0x3/0xffffffff ", core)])
         # What the core sends to the router itself out of the tun is answered through the tun.
         rule = "sing-box-prerouting-prematch -i tun0 -m conntrack --ctdir ORIGINAL {}-j CONNMARK --set-xmark {}"
         self.assertEqual(self.fill(rule.format("", "0x7/0x7")), [rule.format("-m addrtype --dst-type LOCAL -m connmark ! --mark 0x15 ", core), rule.format("-m addrtype ! --dst-type LOCAL ", "0x7/0x7")])
