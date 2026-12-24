@@ -164,7 +164,7 @@ def iptables(args):
         if chains is None:
             return fail(3, f"can't initialize {tool} table `{table}': Table does not exist")
         command, chain, rule = args[0], args[1] if len(args) > 1 else None, " ".join(args[2:])
-        if command == "-S" and chain and chain not in chains:
+        if command in ("-S", "-L") and chain and chain not in chains:
             return fail(1, "No chain/target/match by that name.")
         elif command == "-S":
             shown = [chain] if chain else sorted(chains, key=lambda name: (name not in BUILT_IN[table], (BUILT_IN[table] + [name]).index(name), name))
@@ -177,6 +177,16 @@ def iptables(args):
                             sys.stdout.flush()
                             return fail(1, f"Can't find library for target `{target}'")
                     print(f"-A {name} {text}")
+        elif command == "-L":
+            # Unlike the other listing, this one goes on after a target without a library.
+            print(f"Chain {chain} (policy ACCEPT)\nnum  target     prot opt source               destination         ")
+            for number, text in enumerate(chains[chain], 1):
+                target, details = text.split(" -j ")[-1].split(" ", 1)[0], ""
+                if target in net["missing"]:
+                    details = "[8 bytes of unknown target data] "
+                elif "--restore-mark" in text:
+                    details = "CONNMARK restore mask 0xff0000"
+                print(f"{number:<4} {target:<10} all  --  0.0.0.0/0            0.0.0.0/0            {details}")
         elif command == "-N":
             if chain in chains:
                 return fail(1, "Chain already exists.")

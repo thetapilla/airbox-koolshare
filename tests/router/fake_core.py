@@ -153,6 +153,7 @@ def run(path, rejects, fails):
                 with open(os.environ["RUN"] + "/made", "a") as made:
                     made.writelines(f"{tool} -t {table} -A {chain} {rule}\n" for tool in ("iptables", "ip6tables") for table, chains in net[tool].items()
                                     for chain, rules in chains.items() if chain.startswith("sing-box-") and "-local-" not in chain for rule in rules)
+                    made.writelines(f"{tool} -t {table} -I {chain} {rule}\n" for tool, table, chain, rule in network.jumps(net))
             for name in os.listdir(f"{PROC}/sys/net/ipv4/conf"):
                 with open(f"{PROC}/sys/net/ipv4/conf/{name}/rp_filter", "w") as out:
                     out.write("0\n")

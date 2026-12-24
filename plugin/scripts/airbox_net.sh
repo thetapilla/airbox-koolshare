@@ -33,7 +33,8 @@ AB_XT=${AIRBOX_XT:-/tmp/.xt}
 #    a. connections that the core has taken over with TPROXY, all TCP over IPv6,
 #       are known by their sockets;
 #    b. each question to the router's DNS server is decided anew. TPROXY takes
-#       them packet by packet, and a device may ask more than one from one port;
+#       them packet by packet, and a device may ask more than one from one port.
+#       AiProtection looks into all of them, whatever the mark says;
 #    c. connections that the router opens itself, or answers, have their marks in
 #       the two highest bits, which no count reaches: 01 goes through the core, 11
 #       goes directly. Without a counting feature, AiProtection writes 10. TCP that
@@ -41,8 +42,8 @@ AB_XT=${AIRBOX_XT:-/tmp/.xt}
 #       AiProtection looks no further once its count, without other bits, is full;
 #    d. nothing else is written into the marks of flows that come in: 0x15 is what
 #       AiProtection drops, and other low bits would make it 0x14, the full count.
-# They also note in RUN/made what goes into the core's chains. The first list of
-# its rules is measured by that: see ab_hooks_made.
+# They also note in RUN/made what goes into the core's chains, and the jumps into
+# them. The first list of its rules is measured by that: see ab_hooks_made.
 ab_wrapper() {
     local tool real wait
     ab_marks
@@ -68,9 +69,14 @@ run() {
         case " $* " in
             ' -t mangle -I PREROUTING '*)
                 # Looked for at every attempt: the program in the way may be the one that restores marks.
-                place=$("$0" -t mangle -S PREROUTING | awk '/^-A/ { rules++; if (/ -j CONNMARK --restore-mark/) last = rules } END { print last + 1 }')
-                (shift 4; exec $real -t mangle -I PREROUTING "$place" "$@")
-                code=$?;;
+                # Unlike the other listing, this one goes on after a target without a library.
+                place=$($real -t mangle -L PREROUTING -n --line-numbers)
+                code=$?
+                if [ "$code" = 0 ]; then
+                    place=$(printf '%s\n' "$place" | awk '/ CONNMARK restore/ { last = $1 } END { print last + 1 }')
+                    (shift 4; exec $real -t mangle -I PREROUTING "$place" "$@")
+                    code=$?
+                fi;;
             *' -S '*)
                 exec 3>&1
                 error=$($real "$@" 2>&1 >&3 3>&-)
@@ -88,13 +94,14 @@ run() {
     done
 }
 
-# The same, and notes a rule that went into a chain of the core.
+# The same, and notes a rule that went into a chain of the core, or a jump into one.
 put() {
     run "$@" || return
-    case "$3 $4" in "-A sing-box-local-"*) ;; "-A sing-box-"*) echo "$tool $*" >>"$made";; esac
+    case "$3 $4" in "-A sing-box-local-"*) ;; "-A sing-box-"*|"-I "*) echo "$tool $*" >>"$made";; esac
 }
 
-# None of the core's rules has a word with a space in it, so they are changed as text.
+# None of the core's rules has a word with a space in it, so they are changed as text. When a
+# rule that comes on top of them fails, so does the core's: it starts anew then.
 set -f
 rule="$* "
 own=$0.own
@@ -108,7 +115,7 @@ case $rule in
         rule="${rule%%/0xffffffff -j *}/${rule##*/}${rule#*/0xffffffff }";;
     '-t mangle -A '*'-prerouting-prematch -i '*' -j CONNMARK --set-xmark '*)
         # A connection out of the tun that ends on the router: its answers go back into the tun.
-        put ${rule%%-j *}-m addrtype --dst-type LOCAL -m connmark ! --mark 0x15 -j CONNMARK --set-xmark 0x40000000/0xc0000000
+        put ${rule%%-j *}-m addrtype --dst-type LOCAL -m connmark ! --mark 0x15 -j CONNMARK --set-xmark 0x40000000/0xc0000000 || exit
         rule="${rule%%-j *}-m addrtype ! --dst-type LOCAL -j ${rule#* -j }";;
     '-t mangle -A '*'-prerouting-mark -j CONNMARK --set-xmark '*)
         rule="${rule%%-j *}-m addrtype ! --dst-type LOCAL -j ${rule#* -j }";;
@@ -119,7 +126,7 @@ case $rule in
         elif [ -f "$own" ]; then rule="${rule%%-m *}-p tcp -m ${rule#* -m }"
         else
             mask=${rule##*/}
-            put ${rule%%-m *}-p udp --dport 53 -m addrtype --dst-type LOCAL -j CONNMARK --set-xmark "0x0/${mask%% *}"
+            put ${rule%%-m *}-p udp --dport 53 -m addrtype --dst-type LOCAL -j CONNMARK --set-xmark "0x0/${mask%% *}" || exit
         fi;;
     '-t mangle -A '*"-output-prematch -m mark --mark $out/"*' -j CONNMARK '*)
         rule="${rule%%-m *}! -p tcp -m ${rule#* -m }";;
@@ -127,7 +134,8 @@ case $rule in
         # A connection into the tun, through loopback_address, has the same mark. What it sends is marked for the tun by now.
         [ -z "$out" ] || rule="${rule%%-m *}-m mark ! --mark $in/0xffffffff -m ${rule#* -m }";;
     '-t mangle -A '*'-prerouting-tproxy -m mark --mark '*' -j TPROXY '*)
-        put ${rule%%-m *}-m socket --transparent -p tcp -j ${rule#* -j } 2>/dev/null;;
+        # A kernel without this match leaves the core with its own rule. That another program was in the way is no answer.
+        put ${rule%%-m *}-m socket --transparent -p tcp -j ${rule#* -j } 2>/dev/null || [ $? != 4 ] || exit 4;;
     '-t mangle -A '*'-prerouting-tproxy -m connmark --mark '*' -j TPROXY '*)
         # Once the socket is gone only the mark tells. With an address of the router as the destination it is a count.
         ! grep -q -- '-prerouting-tproxy -m socket ' "$made" || rule="${rule%%-m *}-m addrtype ! --dst-type LOCAL -m ${rule#* -m }";;
@@ -168,11 +176,11 @@ ab_ipt() {
 # Notes in RUN/plan what to expect from the core with its config: "queue N" for
 # its packet queue, "rules N" for the first of ten priorities of policy rules and
 # "rule N" for a single one, as far as a tun installs any, "family 4" and
-# "family 6" for the families of the addresses of a tun that routes, "tproxy"
-# when one that redirects has an IPv6 address, "marks IN OUT" for the marks of
-# what goes through the core and of what goes directly, and "quiet" when the log
-# does not tell that the core has started. The core installs policy rules only
-# for those families.
+# "family 6" for the families of the addresses of a tun that routes, "redirect 4"
+# and "redirect 6" for those of one that redirects, "marks IN OUT" for the marks
+# of what goes through the core and of what goes directly, and "quiet" when the
+# log does not tell that the core has started. The core installs policy rules and
+# firewall rules only for those families.
 #
 # A config has comments, as //, # and /* */, and a value may be on another line
 # than its name. The names that matter here are used nowhere else in a config, so
@@ -221,7 +229,8 @@ ab_net_plan() {
             if (tun["auto_redirect"] == "true") {
                 plan["queue " (tun["auto_redirect_nfqueue"] + 0 ? tun["auto_redirect_nfqueue"] + 0 : 100)] = 1
                 plan["rule 1"] = plan["rule " (tun["auto_redirect_iproute2_fallback_rule_index"] + 0 ? tun["auto_redirect_iproute2_fallback_rule_index"] + 0 : 32768)] = 1
-                if ("family 6" in tun) plan["tproxy"] = 1
+                if ("family 4" in tun) plan["redirect 4"] = 1
+                if ("family 6" in tun) plan["redirect 6"] = 1
                 marks = "marks " mark(tun["auto_redirect_input_mark"], "0x2023") " " mark(tun["auto_redirect_output_mark"], "0x2024")
                 # The core knows more ways to write a number than the shell does.
                 if (marks ~ /^marks (0[xX][0-9a-fA-F]+|[0-9]+) (0[xX][0-9a-fA-F]+|[0-9]+)$/) plan[marks] = 1
@@ -289,11 +298,13 @@ ab_net_plan() {
         }' "$RUN/config.json" >"$RUN/plan.new" && mv -f "$RUN/plan.new" "$RUN/plan"
 }
 
-# True when RUN/plan has a line of KIND.
+# True when RUN/plan has a line of KIND, or the one with VALUE.
 ab_planned() {
-    local kind
+    local kind value
     [ -f "$RUN/plan" ] || return 1
-    while read -r kind _; do [ "$kind" != "$1" ] || return 0; done <"$RUN/plan"
+    while read -r kind value _; do
+        [ "$kind" != "$1" ] || [ "$value" != "${2:-$value}" ] || return 0
+    done <"$RUN/plan"
     return 1
 }
 
@@ -375,10 +386,10 @@ ab_net_back() {
 # of a table ends at a target without a library. What else matters is listed
 # chain by chain then. Only auto_redirect has the core install chains: those of
 # another program stay as they are. With "all" it is about what has to go: the
-# plugin's own chain, which auto_route alone has as well, and the rule of
-# ab_unmark come along, and nothing is counted. It fails when a table that the
-# kernel has cannot be listed, because another program holds it for longer than
-# the plugin tries, and prints what the others have.
+# plugin's own chain, which auto_route alone has as well, comes along, and
+# nothing is counted. It fails when a table that the kernel has cannot be listed,
+# because another program holds it for longer than the plugin tries, and prints
+# what the others have.
 ab_core_rules() {
     local tool table tables="nat mangle filter" redirect=1 failed=0 chain chains code found listing
     if ab_planned queue; then :
@@ -411,7 +422,6 @@ ab_core_rules() {
         $1 == "#" { at = $2 " " $3; next }
         ($1 != "-N" && $1 != "-A") || seen[at, $0]++ { next }
         $1 == "-N" { if (ours($2)) print at, $0; next }
-        all && at ~ / mangle$/ && /^-A POSTROUTING -m mark --mark 0x[0-9a-f]+\/0xff00ffff -j MARK --set-xmark 0x0\/0xff00ffff *$/ { print at, $0; next }
         !ours($2) && match($0, / -j [^ ]+/) && ours(substr($0, RSTART + 4, RLENGTH - 4)) { print at, $0 }
         !all && $2 ~ /^sing-box-/ && $2 !~ /^sing-box-local-/ && !rules[at " rules " $2]++ { counted[++chains] = at " rules " $2 }
         END { for (i = 1; i <= chains; i++) print counted[i], rules[counted[i]] }'
@@ -419,17 +429,19 @@ ab_core_rules() {
 }
 
 # Prints the core's policy rules as "4 PRIORITY RULE" and "6 PRIORITY RULE"
-# lines, and fails when a list of rules does not come. They have its priorities
-# and were not there when ab_net_save ran. Once the list HOOKS, RUN/hooks unless
-# named, has been taken after the start, a rule also has to be on it: another
-# program may add rules of the same priority later. A family that the list has
-# none of is then one that the core installs nothing in, unless the tun has an
-# address there. In a family that the tun has no address of, the core installs
-# only the rule with which strict_route closes it.
+# lines. When the list of a family does not come, it fails and prints those of the
+# other one. They have the core's priorities and were not there when ab_net_save
+# ran. Once the list HOOKS, RUN/hooks unless named, has been taken after the
+# start, a rule also has to be on it: another program may add rules of the same
+# priority later. A family that the list has none of is then one that the core
+# installs nothing in, unless the tun has an address there. In a family that the
+# tun has no address of, the core installs only the rule with which strict_route
+# closes it.
 ab_core_policy() {
-    local four six
+    local four six failed=0
     [ -f "$RUN/net" ] && [ -f "$RUN/plan" ] || return 0
-    four=$(ab_rules_of 4) && six=$(ab_rules_of 6) || return 1
+    four=$(ab_rules_of 4) || failed=1
+    six=$(ab_rules_of 6) || failed=1
     printf '# 4\n%s\n# 6\n%s\n' "$four" "$six" | awk -v plan="$RUN/plan" -v hooks="${1:-$RUN/hooks}" -v net="$RUN/net" '
         BEGIN {
             while ((getline line < plan) > 0) {
@@ -467,6 +479,7 @@ ab_core_policy() {
             if (priority == 1) sub(/lookup [0-9]+/, "lookup", text)
             if (within(priority) && claimed(text, family)) print family, priority, $0
         }'
+    return "$failed"
 }
 
 # Removes everything that the core installed, and the plugin's own chain, and
@@ -476,10 +489,12 @@ ab_core_policy() {
 ab_rules_clear() {
     local left=3 tool table kind rule family priority code=0 redirect=0 listed list
     : >>"$RUN/gone"
+    ab_unmark_rule
     # It looks again afterwards: a program that had read a table before and
     # writes it back now brings the jumps back.
     while
         listed=1
+        ab_unmark_off || listed=0
         ab_core_rules all >"$RUN/rules" || listed=0
         ab_core_policy >"$RUN/policy" || listed=0
         [ -s "$RUN/rules" ] || [ -s "$RUN/policy" ] || [ "$listed" = 0 ]
@@ -547,8 +562,8 @@ ab_hooks() {
 # that it covers, jumps in each table that it uses and policy rules. A firewall
 # rebuild replaces whole tables, and the firmware clears all policy rules of a
 # family at once. The families are those of the tun's addresses, when the config
-# names them. What strict_route adds to close the family that the tun has no
-# address of covers nothing.
+# names them, and a tun that only routes has no jumps. What strict_route adds to
+# close the family that the tun has no address of covers nothing.
 ab_hooks_whole() {
     awk -v plan="$RUN/plan" '
         BEGIN {
@@ -556,6 +571,7 @@ ab_hooks_whole() {
                 if (line ~ /^queue /) redirect = 1
                 if (line ~ /^rules /) route = 1
                 if (line ~ /^family /) { covered[substr(line, 8)] = 1; told = 1 }
+                if (line ~ /^redirect /) redirected[substr(line, 10)] = 1
             }
         }
         / -j sing-box-unreachable-| unreachable$/ || $3 == "rules" { next }
@@ -565,7 +581,7 @@ ab_hooks_whole() {
                 count = seen[family, "nat"] + seen[family, "mangle"] + seen[family, "filter"] + seen[family, "rules"]
                 if (count) any = 1
                 # IPv6 has no nat table here.
-                whole = redirect ? count >= (family == 4 ? 4 : 3) : seen[family, "rules"]
+                whole = redirect && (!told || redirected[family]) ? count >= (family == 4 ? 4 : 3) : seen[family, "rules"]
                 if (told ? covered[family] && !whole : redirect && count && !whole) exit 1
             }
             exit route && !any
@@ -599,26 +615,33 @@ ab_hooks_lost() {
 
 # True when no chain of the core has fewer rules, by RUN/hooks, than the core has
 # put into it, by the notes of the wrapper. Another program may have deleted some
-# before anybody has looked.
+# before anybody has looked. With "whole" it is about the jumps into them, too. A
+# listing that ends in front of one, at a target without a library, hides it from
+# every look.
 ab_hooks_made() {
-    [ ! -f "$RUN/made" ] || awk '
-        FILENAME == ARGV[1] { if ($3 == "rules") number[$1, $2, $4] = $5; next }
-        !seen[$0]++ { made[$1, $3, $5]++ }
-        END { for (chain in made) if (number[chain] + 0 < made[chain]) exit 1 }' "$RUN/hooks" "$RUN/made"
+    [ ! -f "$RUN/made" ] || awk -v whole="${1:-}" '
+        function target() { return match($0, / -j [^ ]+/) ? substr($0, RSTART + 4, RLENGTH - 4) : "" }
+        FILENAME == ARGV[1] {
+            if ($3 == "rules") number[$1, $2, $4] = $5
+            else if ($3 == "-A") number[$1, $2, $4, target()]++
+            next
+        }
+        !seen[$0]++ { if ($4 != "-I") made[$1, $3, $5]++; else if (whole != "") made[$1, $3, $5, target()]++ }
+        END { for (what in made) if (number[what] + 0 < made[what]) exit 1 }' "$RUN/hooks" "$RUN/made"
 }
 
 # Prints the tuns that the core routes into, as "4 NAME" and "6 NAME" lines for
 # the families, and fails when not all lists came. The kernel tells which
 # interfaces the core has open, and the core's policy rules name the routing
-# tables that lead into the tuns. The interface of a WireGuard endpoint, through
-# which others may come in, is only among the former. The main table leads
-# everywhere. A name that ends with a plus sign means many names to iptables.
+# tables that lead into the tuns. While a tun routes, there are some of both. The
+# interface of a WireGuard endpoint, through which others may come in, is only
+# among the former. The main table leads everywhere. A name that ends with a plus
+# sign means many names to iptables.
 ab_tuns() {
     local open rules family table
-    rules=$(ab_core_policy) || return 1
-    [ -n "$rules" ] || return 0
-    open=$(grep -hs '^iff:' "$PROC/$AB_PID"/fdinfo/*)
-    [ -n "$open" ] || return 0
+    ab_planned rules || return 0
+    rules=$(ab_core_policy) && open=$(grep -hs '^iff:' "$PROC/$AB_PID"/fdinfo/*)
+    [ -n "$rules" ] && [ -n "$open" ] || return 1
     {
         printf '%s\n' "$open"
         printf '%s\n' "$rules" | sed -n 's/^\([46]\) .* lookup \([^ ]*\).*/\1 \2/p' | sort -u | while read -r family table; do
@@ -634,26 +657,55 @@ ab_tuns() {
         END { exit failed }'
 }
 
+# Sets AB_UNMARK to the rule of ab_unmark, by the marks of the plan, or to nothing
+# when there is no need for one. The bits 16 to 23 are Tailscale's: they are left
+# out, unless the core's mark has some of them.
+ab_unmark_rule() {
+    local mask=0xff00ffff
+    ab_marks
+    AB_UNMARK=
+    [ $((${AB_OUT:-0} & 7)) != 0 ] || return 0
+    [ $((AB_OUT & 0xff0000)) = 0 ] || mask=0xffffffff
+    AB_UNMARK="-m mark --mark $AB_OUT/$mask -j MARK --set-xmark 0x0/$mask"
+}
+
 # Takes the core's mark off what leaves the router, before the firmware may give
 # it one for its way out. Broadcom's network drivers choose the queue of a port by
 # the low three bits. The first queue is the one for everything: the others go
 # before it, and the firmware's queue management leaves them out. The core
 # remembers by the marks of connections, so nothing depends on this one any more.
-# The bits 16 to 23 are Tailscale's. AB_UNMARK is the rule for it. True when it
-# was not there.
+# Its own connections have it in both families, whatever addresses the tun has.
+# The rule stands in front of the others: one of them could end the way of a
+# packet, or give it a mark that this one would take. True when it was not there.
 ab_unmark() {
-    local tool found=1
-    ab_marks
-    AB_UNMARK=
-    [ $((${AB_OUT:-0} & 7)) != 0 ] || return 1
-    AB_UNMARK="-m mark --mark $AB_OUT/0xff00ffff -j MARK --set-xmark 0x0/0xff00ffff"
+    local tool rest found=1
+    ab_unmark_rule
+    [ -n "$AB_UNMARK" ] || return 1
     for tool in iptables ip6tables; do
-        case "$(ab_ipt "$tool" -t mangle -S POSTROUTING)" in *"-A POSTROUTING $AB_UNMARK"*) continue;; esac
-        # The listing ends at a target without a library, and there may be one in front of it by now.
-        ab_ipt "$tool" -t mangle -D POSTROUTING $AB_UNMARK
+        rest=$(ab_ipt "$tool" -t mangle -S POSTROUTING)
+        rest=${rest#*-A POSTROUTING }
+        case $rest in "$AB_UNMARK"*) case ${rest#"$AB_UNMARK"} in *" $AB_UNMARK"*) ;; *) continue;; esac;; esac
+        ab_unmark_off "$tool"
         ab_ipt "$tool" -t mangle -I POSTROUTING $AB_UNMARK && found=0
     done
     return "$found"
+}
+
+# Deletes the rule AB_UNMARK, with TOOL or in both families, also where the
+# listing of the chain ends before it. Fails when another program holds the table
+# for longer than the plugin tries.
+ab_unmark_off() {
+    local tool code failed=0
+    [ -n "$AB_UNMARK" ] || return 0
+    for tool in ${1:-iptables ip6tables}; do
+        while
+            ab_ipt "$tool" -t mangle -D POSTROUTING $AB_UNMARK
+            code=$?
+            [ "$code" = 0 ]
+        do :; done
+        [ "$code" != 4 ] || failed=1
+    done
+    return "$failed"
 }
 
 # Lets what comes out of these tuns, or goes into them, pass the firmware's
@@ -664,13 +716,17 @@ ab_unmark() {
 # whatever the firmware forbids, as its parental controls do, stays forbidden.
 # While all is in place, nothing is changed. RUN/tuns has the names. They are
 # looked for once, and again with "new", when the core has started or loaded
-# anew, or when not all lists came. The caller has set AB_PID.
+# anew. When not all lists came, what did come counts for this time only. The
+# caller has set AB_PID.
 ab_admit() {
-    local tool family=4 tuns listing change changes tries again= changed= core=$AB_PID
+    local tool family=4 found tuns listing change changes tries changed= core=$AB_PID
     ! ab_unmark || changed=1
-    if [ -n "${1:-}" ] || [ ! -f "$RUN/tuns" ]; then ab_tuns >"$RUN/tuns" || again=1; fi
+    [ -z "${1:-}" ] || rm -f "$RUN/tuns"
+    if [ -f "$RUN/tuns" ]; then found=$(cat "$RUN/tuns")
+    elif found=$(ab_tuns); then printf '%s\n' "$found" >"$RUN/tuns.new" && mv -f "$RUN/tuns.new" "$RUN/tuns"
+    fi
     for tool in iptables ip6tables; do
-        tuns=$(echo $(sed -n "s/^$family //p" "$RUN/tuns"))
+        tuns=$(echo $(printf '%s\n' "$found" | sed -n "s/^$family //p"))
         family=6 tries=0
         [ -n "$tuns" ] || continue
         # It looks again afterwards: another program may have written the table back as it was before.
@@ -706,25 +762,30 @@ ab_admit() {
             printf '%s\n' "$changes" | while read -r change; do ab_ipt "$tool" -t filter $change || break; done
         done
     done
-    [ -z "$again" ] || rm -f "$RUN/tuns"
     # The guard clears up without the lock when the core ends. What has come after that would stay.
     [ -z "$changed" ] || { ab_core && [ "$AB_PID" = "$core" ]; } || {
         ab_expel
-        [ -z "$AB_UNMARK" ] || for tool in iptables ip6tables; do ab_ipt "$tool" -t mangle -D POSTROUTING $AB_UNMARK; done
+        ab_unmark_off
+        # The guard has started another core by now, and may have let its tun through already.
+        ! ab_core || ab_admit new
     }
 }
 
-# Closes this way again. The core gives its tun up when it loads anew, and
-# another program may get the name meanwhile.
+# Closes this way again, and fails when it stays open. The core gives its tun up
+# when it loads anew, and another program may get the name meanwhile.
 ab_expel() {
-    local tool chain
+    local tool chain failed=0
     rm -f "$RUN/tuns"
     for tool in iptables ip6tables; do
+        # Without its rules the chain lets nothing through, whatever jumps are left.
+        ab_ipt "$tool" -t filter -F airbox-tun
+        [ $? != 4 ] || failed=1
         for chain in INPUT FORWARD; do
             while ab_ipt "$tool" -t filter -D "$chain" -j airbox-tun; do :; done
         done
-        ab_ipt "$tool" -t filter -F airbox-tun && ab_ipt "$tool" -t filter -X airbox-tun
+        ab_ipt "$tool" -t filter -X airbox-tun
     done
+    return "$failed"
 }
 
 # Reads the core's packet queue: AB_BOUND is 1 while the core listens,
@@ -778,19 +839,24 @@ ab_kernel_lacks() {
     [ ! -e "$PROC/net/if_inet6" ] || [ -n "$(ip -6 rule 2>/dev/null)" ] || echo ip6-rule
 }
 
-# Prints what a tun with IPv6 addresses needs beyond the rest and the kernel does
-# not have: the core takes the devices' IPv6 connections over with it, and the
-# firmware does not load its module by itself. The plan tells about the tun. The
-# module that ab_wrapper has a use for is loaded as well, if there is one.
-ab_kernel_ipv6() {
+# True when ip6_tables has NAME among its KIND, "matches" or "targets", after a
+# look for its module: the firmware does not load these by itself.
+ab_kernel_has() {
     local tries
-    ab_planned tproxy || return 0
-    grep -qx socket "$PROC/net/ip6_tables_matches" 2>/dev/null || modprobe xt_socket 2>/dev/null
     for tries in 1 2; do
-        grep -qx TPROXY "$PROC/net/ip6_tables_targets" 2>/dev/null && return 0
-        [ "$tries" = 2 ] || modprobe xt_TPROXY 2>/dev/null
+        grep -qx "$2" "$PROC/net/ip6_tables_$1" 2>/dev/null && return 0
+        [ "$tries" = 2 ] || modprobe "xt_$2" 2>/dev/null
     done
-    echo TPROXY
+    return 1
+}
+
+# Prints what a tun with IPv6 addresses needs beyond the rest and the kernel does
+# not have: the core takes the devices' IPv6 connections over with it. Without the
+# match that ab_wrapper has a use for, the core works by its own rules.
+ab_kernel_ipv6() {
+    ab_planned redirect 6 || return 0
+    ab_kernel_has matches socket || ab_log warn "内核没有 socket 匹配，路由器开着 AiProtection 时，走代理的 IPv6 TCP 会不通"
+    ab_kernel_has targets TPROXY || echo TPROXY
 }
 
 # Loads the kernel modules that the core needs and prints what is still

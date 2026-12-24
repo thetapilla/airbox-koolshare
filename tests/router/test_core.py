@@ -791,6 +791,15 @@ class CoreTests(Router):
         self.until(lambda: self.core_calls("SIGHUP") == 1, "the reload")
         self.assertEqual(self.admitted(), {"iptables": [], "ip6tables": []})
 
+    def test_a_reload_waits_until_the_old_name_gets_nothing_through(self):
+        # Another program holds the filter for longer than the plugin tries again. The core would give up its tun all the same.
+        self.run_core()
+        self.lose("nat")
+        self.assertEqual(self.locked('ab_ipt() { case " $* " in *" filter -F "*) return 4;; esac; "$@" 2>/dev/null; }; ab_watch').returncode, 0)
+        self.assertEqual(self.core_calls("SIGHUP"), 0)
+        self.service("watch")
+        self.assertEqual((self.core_calls("SIGHUP"), set(self.rules().values()), self.admitted()), (1, {1}, {"iptables": ["tun0"], "ip6tables": ["tun0"]}))
+
     def test_a_core_that_cannot_restore_its_rules_is_restarted(self):
         self.run_core({"hup": False}, {}, {"after": 0, "exit": 1})
         self.lose("nat")

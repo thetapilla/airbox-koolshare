@@ -195,7 +195,7 @@ ab_hooks_note() {
     mv -f "$RUN/hooks.new" "$RUN/hooks"
     ab_events
     AB_DISTURBED=0
-    [ "$listed" = 1 ] && [ "$AB_EVENTS" = "$1" ] && ab_hooks_made && { [ "${2:-}" != whole ] || ab_hooks_whole; } || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
+    [ "$listed" = 1 ] && [ "$AB_EVENTS" = "$1" ] && ab_hooks_made "${2:-}" && { [ "${2:-}" != whole ] || ab_hooks_whole; } || { AB_DISTURBED=1; echo disturbed >"$RUN/hooks"; }
 }
 
 # The guard
@@ -448,7 +448,7 @@ ab_started() {
 ab_files_clear() {
     local name
     rm -rf "${RUN:?}/bin"
-    for name in backlog config.json core events fatal hooks.new logger made recheck run started stop tuns; do
+    for name in backlog config.json core events fatal hooks.new logger made recheck run started stop tuns tuns.new; do
         rm -f "${RUN:?}/$name"
     done
     rm -f "${RUN:?}"/exit.*
@@ -596,7 +596,8 @@ ab_repair() {
         ab_events
         events=$AB_EVENTS
         ab_queue
-        ab_expel
+        # While another program holds the filter, the core could not change it either. The next look comes in a minute.
+        ab_expel || return 0
         rm -f "$RUN/started" "$RUN/made"
         kill -HUP "$AB_PID"
         if ab_settle 20 "$AB_BOUND" "$AB_LISTENER"; then

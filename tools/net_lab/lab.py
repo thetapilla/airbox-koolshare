@@ -243,18 +243,21 @@ engine = {"number": 0, "counts": True}
 
 def engine_rules():
     """The engine, as rules for the table mangle. The mark of a forwarded connection keeps its low three bits and gets the flow's number above them. In a connection of
-    the router itself the whole mark is a count: the engine looks no further at 0x14, and drops everything at 0x15. The number of a LAN device joins the count, and then
-    0x14 never comes. Without a feature that counts, it writes 0x80000014 each time. Rules cannot add, so a bit that is set hands the carry on to the next one."""
+    the router itself the whole mark is a count: the engine looks no further at 0x14, and drops everything at 0x15. Only names that are asked at the router, and its answers,
+    are looked into whatever the mark says. The number of a LAN device joins the count, and then 0x14 never comes. Without a feature that counts, it writes 0x80000014 each
+    time. Rules cannot add, so a bit that is set hands the carry on to the next one."""
     if not engine["number"]:
         return []
     rules = [":ENGINE - [0:0]", f"-A FORWARD -j CONNMARK --set-xmark {engine['number'] << 3:#x}/0xfffffff8", "-A INPUT ! -i lo -j ENGINE", "-A OUTPUT ! -o lo -j ENGINE"]
     if not engine["counts"]:
         return rules + ["-A ENGINE -j CONNMARK --set-xmark 0x80000014/0xffffffff"]
-    rules += ["-A ENGINE -m connmark --mark 0x14 -j RETURN", "-A ENGINE -m connmark --mark 0x15 -j DROP", "-A ENGINE -i br0 -j CONNMARK --set-xmark 0xc00000/0x3fc00000"]
+    rules += [":COUNT - [0:0]", "-A ENGINE -i br+ -p udp -m udp --dport 53 -g COUNT", "-A ENGINE -o br+ -p udp -m udp --sport 53 -g COUNT",
+              "-A ENGINE -m connmark --mark 0x14 -j RETURN", "-A ENGINE -m connmark --mark 0x15 -j DROP", "-A ENGINE -g COUNT",
+              "-A COUNT -i br0 -j CONNMARK --set-xmark 0xc00000/0x3fc00000"]
     for number in range(22):
         bit = f"{1 << number:#x}"
         rules[0:0] = [f":SET{number} - [0:0]"]
-        rules += [f"-A ENGINE -m connmark --mark 0x0/{bit} -g SET{number}", f"-A ENGINE -j CONNMARK --set-xmark 0x0/{bit}", f"-A SET{number} -j CONNMARK --set-xmark {bit}/{bit}"]
+        rules += [f"-A COUNT -m connmark --mark 0x0/{bit} -g SET{number}", f"-A COUNT -j CONNMARK --set-xmark 0x0/{bit}", f"-A SET{number} -j CONNMARK --set-xmark {bit}/{bit}"]
     return rules
 
 
@@ -472,6 +475,8 @@ def start():
     service("start")
     until(lambda: phase() in ("running", "gaveup"), "the start")
     expect("the core runs", phase(), "running")
+    # What the wrapper has noted and what the plugin finds have to agree, or each start would be followed by a reload.
+    expect("all of its rules are found", "disturbed" in (RUN / "hooks").read_text(), False)
 
 
 def jumps():
@@ -727,13 +732,16 @@ def leaving():
     config(tun=TUN6, rules=SPLIT6)
     start()
 
-    def count():
+    def every():
+        expect("both ways work", (tcp(DIRECT), flow(DIRECT, 20), tcp(LISTED), flow(LISTED, 20), flow(DIRECT6, 20, port=8000), flow(LISTED6, 20, port=8000), flow(WAN_IP, 20, "wan", 5000)),
+               ("direct", (20, "direct"), "proxy", (20, "proxy"), (20, "direct"), (20, "proxy"), (20, f"peer={WAN_GATEWAY}")))
+
+    def count(traffic=every):
         """Which marks the packets have at the very end"""
         for tool in ("iptables", "ip6tables"):
             sh(f"{IPTABLES}/{tool} -t mangle -N PORT; " + "; ".join(f"{IPTABLES}/{tool} -t mangle -A PORT -m mark --mark {queue}/0x7" for queue in range(8))
                + f"; {IPTABLES}/{tool} -t mangle -A POSTROUTING ! -o tun0 -j PORT")
-        expect("both ways work", (tcp(DIRECT), flow(DIRECT, 20), tcp(LISTED), flow(LISTED, 20), flow(DIRECT6, 20, port=8000), flow(LISTED6, 20, port=8000), flow(WAN_IP, 20, "wan", 5000)),
-               ("direct", (20, "direct"), "proxy", (20, "proxy"), (20, "direct"), (20, "proxy"), (20, f"peer={WAN_GATEWAY}")))
+        traffic()
         found = {queue: 0 for queue in range(8)}
         for tool in ("iptables", "ip6tables"):
             for packets, queue in re.findall(r"^ *(\d+) .* mark match 0x(\d)/0x7", sh(f"{IPTABLES}/{tool} -t mangle -nvxL PORT"), re.M):
@@ -748,6 +756,16 @@ def leaving():
     expect("the minute task brings it back", count(), {0})
     service("stop")
     same_state(before, "stopped")
+    # The core's own connections have its mark over IPv6 also when the tun has no address there.
+    config(inbounds=[{"type": "mixed", "listen": "127.0.0.1", "listen_port": 2080}])
+    start()
+
+    def own():
+        expect("the core opens a site over IPv6 itself", way(sh(f"curl -s -g --max-time 3 -x http://127.0.0.1:2080 http://[{DIRECT6}]:8000/", check=False)), "direct")
+    expect("what the core sends itself takes the first queue", count(own), {0})
+    sh(f"{IPTABLES}/ip6tables -t mangle -F POSTROUTING")
+    expect("the lab shows what the rule is for there", count(own), {0, 4})
+    service("stop")
 
 
 def qos():

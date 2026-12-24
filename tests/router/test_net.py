@@ -79,6 +79,13 @@ class NetTests(Router):
         self.change(lambda net: net.update(codes=[4, 0, 4, 0, 0], later=[2, "iptables", "mangle", table]))
         self.sh('"$RUN/bin/iptables" -w -t mangle -I PREROUTING -j sing-box-prerouting-prematch 2>/dev/null')
         self.assertEqual(self.load("net")["iptables"]["mangle"]["PREROUTING"], [restore, ours[0], *others])
+        # A target without a library ends the usual listing, and the rule that restores may come after it.
+        self.change(lambda net: (net["iptables"]["mangle"].update(PREROUTING=["-p tcp -j NOTHERE", restore, *others]), net.update(missing=["NOTHERE"])))
+        self.assertEqual(insert("mangle", "PREROUTING"), ["-p tcp -j NOTHERE", restore, *ours, *others])
+        # Without a listing nobody knows the place, and the first one would be wrong.
+        self.change(lambda net: (net["iptables"]["mangle"].update(PREROUTING=[restore, *others]), net.update(missing=[], codes=[1])))
+        self.assertEqual(self.sh('"$RUN/bin/iptables" -w -t mangle -I PREROUTING -j sing-box-prerouting-prematch 2>/dev/null; echo $?'), "1\n")
+        self.assertEqual(self.load("net")["iptables"]["mangle"]["PREROUTING"], [restore, *others])
         # Everywhere else the core stays the first.
         before = self.load("net")["iptables"]["nat"]["PREROUTING"]
         self.assertEqual(insert("nat", "PREROUTING"), ours + before)
@@ -120,6 +127,20 @@ class NetTests(Router):
         self.change(lambda net: (net["ip6tables"]["mangle"].pop(chain), net.update(unknown=["socket"])))
         (self.run_dir / "made").unlink()
         self.assertEqual(self.fill(first, *others, f"{chain} {known}"), [first, *others, f"{chain} {known}"])
+
+    def test_wrapper_fails_when_a_rule_that_it_adds_does(self):
+        # The core tries again after a failed start. Without the rule, packets would go another way, and no check would notice.
+        self.before_start(EXAMPLE_MARKS)
+        self.sh("ab_wrapper")
+        chain, taken = "sing-box-prerouting-{}", "-p tcp -j TPROXY --on-port 40095 --tproxy-mark 0x1/0xffffffff"
+        for name, rule, codes in (("prematch", "-i tun0 -m conntrack --ctdir ORIGINAL -j CONNMARK --set-xmark 0x7/0x7", [1]), ("prematch", "-m connmark --mark 0x1/0x7 -j RETURN", [1]),
+                                  # Another program changes the rules all the time. That is not the answer of a kernel without the match.
+                                  ("tproxy", f"-m mark --mark 0x1/0xffffffff {taken}", [4] * 31)):
+            with self.subTest(rule):
+                name = chain.format(name)
+                self.change(lambda net: (net["ip6tables"]["mangle"].update({name: []}), net.update(codes=list(codes))))
+                self.assertEqual(self.sh(f'"$RUN/bin/ip6tables" -w -t mangle -A {name} {rule} 2>/dev/null; echo $?'), f"{codes[0]}\n")
+                self.assertEqual(self.load("net")["ip6tables"]["mangle"][name], [])
 
     def test_wrapper_keeps_the_count_of_aiprotection_apart_from_the_marks_of_the_core(self):
         self.before_start(EXAMPLE_MARKS)
@@ -210,7 +231,7 @@ class NetTests(Router):
         self.sh(f'exec 2>/dev/null; cd "$RUN/bin"; ./iptables -w -t mangle -N {chain}; ./iptables -w -t mangle -A {chain} -i lo -j RETURN; ./iptables -w -t mangle -A none -j RETURN; '
                 './ip6tables -w -t mangle -N sing-box-local-2; ./ip6tables -w -t mangle -A sing-box-local-2 -d fe80::/10 -j RETURN; ./iptables -w -t mangle -I PREROUTING -j ' + chain)
         # Not what failed, nor what the core changes later on by itself.
-        self.assertEqual((self.run_dir / "made").read_text().splitlines(), [f"iptables -t mangle -A {chain} -i lo -j RETURN"])
+        self.assertEqual((self.run_dir / "made").read_text().splitlines(), [f"iptables -t mangle -A {chain} -i lo -j RETURN", f"iptables -t mangle -I PREROUTING -j {chain}"])
 
     def test_a_list_with_fewer_rules_than_the_core_installed_is_no_measure(self):
         # Another program has deleted some between their installation and the first look at them.
@@ -221,8 +242,16 @@ class NetTests(Router):
         # The same rule twice counts once, here and there.
         (self.run_dir / "made").write_text("".join(line + "\n" for line in rules + rules[:1]))
         self.assertEqual(self.sh(note).splitlines()[0], "0")
-        (self.run_dir / "made").write_text("".join(line + "\n" for line in rules + ["iptables -t nat -A sing-box-prerouting -m connmark --mark 0x3/0x7 -j RETURN"]))
-        self.assertEqual(self.sh(note).splitlines(), ["1", "disturbed"])
+        jump = "iptables -t mangle -I PREROUTING -p {} -j sing-box-prerouting-mark"
+        for made, disturbed in (([jump.format("udp"), jump.format("icmp")], "0"), (["iptables -t nat -A sing-box-prerouting -m connmark --mark 0x3/0x7 -j RETURN"], "1"),
+                                # A jump into them that has gone, while others are there
+                                (["iptables -t nat -I OUTPUT -j sing-box-output"], "1"), ([jump.format(name) for name in ("udp", "icmp", "tcp")], "1")):
+            with self.subTest(made):
+                (self.run_dir / "made").write_text("".join(line + "\n" for line in rules + made))
+                found = self.sh(note).splitlines()
+                self.assertEqual((found[0], "disturbed" in found), (disturbed, disturbed == "1"))
+        # After a reload the jumps are what they are: a target without a library in front of one hides it each time.
+        self.assertEqual(self.sh(note.replace(" whole", "")).splitlines()[0], "0")
 
     def test_wrapper_lists_past_a_missing_library(self):
         self.change(lambda net: net.update(missing=["FULLCONENAT"]))
@@ -309,7 +338,7 @@ class NetTests(Router):
     def test_rules_that_stay_are_reported(self):
         self.before_start()
         self.install_rules()
-        result = self.run_sh('ab_ipt() { case " $* " in *" -S "*) "$@" 2>/dev/null;; esac; }; ab_rules_clear')
+        result = self.run_sh('ab_ipt() { case " $* " in *" -S "*) "$@" 2>/dev/null;; *) return 1;; esac; }; ab_rules_clear')
         self.assertEqual((result.returncode, result.stderr), (1, ""))
         self.assertIn("\tw\t有规则没能撤掉，重启路由器可以清除\n", (self.run_dir / "log").read_text())
 
@@ -381,12 +410,12 @@ class NetTests(Router):
                 '{ "inbounds": [{ "type": "tun", "platform": { "http_proxy": { "enabled": true, "x": [{ "y": {} }] } },\n "auto_route": true, "iproute2_rule_index": 12000 }] }':
                     ["rules 12000"],
                 # The families of the tun's addresses, as a list or a single one
-                '{ "inbounds": [{ %s, "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"] }] }' % tun: ["family 4", "family 6"] + usual + ["tproxy"],
-                '{ "inbounds": [{ "address": "fdfe:dcba:9876::1/126", %s }] }' % tun: ["family 6"] + usual + ["tproxy"],
+                '{ "inbounds": [{ %s, "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"] }] }' % tun: ["family 4", "family 6", usual[0], "redirect 4", "redirect 6"] + usual[1:],
+                '{ "inbounds": [{ "address": "fdfe:dcba:9876::1/126", %s }] }' % tun: ["family 6", usual[0], "redirect 6"] + usual[1:],
                 # One tun redirects, and another one has the IPv6 address.
-                '{ "inbounds": [{ %s, "address": ["172.19.0.1/30"] }, { "type": "tun", "auto_route": true, "address": ["fd00::1/126"] }] }' % tun: ["family 4", "family 6"] + usual,
+                '{ "inbounds": [{ %s, "address": ["172.19.0.1/30"] }, { "type": "tun", "auto_route": true, "address": ["fd00::1/126"] }] }' % tun: ["family 4", "family 6", usual[0], "redirect 4"] + usual[1:],
                 '{ "inbounds": [{ %s, "address": [\n // "fdfe:dcba:9876::1/126",\n "172.19.0.1/30"\n ], "auto_redirect_nfqueue": 7 }] }' % tun:
-                    ["family 4", "queue 7", "rule 1", "rule 32768", "rules 9000"],
+                    ["family 4", "queue 7", "redirect 4", "rule 1", "rule 32768", "rules 9000"],
                 '{ "inbounds": [{ %s, "address": [] }] }' % tun: usual,
                 # Those of other objects, and of a tun that installs nothing, say nothing.
                 '{ "endpoints": [{ "type": "wireguard", "address": ["10.0.0.2/32", "fd00::2/128"] }], "inbounds": [{ %s }] }' % tun: usual,
@@ -495,6 +524,22 @@ class NetTests(Router):
         self.sh("ab_net_back")
         self.assertFalse([rule for rule in self.load("net")["rules4"] if rule in network.policy()])
         self.assertFalse((self.run_dir / "net").exists())
+
+    def test_rules_of_one_family_go_while_the_others_cannot_be_listed(self):
+        # With strict_route they would close the family that can be listed for every device, until the other list comes.
+        self.before_start()
+        self.install_rules()
+        fake = self.bin / "ip"
+        result = self.run_sh(f'ip() {{ [ "$1 $2 $#" != "-6 rule 2" ] || return 1; "{fake}" "$@"; }}; ab_net_back')
+        self.assertEqual((result.returncode, result.stderr), (1, ""))
+        net = self.load("net")
+        self.assertEqual([bool([rule for rule in net[rules] if rule in network.policy()]) for rules in ("rules4", "rules6")], [False, True])
+        # No table goes before all is known.
+        self.assertTrue({REDIRECT_TABLE, TUN_TABLE} <= set(net["routes"]))
+        self.sh("ab_net_back")
+        net = self.load("net")
+        self.assertFalse([rule for rule in net["rules6"] if rule in network.policy()])
+        self.assertFalse({REDIRECT_TABLE, TUN_TABLE} & set(net["routes"]))
 
     def test_a_list_of_rules_that_breaks_off_is_no_snapshot(self):
         self.config()
@@ -614,11 +659,15 @@ class NetTests(Router):
         routes4, routes6 = ["4 9000 from all to 172.19.0.0/30 lookup"], ["6 9000 from all to fdfe:dcba:9876::/126 lookup"]
         # With the families that the tun has addresses of, each of them has to be there.
         both, v4 = "family 4\nfamily 6\n", "family 4\n"
+        # Which of them are redirected depends on the tun: another one may only route.
+        redirect4, redirect6 = "redirect 4\n", "redirect 6\n"
         for plan, hooks, whole in ((redirect, four + six, True), (redirect, four, True), (redirect, four + closed, True), (redirect, four[1:] + six, False),
                                    (redirect, four[:3] + six, False), (redirect, four + six[1:], False), (redirect, [], False),
                                    (route, routes4, True), (route, closed[1:], False), (route, [], False), ("", [], True),
-                                   (redirect + both, four + six, True), (redirect + both, four, False), (redirect + both, six, False),
-                                   (redirect + v4, four, True), (redirect + v4, four + closed, True), (redirect + "family 6\n", six, True),
+                                   (redirect + both + redirect4 + redirect6, four + six, True), (redirect + both + redirect4 + redirect6, four, False), (redirect + both + redirect4 + redirect6, six, False),
+                                   (redirect + v4 + redirect4, four, True), (redirect + v4 + redirect4, four + closed, True), (redirect + "family 6\n" + redirect6, six, True),
+                                   (redirect + both + redirect4, four + routes6, True), (redirect + both + redirect4, four, False), (redirect + both + redirect4, routes4 + routes6, False),
+                                   (redirect + both + redirect6, routes4 + six, True), (redirect + both + redirect6, routes4 + routes6, False),
                                    (route + both, routes4 + routes6, True), (route + both, routes6, False), (route + both, routes4, False),
                                    (route + v4, routes4, True), (route + v4, routes4 + closed[1:], True),
                                    # Rules inside a chain do not stand for the jump into it.
@@ -846,11 +895,28 @@ class NetTests(Router):
         found, _ = self.admit("")
         self.assertEqual([found[tool]["airbox-tun"] for tool in found], [self.ADMITTED] * 2)
 
+    def test_a_look_at_the_tuns_that_came_to_nothing_is_no_answer(self):
+        # It was cut off, or the files of the core could not be read, or its rules were not there: a tun that routes has all of it.
+        self.before_start()
+        self.tuns("tun0")
+        folder, away = self.proc / "4242/fdinfo", self.proc / "4242/away"
+        for what, code, back in (("cut off", "ab_tuns() { exit 1; }; ", lambda: None), ("no files", "", lambda: away.rename(folder)), ("no rules", "ab_core_policy() { :; }; ", lambda: None)):
+            with self.subTest(what):
+                if what == "no files":
+                    folder.rename(away)
+                self.run_sh(code + "ab_core() { AB_PID=4242; }; ab_core; ab_admit new")
+                self.assertNotIn("airbox-tun", self.load("net")["iptables"]["filter"])
+                back()
+                found, _ = self.admit("")
+                self.assertEqual([found[tool]["airbox-tun"] for tool in found], [self.ADMITTED] * 2)
+                self.sh("ab_expel")
+
     def test_the_tuns_are_looked_for_once(self):
         # Every connection of the core is a file to look at.
-        self.before_start()
-        for names in (("tun0",), ()):
+        for text, names in ((EXAMPLE, ("tun0",)), ('{ "inbounds": [{ "type": "mixed" }] }', ())):
             with self.subTest(names):
+                self.network_again()
+                self.before_start(text)
                 self.tuns(*names)
                 self.admit()
                 before = len(self.calls("ip"))
@@ -886,10 +952,31 @@ class NetTests(Router):
         self.before_start()
         self.tuns("tun0")
         before = {tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}
-        for core in ("ab_core() { return 1; }", "ab_core() { AB_PID=4343; }"):
-            with self.subTest(core):
-                self.sh(f"{core}; AB_PID=4242; ab_admit new")
-                self.assertEqual({tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}, before)
+        self.sh("ab_core() { return 1; }; AB_PID=4242; ab_admit new")
+        self.assertEqual({tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}, before)
+
+    def test_a_look_that_took_too_long_takes_nothing_from_the_next_core(self):
+        # While the minute task looked after a core, that one ended and the guard has started another, which has its own way through the filter already.
+        self.before_start(EXAMPLE_MARKS)
+        self.tuns("tun3", pid=4343)
+        self.sh("ab_core() { AB_PID=4343; }; ab_core; ab_admit new")
+        whole = {tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}
+        self.assertEqual([whole[tool]["filter"]["airbox-tun"] for tool in whole], [["-i tun3 -j ACCEPT", "-o tun3 -j ACCEPT"]] * 2)
+        (self.run_dir / "tuns").write_text("4 tun0\n6 tun0\n")
+        self.sh("ab_core() { AB_PID=4343; }; AB_PID=4242; ab_admit")
+        self.assertEqual({tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}, whole)
+
+    def test_a_way_through_the_filter_that_stays_open_is_told(self):
+        # Another program holds the table for longer than the plugin tries again. The core must not give up the tun's name then.
+        self.before_start()
+        self.tuns("tun0")
+        self.admit()
+        busy = 'ab_ipt() { case " $* " in *" filter -F "*) return 4;; esac; "$@" 2>/dev/null; }; '
+        self.assertEqual(self.run_sh(busy + "ab_expel").returncode, 1)
+        # Whether the chain is there or not
+        for _ in range(2):
+            self.assertEqual(self.run_sh("ab_expel").returncode, 0)
+        self.assertNotIn("airbox-tun", self.load("net")["iptables"]["filter"])
 
     def test_a_family_that_the_tun_has_no_address_of_stays_as_it_is(self):
         self.before_start()
@@ -944,10 +1031,37 @@ class NetTests(Router):
                 self.assertEqual(self.leaving()[0], whole)
                 self.change(lambda net: (net["ip6tables"]["mangle"]["POSTROUTING"].insert(0, "-p tcp -j NOTHERE"), net.update(missing=["NOTHERE"])))
                 self.assertEqual(self.leaving()[0]["ip6tables"], [rule.format(mark), "-p tcp -j NOTHERE", other])
-                self.change(lambda net: (net["ip6tables"]["mangle"]["POSTROUTING"].remove("-p tcp -j NOTHERE"), net.update(missing=[])))
+                # What others put in front could end the way of a packet there, or give it a mark that this rule would take.
+                self.change(lambda net: net["iptables"]["mangle"]["POSTROUTING"].insert(0, "-o eth0 -j ACCEPT"))
+                self.assertEqual(self.leaving()[0]["iptables"], [rule.format(mark), "-o eth0 -j ACCEPT", other])
+                self.change(lambda net: net["iptables"]["mangle"]["POSTROUTING"].append(rule.format(mark)))
+                self.assertEqual(self.leaving()[0]["iptables"], [rule.format(mark), "-o eth0 -j ACCEPT", other])
+                # It goes with the core, also from behind a target that ends the listing. A rule of the same kind with another mark is somebody else's.
+                self.change(lambda net: (net["ip6tables"]["mangle"].update(POSTROUTING=["-p tcp -j NOTHERE", rule.format(mark), other]),
+                                         net["iptables"]["mangle"].update(POSTROUTING=[rule.format("0x2"), rule.format(mark), other])))
                 self.sh("ab_net_back")
                 net = self.load("net")
-                self.assertEqual({tool: net[tool]["mangle"]["POSTROUTING"] for tool in whole}, dict.fromkeys(whole, [other]))
+                self.assertEqual({tool: net[tool]["mangle"]["POSTROUTING"] for tool in whole}, {"iptables": [rule.format("0x2"), other], "ip6tables": ["-p tcp -j NOTHERE", other]})
+
+    def test_a_rule_for_the_way_out_that_cannot_be_deleted_counts_as_left(self):
+        # Another program holds the table for longer than the plugin tries again, and the listing does not show the rule.
+        self.before_start(EXAMPLE_MARKS)
+        self.tuns("tun0")
+        rule = self.leaving("new")[0]["iptables"][0]
+        self.change(lambda net: (net["iptables"]["mangle"]["POSTROUTING"].insert(0, "-p tcp -j NOTHERE"), net.update(missing=["NOTHERE"])))
+        busy = 'ab_ipt() { case " $* " in *" iptables -t mangle -D POSTROUTING "*) return 4;; esac; "$@" 2>/dev/null; }; '
+        self.assertEqual(self.run_sh(busy + "ab_net_back").returncode, 1)
+        self.assertTrue((self.run_dir / "net").exists())
+        self.sh("ab_net_back")
+        self.assertNotIn(rule, self.load("net")["iptables"]["mangle"]["POSTROUTING"])
+
+    def test_a_mark_with_the_bits_of_tailscale_is_compared_as_a_whole(self):
+        # Without these bits it would match no packet at all.
+        self.before_start(EXAMPLE_MARKS.replace('"0x4"', '"0x10004"'))
+        self.tuns("tun0")
+        self.assertEqual(self.leaving("new")[0], dict.fromkeys(("iptables", "ip6tables"), ["-m mark --mark 0x10004/0xffffffff -j MARK --set-xmark 0x0/0xffffffff"]))
+        self.sh("ab_net_back")
+        self.assertEqual(self.load("net")["iptables"]["mangle"]["POSTROUTING"], [])
 
     def test_a_mark_that_no_queue_looks_at_stays(self):
         # Those for the firmware's own QoS have their bits higher up. Without auto_redirect there are none.
@@ -1085,7 +1199,7 @@ class NetTests(Router):
 
     def test_a_tun_with_ipv6_addresses_needs_one_more_feature(self):
         # The core takes the devices' IPv6 connections over with TPROXY. No firmware loads its module by itself.
-        targets, both = self.proc / "net/ip6_tables_targets", "queue 100\nrules 9000\nfamily 4\nfamily 6\ntproxy\n"
+        targets, both = self.proc / "net/ip6_tables_targets", "queue 100\nrules 9000\nfamily 4\nfamily 6\nredirect 4\nredirect 6\n"
         targets.write_text("NFQUEUE\nMARK\n")
 
         def lacks(plan):
@@ -1093,13 +1207,16 @@ class NetTests(Router):
             return self.sh("ab_kernel_ipv6")
         self.sh("ab_init")
         # Not without IPv6 addresses, nor when nothing is redirected there.
-        self.assertEqual([lacks("queue 100\nrules 9000\nfamily 4\n"), lacks("queue 100\nrules 9000\nfamily 4\nfamily 6\n")], ["", ""])
+        self.assertEqual([lacks("queue 100\nrules 9000\nfamily 4\nredirect 4\n"), lacks("queue 100\nrules 9000\nfamily 4\nfamily 6\nredirect 4\n")], ["", ""])
         self.assertEqual(self.calls("modprobe"), [])
-        # The match for sockets helps, but nothing depends on it.
+        # Without the match for sockets the core works as long as no AiProtection counts in its marks: the log tells.
         self.assertEqual(lacks(both), "TPROXY\n")
         self.assertEqual(self.calls("modprobe"), [["xt_socket"], ["xt_TPROXY"]])
+        words = "\tw\t内核没有 socket 匹配，路由器开着 AiProtection 时，走代理的 IPv6 TCP 会不通\n"
+        self.assertEqual((self.run_dir / "log").read_text().count(words), 1)
         (self.proc / "net/ip6_tables_matches").write_text("addrtype\nsocket\n")
         self.assertEqual(lacks(both), "TPROXY\n")
+        self.assertEqual((self.run_dir / "log").read_text().count(words), 1)
         self.assertEqual(self.calls("modprobe")[2:], [["xt_TPROXY"]])
         (self.bin / "modprobe").write_text(f'#!/opt/busybox/ash\n[ "$1" != xt_TPROXY ] || echo TPROXY >>{targets}\n')
         self.assertEqual((lacks(both), targets.read_text()), ("", "NFQUEUE\nMARK\nTPROXY\n"))
