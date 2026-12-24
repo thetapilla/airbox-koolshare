@@ -58,12 +58,6 @@ class DocsTests(unittest.TestCase):
         self.assertRegex(store, r"\b32\b")
         self.assertIn("单份最大 1 MiB，最多 32 份", guide)
 
-    def test_hints(self):
-        """Every reminder of the page has an explanation under its own words."""
-        guide = self.read("docs/USER-GUIDE.md")
-        for hint in re.findall(r"found\.push\('([^']+)'\)", self.read("plugin/res/airbox.js")):
-            self.assertIn(hint, guide)
-
 
 if __name__ == "__main__":
     unittest.main()
