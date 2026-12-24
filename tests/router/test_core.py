@@ -271,6 +271,22 @@ class CoreTests(Router):
         self.reach("running")
         self.assertEqual((self.core_calls("run"), set(self.rules().values())), (1, {1}))
 
+    def test_no_packet_leaves_with_the_mark_of_the_core(self):
+        # What takes it off is there before the core gives it to anybody, also after a crash and when the core loads anew, and goes last.
+        before = self.load("net")
+        self.run_core({"after": 0, "exit": 2})
+        self.until(lambda: self.core_calls("run") == 2 and self.phase() == "running", "the second start")
+        for reloads, table in enumerate(("nat", "mangle"), 1):
+            for tool in ("iptables", "ip6tables"):
+                if table in self.load("net")[tool]:
+                    self.lose(table, tool)
+            self.service("watch")
+            self.assertEqual((self.core_calls("SIGHUP"), set(self.rules().values())), (reloads, {1}))
+        self.service("stop")
+        self.assertEqual(self.calls("leak"), [])
+        after = self.load("net")
+        self.assertEqual([after[tool]["mangle"]["POSTROUTING"] for tool in ("iptables", "ip6tables")], [before[tool]["mangle"]["POSTROUTING"] for tool in ("iptables", "ip6tables")])
+
     # Failures
 
     def test_crash_clears_rules_before_retrying(self):
@@ -286,8 +302,10 @@ class CoreTests(Router):
 
     def test_gives_up_after_five_failures(self):
         self.config("home.json", fail="start service: listen tcp 0.0.0.0:2080: bind: address already in use")
+        before = self.load("net")
         self.run_core(phase="gaveup")
         self.assertEqual(self.core_calls("run"), 5)
+        self.assertEqual({tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}, {tool: before[tool] for tool in ("iptables", "ip6tables")})
         self.assertEqual(self.slept(), ["5", "15", "60", "300"])
         self.assertEqual(self.reason(), ("start", "start service: listen tcp 0.0.0.0:2080: bind: address already in use"))
         self.assertEqual(self.rules(), {})

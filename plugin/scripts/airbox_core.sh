@@ -256,6 +256,8 @@ ab_prepare() {
     [ -z "$(ab_kernel_ipv6)" ] || { AB_REASON=kernel AB_TEXT="TPROXY，tun 有 IPv6 地址时要用到它"; return 1; }
     ab_wrapper
     ab_net_save || { AB_TEXT="读不到路由器现在的网络设置"; return 1; }
+    # Before the core gives the first packet its mark. The notes are there by now, so whatever comes next, the rule goes again.
+    ab_unmark || :
 }
 
 # Notes CODE as the exit code of the core of the run RUN. Each run has a file of
@@ -603,6 +605,8 @@ ab_repair() {
         # While another program holds the filter, the core could not change it either. The next look comes in a minute.
         ab_expel || return 0
         rm -f "$RUN/started" "$RUN/made"
+        # A rebuilt firewall has lost it, and the core gives packets its mark again before it is done.
+        ab_unmark
         kill -HUP "$AB_PID"
         if ab_settle 20 "$AB_BOUND" "$AB_LISTENER"; then
             # What was noted after an undisturbed start stays the measure.
@@ -611,8 +615,8 @@ ab_repair() {
             ab_hooks_lost || return 0
             AB_LOADING=0
         fi
-        # The guard takes care of a core that has ended.
-        ab_core || return 0
+        # The guard takes care of a core that has ended. It may have cleared up before that rule came back.
+        ab_core || { ab_unmark_off; return 0; }
         # Another signal would end a core that is still loading.
         [ "$AB_LOADING" = 0 ] || break
     done

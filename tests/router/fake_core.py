@@ -149,6 +149,8 @@ def run(path, rejects, fails):
             queue(pid=os.getpid())
             with State("net") as net:
                 network.install(net, tables=plan.get("only"), tun=name, **numbers)
+                if found := network.leaking(net):
+                    record("leak", *found)
                 # The wrapper of iptables notes the same.
                 with open(os.environ["RUN"] + "/made", "a") as made:
                     made.writelines(f"{tool} -t {table} -A {chain} {rule}\n" for tool in ("iptables", "ip6tables") for table, chains in net[tool].items()

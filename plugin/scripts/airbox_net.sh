@@ -491,12 +491,13 @@ ab_rules_clear() {
     : >>"$RUN/gone"
     ab_unmark_rule
     # It looks again afterwards: a program that had read a table before and
-    # writes it back now brings the jumps back.
+    # writes it back now brings the jumps back. The rule of ab_unmark goes last:
+    # as long as the core's are there, packets get its mark.
     while
         listed=1
-        ab_unmark_off || listed=0
         ab_core_rules all >"$RUN/rules" || listed=0
         ab_core_policy >"$RUN/policy" || listed=0
+        [ "$listed" = 0 ] || [ -s "$RUN/rules" ] || ab_unmark_off || listed=0
         [ -s "$RUN/rules" ] || [ -s "$RUN/policy" ] || [ "$listed" = 0 ]
     do
         if [ "$left" = 0 ]; then
@@ -544,6 +545,8 @@ ab_rules_clear() {
             while read -r table; do ip "-$family" route flush table "$table" 2>/dev/null; done
     done
     rm -f "$RUN/gone"
+    # Once more, in case that program has brought it back, too.
+    [ "$code" != 0 ] || ab_unmark_off
     return "$code"
 }
 

@@ -56,6 +56,12 @@ def remove(net, **numbers):
         net["routes"].pop(table, None)
 
 
+def leaking(net):
+    """The tools with whose rules packets leave with the core's mark: its own give them one, and none takes it off again on the way out."""
+    return [tool for tool in ("iptables", "ip6tables") if any(jump[:2] == (tool, "mangle") for jump in jumps(net))
+            and not any("-j MARK --set-xmark 0x0/" in rule for rule in net[tool]["mangle"]["POSTROUTING"])]
+
+
 def jumps(net):
     """Every jump into the core's chains, with the number of times that it is there."""
     found = [(tool, table, chain, rule) for tool in ("iptables", "ip6tables") for table, chains in net[tool].items()

@@ -754,8 +754,27 @@ def leaving():
     expect("the lab shows what the rule is for", count(), {0, 4})
     service("watch")
     expect("the minute task brings it back", count(), {0})
-    service("stop")
+
+    def during(change):
+        """Which marks the packets have while flows go on through CHANGE"""
+        flows = [spawn("lan", sys.executable, __file__, "packets", address, port, "1000000", "0") for address, port in ((DIRECT, "80"), (LISTED, "80"), (DIRECT6, "8000"))]
+        time.sleep(0.5)
+        found = count(change)
+        for each in flows:
+            each.kill()
+            each.wait()
+        return found
+
+    def crashes():
+        os.kill(core(), signal.SIGKILL)
+        until(lambda: phase() == "retrying", "the crash to be noticed")
+        until(lambda: phase() == "running", "the next start")
+    expect("so it is while the core crashes and starts again", during(crashes), {0})
+    expect("while it stops", during(lambda: service("stop")), {0})
     same_state(before, "stopped")
+    expect("and while it starts", during(start), {0})
+    service("stop")
+    same_state(before, "stopped again")
     # The core's own connections have its mark over IPv6 also when the tun has no address there.
     config(inbounds=[{"type": "mixed", "listen": "127.0.0.1", "listen_port": 2080}])
     start()

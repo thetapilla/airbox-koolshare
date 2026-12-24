@@ -335,6 +335,48 @@ class NetTests(Router):
                 self.assertNotIn("later", self.load("net"))
                 self.assertEqual(self.load("net")["iptables"]["nat"], before)
 
+    def test_the_rule_for_the_way_out_goes_again_too(self):
+        # The same with the table that has it, and with the core's rules already gone.
+        before = self.load("net")["iptables"]["mangle"]
+        for calls in (7, 12, 25, 40):
+            with self.subTest(calls):
+                self.before_start(EXAMPLE_MARKS)
+                self.sh("ab_unmark")
+                self.install_rules()
+                self.change(lambda net: net.update(later=[calls, "iptables", "mangle", copy.deepcopy(net["iptables"]["mangle"])]))
+                self.sh("ab_rules_clear")
+                self.assertNotIn("later", self.load("net"))
+                self.assertEqual(self.load("net")["iptables"]["mangle"], before)
+        # The core has taken its own away itself, and the other program read the table when only this one was left.
+        for later in (False, True):
+            self.before_start(EXAMPLE_MARKS)
+            self.sh("ab_unmark")
+            if later:
+                self.change(lambda net: net.update(later=[len(calls) - 2, "iptables", "mangle", copy.deepcopy(net["iptables"]["mangle"])]))
+            start = len(self.calls())
+            self.sh("ab_rules_clear")
+            calls = [call for call in self.calls()[start:] if call[0] in ("iptables", "ip6tables")]
+        self.assertNotIn("later", self.load("net"))
+        self.assertEqual(self.load("net")["iptables"]["mangle"], before)
+
+    def test_the_rule_for_the_way_out_stays_as_long_as_the_core_s(self):
+        # Another program holds the tables for a while, so nobody can tell what is still there. Then some rules cannot be deleted.
+        unmark = "-m mark --mark 0x4/0xff00ffff -j MARK --set-xmark 0x0/0xff00ffff"
+        before = {tool: self.load("net")[tool] for tool in ("iptables", "ip6tables")}
+        for what, hold, code in (("listing", '*" -S "*) echo >>"$RUN/looks"; [ "$(wc -l <"$RUN/looks")" -gt 9 ] || return 4', 0),
+                                 ("deleting", '*" mangle -D PREROUTING "*) return 1', 1)):
+            with self.subTest(what):
+                self.before_start(EXAMPLE_MARKS)
+                self.sh("ab_unmark")
+                self.install_rules()
+                stub = f'ab_ipt() {{ case " $* " in {hold};; esac; "$@" 2>/dev/null; }}; '
+                self.assertEqual(self.run_sh(stub + "ab_rules_clear").returncode, code)
+                self.assertEqual(self.calls("leak"), [])
+                net = self.load("net")
+                self.assertEqual([net[tool]["mangle"]["POSTROUTING"] for tool in before], [[unmark] if code else []] * 2)
+        self.sh("ab_rules_clear")
+        self.assertEqual({tool: self.load("net")[tool] for tool in before}, before)
+
     def test_rules_that_stay_are_reported(self):
         self.before_start()
         self.install_rules()
@@ -1054,6 +1096,15 @@ class NetTests(Router):
         self.assertTrue((self.run_dir / "net").exists())
         self.sh("ab_net_back")
         self.assertNotIn(rule, self.load("net")["iptables"]["mangle"]["POSTROUTING"])
+
+    def test_a_core_that_ends_during_a_repair_leaves_no_rule_behind(self):
+        # The guard has cleared up already when the rule for the way out comes back, and may have given up.
+        self.before_start(EXAMPLE_MARKS)
+        self.sh("""ab_phase_set running; echo 1.1 >"$RUN/run"; looks=0
+                   ab_core() { looks=$((looks + 1)); AB_PID=999999; [ "$looks" = 1 ]; }
+                   ab_hooks_lost() { AB_LOST=jumps; }; ab_expel() { ab_net_back; }; ab_settle() { return 1; }; kill() { :; }; ab_repair""")
+        net = self.load("net")
+        self.assertEqual([net[tool]["mangle"]["POSTROUTING"] for tool in ("iptables", "ip6tables")], [[], []])
 
     def test_a_mark_with_the_bits_of_tailscale_is_compared_as_a_whole(self):
         # Without these bits it would match no packet at all.

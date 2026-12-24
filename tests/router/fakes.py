@@ -11,6 +11,8 @@ import resource
 import sys
 import time
 
+import network
+
 DIR = os.environ.get("AIRBOX_FAKES", "/nonexistent")
 
 
@@ -268,4 +270,9 @@ def main():
     name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
     record(name, *args)
     handler = {"nvram": nvram, "dbus": dbus, "cru": cru, "curl": curl, "iptables": iptables, "ip6tables": iptables, "ip": ip}.get(name)
-    sys.exit(handler(args) if handler else 0)
+    code = handler(args) if handler else 0
+    if handler is iptables:
+        with State("net") as net:
+            if found := network.leaking(net):
+                record("leak", *found)
+    sys.exit(code)
