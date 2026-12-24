@@ -96,11 +96,12 @@ SHA256SUMS
 | `R2_ACCOUNT_ID` | Cloudflare 账户 ID |
 | `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY` | 只能读写 `airbox-core` 桶的 R2 令牌 |
 
-每个核心 Release 有四个核心、`SHA256SUMS`、`build-metadata.json` 和一份只列出它们的签名索引 `index.txt`。「Latest」留给插件安装包；仓库里还没有安装包的 Release 时，GitHub 会自动把它标在最新的核心上。
+每个核心 Release 有四个核心、`SHA256SUMS`、`build-metadata.json` 和一份只列出它们的签名索引 `index.txt`。「Latest」留给插件安装包。
 
 ## 发布插件
 
 1. 把 `tools/bundled_core.json` 改成要预装的核心，它必须已经发布。
 2. 更新 `VERSION` 和 [更新记录](../CHANGELOG.md)。
 3. 跑完[测试指南](TESTING.md#自动化检查)里的检查，在真机上按[设备验证](TESTING.md#设备验证)走一遍。
-4. 运行 `python3 tools/package.py`，把 `../dist/` 里的安装包和 `SHA256SUMS` 附在 Release 里。
+4. 运行 `python3 tools/package.py`，用 `../dist/` 里的安装包和 `SHA256SUMS` 建 Release 草稿：标签 `v<VERSION>`，标题只写版本号，正文取更新记录里的这一节，末尾加一段安装包说明。
+5. 下载草稿的附件，用 `SHA256SUMS` 核对。Plugin checks 通过以后再公开，并设为「Latest」。

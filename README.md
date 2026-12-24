@@ -7,14 +7,12 @@
 Koolshare 软件中心基于 sing-box 内核的代理插件<br>
 一份配置决定分流，直连流量留在内核
 
+[![最新版本](https://img.shields.io/github/v/release/thetapilla/airbox-koolshare?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/thetapilla/airbox-koolshare/releases/latest)
 [![Plugin checks](https://github.com/thetapilla/airbox-koolshare/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/thetapilla/airbox-koolshare/actions/workflows/test.yml)
 
-[使用指南](docs/USER-GUIDE.md) · [更新记录](CHANGELOG.md)
+**[下载安装包](https://github.com/thetapilla/airbox-koolshare/releases/latest)** · [使用指南](docs/USER-GUIDE.md) · [更新记录](CHANGELOG.md)
 
 </div>
-
-> [!NOTE]
-> 安装包还没有发布，目前可以按[构建与发布](docs/BUILD.md#构建安装包)自己打包。
 
 ## 功能
 
@@ -27,9 +25,10 @@ Koolshare 软件中心基于 sing-box 内核的代理插件<br>
 
 ## 快速开始
 
-1. 按[下表](#选择安装包)选择安装包，在软件中心的「离线安装」页面上传。上传前不要改文件名。
-2. 打开 Airbox 页面，点「上传配置」选一份 sing-box 配置；还没有配置的话，点「从示例新建」，改成自己的代理服务器和规则。
-3. 打开右上角的开关。
+1. 按[下表](#选择安装包)选择安装包，从 [Releases](https://github.com/thetapilla/airbox-koolshare/releases/latest) 下载。上传前不要改文件名。
+2. 在软件中心的「离线安装」页面上传安装包。
+3. 打开 Airbox 页面，点「上传配置」选一份 sing-box 配置；还没有配置的话，点「从示例新建」，改成自己的代理服务器和规则。
+4. 打开右上角的开关。
 
 配置里必须写对的几处，见[写配置](docs/USER-GUIDE.md#写配置)。
 
