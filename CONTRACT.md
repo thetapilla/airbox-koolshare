@@ -150,7 +150,7 @@ AiProtection 的引擎对转发的连接只保留标记的最低三位；连接�
 | `row`、`column` | 原话末尾给出的位置：同一处的 `row N, column M`，两个数都没有前导零；配置的名字里像位置的部分不算 |
 | `saved` | `save` 是否写进了文件。不在使用的配置即使没通过检查也会保存，这时 `state` 是 `ok`，`message` 是检查的结果 |
 | `relation` | `same`、`newer`、`older`、`different` 或 `none` |
-| `error` | 失败在哪一步：`check_failed` 是检查没通过，`start_failed` 是没能启动。`busy` 是等了 90 秒还没轮到。配置存不下或者已经不在时，是上面那几个代码。中途被打断的没有 `error`。更换核心时还有：`offline`、`bad_signature`、`none`、`no_space`、`no_memory`、`cannot_run`、`rejected`、`changed` 和 `lost`。`no_space` 和 `no_memory` 的 `message` 是还差多少 KiB；`changed` 是索引里的核心换成了比现在用的更旧的，或者已装的核心已经不是页面当时知道的那个，要用户重新确认；`lost` 是原来的核心没能放回去，它留在原处或者内存里，下次检查更新或更换时先放回去 |
+| `error` | 失败在哪一步：`check_failed` 是检查没通过，`start_failed` 是没能启动。`busy` 是等了 90 秒还没轮到。配置存不下或者已经不在时，是上面那几个代码。中途被打断的没有 `error`，这时配置可能已经写进文件、核心可能已经换好，页面当作不知道结果，重新读取。更换核心时还有：`offline`、`bad_signature`、`none`、`no_space`、`no_memory`、`cannot_run`、`rejected`、`changed` 和 `lost`。`no_space` 和 `no_memory` 的 `message` 是还差多少 KiB；`changed` 是索引里的核心换成了比现在用的更旧的，或者已装的核心已经不是页面当时知道的那个，要用户重新确认；`lost` 是原来的核心没能放回去，它留在原处或者内存里，下次检查更新或更换时先放回去 |
 
 `poll` 的回复：
 

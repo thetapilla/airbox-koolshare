@@ -75,7 +75,9 @@ const SAY = {
   no_upload: '上传没有成功，请再试一次', bad_request: '插件不认识这个操作，请刷新页面', off: '开关已经关了，没有重启' };
 const said = error => SAY[error.code] || SAY.offline;
 const LOST = '没等到结果，请刷新页面看看', SILENT = '核心没有说明原因';
-// Why a longer action did not do what it should.
+// Whether nobody knows what a longer action has done: its result is gone, or its process was ended on the way. For all else that fails the router names an error.
+const unknown = task => task.state === 'lost' || task.state === 'failed' && !task.error;
+// Why it did not do what it should.
 const why = task => task.state === 'lost' ? LOST : SAY[task.error] || task.message || SILENT;
 
 let number = Math.floor(Math.random() * 9e7), pending = 0, changes = 0;
@@ -124,7 +126,7 @@ async function operate(...params) {
   return result;
 }
 
-/* ---------- JSON with comments, checked the way the core does ---------- */
+/* ---------- JSON with comments, checked the way the core does. It takes the names in any case: they come in small letters. ---------- */
 
 function parse(src) {
   let i = 0; const n = src.length;
@@ -146,7 +148,7 @@ function parse(src) {
     if (depth >= 10000 && (c === '{' || c === '[')) fail('exceeded max depth');
     if (c === '{') { const found = {};
       items('}', () => { if (src[i] !== '"') fail(`invalid character ${here()} looking for beginning of object key string`);
-        const key = string(); skip(); if (src[i] !== ':') fail(`invalid character ${here()} after object key`); i++; found[key] = value(depth + 1); }, 'object key:value pair');
+        const key = string(); skip(); if (src[i] !== ':') fail(`invalid character ${here()} after object key`); i++; found[key.toLowerCase()] = value(depth + 1); }, 'object key:value pair');
       return found; }
     if (c === '[') { const found = []; items(']', () => found.push(value(depth + 1)), 'array element'); return found; }
     if (c === '"') return string();
@@ -160,26 +162,36 @@ function parse(src) {
   }
 }
 
+const list = x => x == null ? [] : [].concat(x);
+// The bits that the core takes in the marks of connections, where it remembers what it has decided: those of two of the marks. Over IPv6
+// it needs one more value, and takes the next free bit for it when they have only two.
+function taken(tun) {
+  const [input, output, reset] = ['input', 'output', 'reset'].map((x, k) => Number(tun[`auto_redirect_${x}_mark`]) || 0x2023 + k);
+  let bits = (input | output) >>> 0, spare = 1;
+  if (bits.toString(2).split('1').length !== 3 || !list(tun.address).some(x => /:/.test(x))) return bits;
+  while (bits & spare || spare === reset) spare *= 2;
+  return bits + spare;
+}
 // What works, but differently from what most people expect. Nothing is blocked or changed because of it.
 // DPI is whether AiProtection's engine runs, QOS whether the firmware's traditional QoS does.
 function hints(src, dpi, qos) {
-  const config = parse(src).value, list = x => x == null ? [] : [].concat(x);
-  const tun = list(config && config.inbounds).find(x => x && x.type === 'tun');
-  if (!tun) return [];
-  const found = [], rules = list(config.route && config.route.rules).filter(x => x && typeof x === 'object');
+  const config = parse(src).value, tuns = list(config && config.inbounds).filter(x => x && x.type === 'tun');
+  if (!tuns.length) return [];
+  const found = new Set(), rules = list(config.route && config.route.rules).filter(x => x && typeof x === 'object');
   const bypass = rules.findIndex(x => x.action === 'bypass'), sniff = rules.findIndex(x => x.action === 'sniff');
   const home = rules.some(x => x.action === 'bypass' && (x.ip_is_private === true || list(x.ip_cidr).some(y => /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(y))));
-  // The core remembers by the marks of connections what it has decided. The engine leaves it three bits, which are the ones that QoS takes.
-  const marks = ['input', 'output', 'reset'].map(x => Number(tun[`auto_redirect_${x}_mark`])), all = marks.every(x => x > 0);
-  if (tun.auto_redirect && dpi && qos) found.push('路由器同时开着传统 QoS 和 AiProtection，没有哪组标记能用，有的连接会不通，要关掉其中一个。');
-  else if (tun.auto_redirect && dpi && !all) found.push('路由器开着 AiProtection，tun 里要加三行标记，否则直连 UDP 会逐包经过核心，端口转发会失效。');
-  else if (tun.auto_redirect && dpi && marks.some(x => x > 7)) found.push('路由器开着 AiProtection，三行标记要照示例写 0x3、0x4、0x5，更大的值它不会保留。');
-  else if (tun.auto_redirect && qos && !(all && marks.every(x => x % 64 === 0))) found.push('路由器开着传统 QoS，三行标记要写成 0x3000、0x4000、0x5000，否则有的连接会不通。');
-  if (!list(tun.include_interface).length) found.push('tun 没写 include_interface，会连路由器自己和访客网络一起接管。');
-  if (!tun.auto_redirect) found.push('tun 没开 auto_redirect，直连流量也会全部经过核心。');
-  if (!home) found.push('没有让内网地址走 bypass，访问其他网段和端口回流可能不通。');
-  if (sniff >= 0 && sniff < bypass) found.push('sniff 写在 bypass 前面，所有 TCP 连接都会先进核心。');
-  return found;
+  // The engine leaves the core the lowest three bits, and QoS takes these for itself, with three more for its shaping.
+  for (const tun of tuns.filter(x => x.auto_redirect)) {
+    if (dpi && qos) found.add('路由器同时开着传统 QoS 和 AiProtection，没有哪组标记能用，有的连接会不通，要关掉其中一个。');
+    else if (dpi && taken(tun) > 7) found.add(Number(tun.auto_redirect_input_mark) && Number(tun.auto_redirect_output_mark) ? '路由器开着 AiProtection，三行标记要照示例写 0x3、0x4、0x5，换成别的值它可能不保留。'
+      : '路由器开着 AiProtection，tun 里要加三行标记，否则直连 UDP 会逐包经过核心，端口转发会失效。');
+    else if (qos && taken(tun) & 63) found.add('路由器开着传统 QoS，三行标记要写成 0x3000、0x4000、0x5000，否则有的连接会不通。');
+  }
+  if (tuns.some(x => !list(x.include_interface).length && !list(x.exclude_interface).length)) found.add('tun 没写 include_interface，会连路由器自己和访客网络一起接管。');
+  if (tuns.some(x => !x.auto_redirect)) found.add('tun 没开 auto_redirect，直连流量也会全部经过核心。');
+  if (!home) found.add('没有让内网地址走 bypass，访问其他网段和端口回流可能不通。');
+  if (sniff >= 0 && sniff < bypass) found.add('sniff 写在 bypass 前面，所有 TCP 连接都会先进核心。');
+  return [...found];
 }
 
 // The core's words about a config, as the editor needs them.
@@ -427,7 +439,7 @@ async function use(c) {
   try {
     // Whoever switches to a config means the text that is in its editor.
     const kept = dirty(c) ? await store(c) : null;
-    if (kept && !kept.saved) c.say = '没有切换，因为修改没有保存：' + why(kept);
+    if (kept && !kept.saved) c.say = unknown(kept) ? '没有切换：' + LOST : '没有切换，因为修改没有保存：' + why(kept);
     else {
       const task = await operate('use', wire(c.name));
       if (task.error === 'start_failed') { await poll_full(); c.fail = `启动失败${S.active !== c.name ? `，已换回 ${S.active}` : ''}：${task.message || SILENT}`; }
@@ -630,7 +642,7 @@ async function store(c) {
     const task = await operate('save', wire(c.name), await upload(text));
     if (task.saved) { c.loading = null; c.saved = text; if (c.draft === text) c.draft = null; c.fresh = new Blob([text]).size; c.err = task.state === 'ok' && task.message ? trouble(task) : null; }
     // Nobody knows which text the router has now. Until it has been read again, whatever was typed here counts as not saved.
-    if (task.state === 'lost') { c.saved = null; await poll_full(); await load(c); }
+    if (unknown(task)) { c.saved = null; await poll_full(); await load(c); }
     return task;
   } finally { hold(false); }
 }
@@ -644,7 +656,7 @@ async function keep(c) {
     const task = await store(c), found = trouble(task);
     // A place in what was sent is none in a text that has changed since.
     if (typed(c) !== text) found.row = 0;
-    if (task.state === 'lost') say(c, LOST, 'bad');
+    if (unknown(task)) say(c, LOST, 'bad');
     else if (!task.saved) task.error === 'check_failed' ? jump(c, found, REFUSED) : say(c, '没有保存：' + why(task), 'bad');
     else if (task.state === 'failed') say(c, '已保存，但启动失败：', 'bad', found);
     else if (task.message) jump(c, found, '已保存，但检查没通过：');
@@ -740,7 +752,7 @@ async function replaceCore(force) {
     else if (task.error === 'changed') again = true;
     else if (task.error === 'rejected') offer(`<p><b>新核心${offered.core === core ? '' : ` ${offered.name} `}不接受现在的配置</b>${words}更换后代理会停下，改好配置才能恢复。</p><button class="ab-btn">仍然更换</button>`).onclick = () => replaceCore(true);
     else if (task.error === 'start_failed') offer(`<p><b>新核心启动失败，已换回原来的核心</b>${words}</p>`);
-    else if (task.state === 'lost') offer(`<p><b>${LOST}。</b></p>`);
+    else if (unknown(task)) offer(`<p><b>${LOST}。</b></p>`);
     else if (task.error === 'lost') offer(`<p><b>没能换好核心。</b>${refused(task)}</p>`);
     else offer(`<p><b>没有更换核心。</b>${refused(task)}</p>`);
   } catch (error) { offer(`<p><b>没有更换核心。</b>${said(error)}。</p>`); }

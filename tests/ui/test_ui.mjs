@@ -218,6 +218,9 @@ const tests = {
     same('does not use the text from before', [actions().includes('use'), await using()], [false, 'home.json']);
     same('says why', await text(inRow('travel.json', '.ab-sub')), '没有切换，因为修改没有保存：写不进去，存储空间可能满了');
     ok('and keeps the text', (await js(`${inRow('travel.json', 'textarea')}.value`)).endsWith('// mine\n') && !(await js(`${inRow('travel.json', '[data-a=save]')}.disabled`)));
+    router.finish = ({ id, kind, name }) => ({ id, kind, state: 'failed', message: '操作意外中断', name }); router.requests.length = 0;
+    await click(inRow('travel.json', '.ab-slot button')); await asked('save'); await over();
+    same('nor one that nobody knows', [actions().includes('use'), await text(inRow('travel.json', '.ab-sub'))], [false, '没有切换：没等到结果，请刷新页面看看']);
     router.full = false; await click(inRow('travel.json', '.ab-slot button'));
     ok('works once there is room', await until(`${runs} && ${row('travel.json')}.classList.contains('on')`), await using());
     same('with that text', router.configs.get('travel.json').text, EXAMPLE + '// mine\n');
@@ -322,18 +325,22 @@ const tests = {
     ok('the draft is unsaved', (await text(inRow('travel.json', '.ab-sub'))).includes('有未保存的修改'));
   },
   async 'a save without a result keeps a draft changed back to the old text'() {
-    // Another page has begun something before this one could ask how its save went.
-    await open(three); await edit('travel.json');
-    const was = three['travel.json'], written = Promise.withResolvers(), end = Promise.withResolvers();
-    router.finish = async () => { written.resolve(); await end.promise; return { id: 'other', kind: 'core_check', state: 'ok', message: '', name: '' }; };
-    await write('travel.json', '{}'); await click(inRow('travel.json', '[data-a=save]')); await written.promise;
-    await write('travel.json', was); end.resolve();
-    ok('the result is lost', await until(`${message('travel.json')}.textContent === '没等到结果，请刷新页面看看'`), await text(message('travel.json')));
-    ok('the page sees the new file', await until(`${inRow('travel.json', '.ab-sub')}.textContent.startsWith('2 B，')`)); await sleep(300);
-    same('the saved text and the draft', [router.configs.get('travel.json').text, await js(`${inRow('travel.json', 'textarea')}.value`)], ['{}', was]);
-    ok('the draft is unsaved', (await text(inRow('travel.json', '.ab-sub'))).includes('有未保存的修改'), await text(inRow('travel.json', '.ab-sub')));
-    await click(inRow('travel.json', '[data-a=undo]'));
-    same('giving it up shows what the router has', await js(`${inRow('travel.json', 'textarea')}.value`), '{}');
+    // Another page has begun something before this one could ask how its save went. Or the action's process was ended after it had written the file.
+    const was = three['travel.json'];
+    for (const [why, result] of [['another action', () => ({ id: 'other', kind: 'core_check', state: 'ok', message: '', name: '' })],
+      ['cut off', ({ id, kind, name }) => ({ id, kind, state: 'failed', message: '操作意外中断', name })]]) {
+      await open(three); await edit('travel.json');
+      const written = Promise.withResolvers(), end = Promise.withResolvers();
+      router.finish = async task => { written.resolve(); await end.promise; return result(task); };
+      await write('travel.json', '{}'); await click(inRow('travel.json', '[data-a=save]')); await written.promise;
+      await write('travel.json', was); end.resolve();
+      ok(`${why}: the result is lost`, await until(`${message('travel.json')}.textContent === '没等到结果，请刷新页面看看'`), await text(message('travel.json')));
+      ok(`${why}: the page sees the new file`, await until(`${inRow('travel.json', '.ab-sub')}.textContent.startsWith('2 B，')`)); await sleep(300);
+      same(`${why}: the saved text and the draft`, [router.configs.get('travel.json').text, await js(`${inRow('travel.json', 'textarea')}.value`)], ['{}', was]);
+      ok(`${why}: the draft is unsaved`, (await text(inRow('travel.json', '.ab-sub'))).includes('有未保存的修改'), await text(inRow('travel.json', '.ab-sub')));
+      await click(inRow('travel.json', '[data-a=undo]'));
+      same(`${why}: giving it up shows what the router has`, await js(`${inRow('travel.json', 'textarea')}.value`), '{}');
+    }
     // Nothing was saved, and nothing was typed meanwhile.
     router.finish = async () => ({ id: 'third', kind: 'core_check', state: 'ok', message: '', name: '' }); router.full = true;
     await write('travel.json', '{ }'); await click(inRow('travel.json', '[data-a=save]')); await until(`${message('travel.json')}.textContent === '没等到结果，请刷新页面看看'`); await sleep(300);
@@ -554,7 +561,7 @@ const tests = {
   async 'hints'() {
     const change = (from, to) => { const changed = EXAMPLE.replace(from, to); if (changed === EXAMPLE) throw new Error('the example has changed: ' + from); return changed; };
     const cases = [
-      ['路由器开着 AiProtection，tun 里要加三行标记，否则直连 UDP 会逐包经过核心，端口转发会失效。', change(/ +"auto_redirect_reset_mark": "0x5"\n/, '').replace('"0x4",', '"0x4"')],
+      ['路由器开着 AiProtection，tun 里要加三行标记，否则直连 UDP 会逐包经过核心，端口转发会失效。', change(/ +"auto_redirect_input_mark": "0x3",\n/, '')],
       ['tun 没写 include_interface，会连路由器自己和访客网络一起接管。', change('"include_interface": ["br0"],', '')],
       ['tun 没开 auto_redirect，直连流量也会全部经过核心。', change('"auto_redirect": true,', '')],
       ['没有让内网地址走 bypass，访问其他网段和端口回流可能不通。', change('{ "ip_is_private": true, "action": "bypass" },', '')],
@@ -564,15 +571,22 @@ const tests = {
       ok(words, await until(`${row('home.json')} && ${inRow('home.json', '.ab-hints')}.innerText === ${JSON.stringify(words)}`), await text(row('home.json')));
       ok('does not get in the way', await until(runs));
     }
-    // Which marks last depends on what else the router runs.
+    // Which marks last depends on what else the router runs. The core takes the bits of two of them, and over IPv6 one more where two bits have no room for another value.
     const marks = (...values) => ['0x3', '0x4', '0x5'].reduce((text, old, k) => text.replace(`"${old}"`, JSON.stringify(values[k])), EXAMPLE), high = marks('0x3000', '0x4000', '0x5000');
-    const low = '路由器开着 AiProtection，三行标记要照示例写 0x3、0x4、0x5，更大的值它不会保留。', up = '路由器开着传统 QoS，三行标记要写成 0x3000、0x4000、0x5000，否则有的连接会不通。',
+    const dual = config => config.replace('["172.19.0.1/30"]', '["172.19.0.1/30", "fdfe:dcba:9876::1/126"]'), two = dual(high.replace('"tun",', '"tun", "tag": "one", "auto_route": true }, { "type": "tun",'));
+    const low = '路由器开着 AiProtection，三行标记要照示例写 0x3、0x4、0x5，换成别的值它可能不保留。', up = '路由器开着传统 QoS，三行标记要写成 0x3000、0x4000、0x5000，否则有的连接会不通。',
       none = '路由器同时开着传统 QoS 和 AiProtection，没有哪组标记能用，有的连接会不通，要关掉其中一个。';
-    for (const [dpi, qos, config, words] of [[true, false, high, low], [true, false, marks('0x3', '0x4', '0x2025'), low], [true, false, marks(1, '2', '0X6'), ''], [false, true, EXAMPLE, up], [false, true, cases[0][1], up],
-      [false, true, high, ''], [true, true, EXAMPLE, none], [true, true, high, none], [true, true, cases[0][1], none], [false, false, high, '']]) {
+    for (const [dpi, qos, config, words] of [[true, false, high, low], [true, false, dual(EXAMPLE), ''], [true, false, marks('0x3', '0x4', '0x2025'), ''], [true, false, change(/,\n +"auto_redirect_reset_mark": "0x5"/, ''), ''],
+      [true, false, marks(1, '2', '0X4'), ''], [true, false, dual(marks(1, '2', '0X4')), low], [true, false, dual(marks(1, 2, 5)), ''], [true, false, EXAMPLE.replace('"auto_redirect_input_mark"', '"Auto_Redirect_Input_Mark"'), ''],
+      [false, true, EXAMPLE, up], [false, true, cases[0][1], up], [false, true, high, ''], [false, true, dual(high), ''], [false, true, marks(64, 128, 256), ''], [false, true, dual(marks(64, 128, 256)), up],
+      [true, true, EXAMPLE, none], [true, true, high, none], [true, true, cases[0][1], none], [false, false, high, ''],
+      // Each tun counts, and the names of its options in any case.
+      [true, false, two, `${low}\ntun 没写 include_interface，会连路由器自己和访客网络一起接管。\ntun 没开 auto_redirect，直连流量也会全部经过核心。`], [false, false, EXAMPLE.replace('"auto_redirect"', '"AUTO_REDIRECT"'), ''],
+      // Whoever leaves something out has thought of what is covered.
+      [false, false, EXAMPLE.replace('"include_interface": ["br0"]', '"exclude_interface": ["lo", "br1"]'), '']]) {
       router.reset({ 'home.json': config }); router.run(); Object.assign(router, { dpi, qos }); router.requests.length = 0; await b.go(router.url);
       await until(`${runs}`); while (!actions().includes('read')) await sleep(20); await sleep(100);
-      same(`marks with ${dpi ? 'AiProtection' : 'no engine'}, ${qos ? 'QoS' : 'no QoS'}, ${/"auto_redirect_output_mark": [^\n,]*/.exec(config)[0]}`, await text(inRow('home.json', '.ab-hints')), words);
+      same(`${dpi ? 'AiProtection' : 'no engine'}, ${qos ? 'QoS' : 'no QoS'}, ${/"tun",[^}]*/.exec(config)[0].replace(/\s+/g, ' ')}`, await text(inRow('home.json', '.ab-hints')), words);
     }
     router.reset({ 'home.json': EXAMPLE }); router.run(); router.dpi = true; router.requests.length = 0; await b.go(router.url);
     await until(`${runs}`); while (!actions().includes('read')) await sleep(20); await sleep(100);
@@ -677,7 +691,7 @@ const tests = {
     ok('is named as such', await shows('已换成 1.15.1-r1 lite，但核心没有启动，原因见页面顶部。'), await offer());
     router.configs.set(router.active, { ...router.configs.get(router.active), text: EXAMPLE }); router.core = { ...router.core, id: '1.15.0-r1' }; router.run();
     for (const [update, words] of [[{ error: 'no_space', message: '3072' }, '没有更换核心。存储空间不够，还差 3.0 MiB。'], [{ error: 'no_space', message: '0' }, '没有更换核心。写不进去，存储空间可能满了。'],
-      [{ message: '操作意外中断' }, '没有更换核心。操作意外中断。'], [{ error: 'no_memory', message: '20480' }, '内存不够，还差 20.0 MiB。'],
+      [{ message: '操作意外中断' }, '没等到结果，请刷新页面看看。'], [{ error: 'no_memory', message: '20480' }, '内存不够，还差 20.0 MiB。'],
       [{ error: 'bad_signature', message: '' }, '下载的内容没有通过签名校验，没有采用。'], [{ error: 'cannot_run', message: '' }, '在这台路由器上跑不起来，没有更换。'],
       [{ error: 'start_failed', message: 'start service: x' }, '新核心启动失败，已换回原来的核心 start service: x'],
       [{ error: 'lost', message: '' }, '原来的核心没能放回去，存储空间可能满了。腾出空间后再检查一次更新，它会先回到原处。']]) {
