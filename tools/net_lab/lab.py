@@ -799,8 +799,9 @@ def leaving():
         os.kill(core(), signal.SIGKILL)
         until(lambda: phase() == "retrying", "the crash to be noticed")
         until(lambda: phase() == "running", "the next start")
-    expect("so it is while the core crashes and starts again", during(crashes), {0})
-    expect("while it stops", during(lambda: service("stop")), {0})
+    # The tun goes with the core. Until the rules are gone, a flow through the proxy leaves straight away, with the other mark.
+    expect("direct packets take the first queue while the core crashes and starts again", during(crashes) - {3}, {0})
+    expect("all packets do while it stops", during(lambda: service("stop")), {0})
     same_state(before, "stopped")
     expect("and while it starts", during(start), {0})
     service("stop")
