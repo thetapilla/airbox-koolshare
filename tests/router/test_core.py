@@ -452,16 +452,20 @@ class CoreTests(Router):
         self.assertEqual(self.core_calls("run"), 1)
 
     def test_a_core_that_is_about_to_start_is_stopped_too(self):
-        # The shell has noted its number and found no stop file, but has not become the core yet. This one stays a shell:
-        # where it notes its number, it waits for a reader.
+        # The shell has noted its number and found no stop file, but has not become the core yet. Or it has only seen that its run is
+        # the present one, and would write its number over the one of the next core. This one stays a shell: where it notes its number,
+        # it waits for a reader.
         (self.dir / "other").mkdir()
         os.mkfifo(self.dir / "other/core")
         (self.dir / "other/run").write_text("7.1\n")
-        shell = self.start(f'RUN={self.dir}/other exec sh -c "$AB_LAUNCH" "$DATA/core/sing-box" 7.1')
-        self.until(lambda: Path(f"/proc/{shell.pid}/cmdline").read_bytes().startswith(b"sh\0-c\0"), "the shell")
-        (self.run_dir / "core").write_text(f"{shell.pid}\n")
-        self.service("stop")
-        self.until(lambda: shell.poll() is not None, "the end of the shell", 10)
+        for noted in (True, False):
+            with self.subTest(noted=noted):
+                shell = self.start(f'RUN={self.dir}/other exec sh -c "$AB_LAUNCH" "$DATA/core/sing-box" 7.1')
+                self.until(lambda: Path(f"/proc/{shell.pid}/cmdline").read_bytes().startswith(b"sh\0-c\0"), "the shell")
+                if noted:
+                    (self.run_dir / "core").write_text(f"{shell.pid}\n")
+                self.service("stop")
+                self.until(lambda: shell.poll() is not None, "the end of the shell", 10)
 
     def test_a_start_that_comes_too_late_does_nothing(self):
         # The shell that would become the core got no time until the stop was over, and until another core was running.

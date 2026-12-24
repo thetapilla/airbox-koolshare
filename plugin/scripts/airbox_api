@@ -27,6 +27,8 @@ ab_poll() {
         case $item in airbox_enable=1) enabled=true;; airbox_channel=*) channel=${item#*=};; esac
     done
     ab_phase
+    # As for ab_wanted: a stop that was cut off is not over, whatever the guard wrote since.
+    [ ! -f "$RUN/stop" ] || AB_PHASE=stopping
     ab_uptime
     # Rules of the core that could not be taken away. While a core starts, the
     # notes about the start are there anyway.

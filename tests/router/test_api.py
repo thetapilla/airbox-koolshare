@@ -102,6 +102,11 @@ class ApiTests(CoreSource):
                 self.sh("ab_phase_set " + phase)
                 self.assertIs(self.poll()["left"], left)
 
+    def test_poll_tells_about_a_stop_that_was_cut_off(self):
+        # The guard may have written its own state since. Until the stop is over, a save restarts nothing: the page has to know.
+        self.sh('ab_phase_set running; : >"$RUN/stop"')
+        self.assertEqual(self.poll()["phase"], "stopping")
+
     def test_poll_is_cheap(self):
         self.store("dbus", {"airbox_enable": "1"})
         self.service("start")

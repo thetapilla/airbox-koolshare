@@ -65,24 +65,28 @@ ab_task_get() {
     case $AB_ITEM in *'"stage":"download"'*) [ ! -f "$RUN/new.core" ] || AB_ITEM="${AB_ITEM%\}},\"done\":$(($(wc -c <"$RUN/new.core")))}";; esac
 }
 
-# Prints the processes that have TEXT in their command line. Without a text it
-# prints none, not all.
+# Prints the processes that have one of the TEXTS in their command line. An empty
+# text means none, not all.
 ab_processes() {
-    local path line
-    [ -n "$1" ] || return 0
+    local path line text
     for path in /proc/[0-9]*; do
         line=
         { read -r line <"$path/cmdline"; } 2>/dev/null
-        case $line in *"$1"*) echo "${path#/proc/}";; esac
+        for text; do
+            [ -n "$text" ] || continue
+            case $line in *"$text"*) echo "${path#/proc/}"; break;; esac
+        done
     done
 }
 
-# Prints every process of the running core, noted or not, and the shell that
-# is just about to become the core (see AB_LAUNCH). The noted one may become the
-# core between the two looks, so it may be printed twice.
+# Prints every process of the running core, and the shell that is just about to
+# become the core (see AB_LAUNCH), noted or not: one that has seen that its run is
+# the present one would note its number whenever it goes on, also in the place of
+# the next core's. The noted one may become the core between the two looks, so it
+# may be printed twice.
 ab_cores() {
     local pid= line=
-    ab_processes "$DATA/core/sing-boxrun"
+    ab_processes "$DATA/core/sing-boxrun" "$AB_LAUNCH$DATA/core/sing-box"
     { read -r pid <"$RUN/core"; read -r line <"/proc/$pid/cmdline"; } 2>/dev/null
     case $line in *"$DATA/core/sing-boxrun"*|*"$DATA/core/sing-box"[0-9]*) echo "$pid";; esac
 }
