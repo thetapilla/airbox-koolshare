@@ -432,6 +432,17 @@ def volleys(address, ns="lan", port=80, rounds=10, size=5):
     return {way(peer): number for peer, number in found.items()}
 
 
+def stays_blocked(address, port, source, ns="lan"):
+    """AiProtection finds something in the second packet of a flow to the router: it drops the packet, and by the mark that it writes all that follow."""
+    tool = "ip6tables" if ":" in address else "iptables"
+    finds = f"INPUT -p udp --dport {port} -j CONNMARK --set-xmark 0x15/0xffffffff"
+    before = flow(address, 1, ns, port, source)[0]
+    sh(f"{IPTABLES}/{tool} -t mangle -I {finds}")
+    found = flow(address, 1, ns, port, source)[0]
+    sh(f"{IPTABLES}/{tool} -t mangle -D {finds}")
+    return before, found, flow(address, 3, ns, port, source)[0]
+
+
 def asked():
     """How many packets the kernel has handed to the core for a decision."""
     rows = [line.split() for line in sh("cat /proc/net/netfilter/nfnetlink_queue").splitlines()]
@@ -577,6 +588,7 @@ def dpi():
     udp_flows("with the three marks")
     works("with the three marks")
     expect("long connections, also to the router itself", (lasting(LISTED), lasting(DIRECT), lasting(ROUTER)), ("proxy", "direct", f"peer={LAN}"))
+    expect("a flow to the router that AiProtection has blocked stays blocked", stays_blocked(ROUTER, 8080, 4500), (1, 0, 0))
 
 
 def marks():
@@ -642,6 +654,10 @@ def ipv6(**options):
     expect("long connections through the proxy and directly", (lasting(LISTED6), lasting(DIRECT6)), ("proxy", "direct"))
     # The same address as a direct site sees: the lab's IPv6 has no NAT.
     expect("long connections to the router itself, from a device and from outside", (lasting(ROUTER6), lasting(WAN6, "wan")), ("direct", f"peer={WAN_GATEWAY6}"))
+    if engine["number"] and engine["counts"]:
+        spawn("rt", sys.executable, __file__, "serve", "8081", ROUTER6)
+        until(lambda: flow(ROUTER6, port=8081)[0], "the service of the router")
+        expect("a flow to the router that AiProtection has blocked stays blocked", stays_blocked(ROUTER6, 8081, 4500), (1, 0, 0))
     # The core has a port of its own for the connections that it takes over. Nobody may use it, but a site may have the same.
     port = re.search(r"--on-port (\d+)", sh(f"{IPTABLES}/ip6tables -t mangle -S sing-box-prerouting-tproxy"))[1]
     spawn("wan", sys.executable, __file__, "serve", port, LISTED6)

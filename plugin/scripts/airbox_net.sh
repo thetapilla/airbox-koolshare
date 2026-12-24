@@ -38,7 +38,9 @@ AB_XT=${AIRBOX_XT:-/tmp/.xt}
 #       the two highest bits, which no count reaches: 01 goes through the core, 11
 #       goes directly. Without a counting feature, AiProtection writes 10. TCP that
 #       goes directly has none. The core is asked about its first packet only, and
-#       AiProtection looks no further once its count, without other bits, is full.
+#       AiProtection looks no further once its count, without other bits, is full;
+#    d. nothing else is written into the marks of flows that come in: 0x15 is what
+#       AiProtection drops, and other low bits would make it 0x14, the full count.
 # They also note in RUN/made what goes into the core's chains. The first list of
 # its rules is measured by that: see ab_hooks_made.
 ab_wrapper() {
@@ -106,7 +108,10 @@ case $rule in
         rule="${rule%%/0xffffffff -j *}/${rule##*/}${rule#*/0xffffffff }";;
     '-t mangle -A '*'-prerouting-prematch -i '*' -j CONNMARK --set-xmark '*)
         # A connection out of the tun that ends on the router: its answers go back into the tun.
-        put ${rule%%-j *}-m addrtype --dst-type LOCAL -j CONNMARK --set-xmark 0x40000000/0xc0000000;;
+        put ${rule%%-j *}-m addrtype --dst-type LOCAL -m connmark ! --mark 0x15 -j CONNMARK --set-xmark 0x40000000/0xc0000000
+        rule="${rule%%-j *}-m addrtype ! --dst-type LOCAL -j ${rule#* -j }";;
+    '-t mangle -A '*'-prerouting-mark -j CONNMARK --set-xmark '*)
+        rule="${rule%%-j *}-m addrtype ! --dst-type LOCAL -j ${rule#* -j }";;
     '-t mangle -A '*"-prematch -m connmark --mark $in/"*|'-t mangle -A '*"-prematch -m connmark --mark $out/"*) ;;
     '-t mangle -A '*'-prematch -m connmark --mark '*' -j RETURN ')
         # The third mark is for the TCP connections that the core has taken over.

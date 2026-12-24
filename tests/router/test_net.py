@@ -165,7 +165,16 @@ class NetTests(Router):
         self.assertEqual(self.fill(rule.format("0x7/0x7"), tool="iptables", table="nat"), [rule.format(core)])
         # What the core sends to the router itself out of the tun is answered through the tun.
         rule = "sing-box-prerouting-prematch -i tun0 -m conntrack --ctdir ORIGINAL {}-j CONNMARK --set-xmark {}"
-        self.assertEqual(self.fill(rule.format("", "0x7/0x7")), [rule.format("-m addrtype --dst-type LOCAL ", core), rule.format("", "0x7/0x7")])
+        self.assertEqual(self.fill(rule.format("", "0x7/0x7")), [rule.format("-m addrtype --dst-type LOCAL -m connmark ! --mark 0x15 ", core), rule.format("-m addrtype ! --dst-type LOCAL ", "0x7/0x7")])
+
+    def test_wrapper_lets_what_aiprotection_has_blocked_be(self):
+        # The whole mark of such a connection is 0x15. With another value in its low bits it would be 0x14, which AiProtection does not look at.
+        self.before_start(EXAMPLE_MARKS)
+        self.sh("ab_wrapper")
+        rules = ["sing-box-prerouting-mark -m mark --mark 0x3/0xffffffff -j RETURN", "sing-box-prerouting-mark -j MARK --set-xmark 0x4/0x5"]
+        for tool in ("iptables", "ip6tables"):
+            self.assertEqual(self.fill(*rules, "sing-box-prerouting-mark -j CONNMARK --set-xmark 0x4/0x7", tool=tool),
+                             [*rules, "sing-box-prerouting-mark -m addrtype ! --dst-type LOCAL -j CONNMARK --set-xmark 0x4/0x7"])
 
     def test_wrapper_knows_the_marks_by_the_config(self):
         # Any others do as well, and the usual ones when the config has none. Without a tun that redirects there is nothing to tell apart.
