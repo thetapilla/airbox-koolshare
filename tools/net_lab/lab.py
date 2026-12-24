@@ -453,6 +453,7 @@ def asked():
 
 
 def tunnelled():
+    """How many packets the tun has seen. A page or a flow that takes it needs ten and more. The kernel sends one of its own now and then: it looks for IPv6 routers there."""
     return sum(map(int, sh("cat /sys/class/net/tun0/statistics/rx_packets /sys/class/net/tun0/statistics/tx_packets").split()))
 
 
@@ -544,7 +545,7 @@ def example():
     before = asked(), tunnelled(), (RUN / "log").read_text().count(DIRECT)
     expect("a direct site opens", tcp(DIRECT), "direct")
     expect("a direct connection asks the core once", asked() - before[0], 1)
-    expect("no packet of it goes through the tun", tunnelled() - before[1], 0)
+    expect("it does not go through the tun", tunnelled() - before[1], lambda packets: packets < 5)
     expect("the core does not see the connection", (RUN / "log").read_text().count(DIRECT) - before[2], 0)
     expect("a device with a DNS server of its own gets the core's answers", sh(f"dig +short +time=2 +tries=1 @{DNS} www.example.org A", "lan", check=False).strip(), lambda found: found.startswith("198.19."))
     expect("fake addresses from another proxy are not taken for the core's own", [*map(tcp, STRAY), (RUN / "log").read_text().count("missing fakeip record")], ["direct", "direct", 0])
@@ -645,7 +646,6 @@ def ipv6(**options):
     start()
     works("with IPv6")
     count, through = asked(), tunnelled()
-    # Ten packets and more if they took the tun. The kernel sends a few of its own through an interface with IPv6.
     expect("a direct site over IPv6 stays in the kernel", (tcp(DIRECT6, port=8000), flow(DIRECT6, 5, port=8000), asked() - count, tunnelled() - through < 5), ("direct", (5, "direct"), 2, True))
     expect("a listed one takes the proxy", (tcp(LISTED6, port=8000), flow(LISTED6, 5, port=8000)), ("proxy", (5, "proxy")))
     expect("a refused one is not reached", (tcp(REFUSED6, port=8000), flow(REFUSED6, port=8000)), ("nothing", (0, "nothing")))
