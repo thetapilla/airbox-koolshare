@@ -134,8 +134,8 @@ BUILT_IN = {"nat": ["PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"], "filter": [
 
 def iptables(args):
     """iptables and ip6tables 1.4.15. The state "net" holds the rules; its "codes" are exit codes that
-    the next calls return without doing anything, "missing" the targets without a library, and "wait"
-    makes it a version that knows -w. "later" is [CALLS, TOOL, TABLE, CHAINS]: after so many calls another
+    the next calls return without doing anything, "missing" the targets without a library, "unknown" the
+    matches that it does not have, and "wait" makes it a version that knows -w. "later" is [CALLS, TOOL, TABLE, CHAINS]: after so many calls another
     program writes this table back as it was when it had read it."""
     tool = os.path.basename(sys.argv[0])
 
@@ -183,6 +183,8 @@ def iptables(args):
             chains[chain] = []
         elif chain not in chains:
             return fail(1, "No chain/target/match by that name.")
+        elif command == "-A" and set(net.get("unknown", [])) & {args[at + 1] for at in range(len(args) - 1) if args[at] == "-m"}:
+            return fail(2, "Couldn't load match")
         elif command == "-A":
             chains[chain].append(rule)
         elif command == "-I":

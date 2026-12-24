@@ -9,6 +9,8 @@ from network import JUMPS, REDIRECT_TABLE, TUN_TABLE
 from support import Router, main
 
 EXAMPLE = '{ "inbounds": [{ "type": "tun", "auto_route": true, "auto_redirect": true }] }'
+# With the marks that AiProtection leaves alone
+EXAMPLE_MARKS = EXAMPLE.replace('"type"', '"auto_redirect_input_mark": "0x3", "auto_redirect_output_mark": "0x4", "auto_redirect_reset_mark": "0x5", "type"')
 
 
 class NetTests(Router):
@@ -97,7 +99,92 @@ class NetTests(Router):
                         self.sh(f'"$RUN/bin/{tool}" -w -t mangle -A {chain} {rule}')
                     self.assertEqual(self.load("net")[tool]["mangle"][chain], [*rules.values(), *kept])
 
-    def test_wrapper_puts_no_rule_of_its_own_into_a_chain_of_the_core(self):
+    def fill(self, *rules, tool="ip6tables", table="mangle"):
+        """Have the core make a chain and put RULES into it, each "CHAIN RULE". Returns what the chains have then."""
+        self.sh("".join(f'"$RUN/bin/{tool}" -w -t {table} -N {chain}; ' for chain in dict.fromkeys(rule.split(" ", 1)[0] for rule in rules))
+                + "; ".join(f'"$RUN/bin/{tool}" -w -t {table} -A {rule}' for rule in rules))
+        chains = self.load("net")[tool][table]
+        return [f"{chain} {rule}" for chain in dict.fromkeys(rule.split(" ", 1)[0] for rule in rules) for rule in chains[chain]]
+
+    def test_wrapper_tells_connections_that_the_core_has_taken_over_by_their_sockets(self):
+        # AiProtection counts packets in the mark of a connection that ends on the router, and TPROXY connections do.
+        self.before_start(EXAMPLE_MARKS)
+        self.sh("ab_wrapper")
+        chain, action = "sing-box-prerouting-tproxy", "-p tcp -j TPROXY --on-port 40095 --tproxy-mark 0x1/0xffffffff"
+        first, known = f"{chain} -m mark --mark 0x1/0xffffffff {action}", "-m connmark --mark 0x1/0x7 -m conntrack --ctdir ORIGINAL " + action
+        others = [f"{chain} -i lo -j RETURN", f"{chain} -m connmark --mark 0x4/0x7 -j RETURN"]
+        # The mark still tells when the socket is gone, but not for the router's own addresses: there it is a mere count.
+        self.assertEqual(self.fill(first, *others, f"{chain} {known}"),
+                         [f"{chain} -m socket --transparent {action}", first, *others, f"{chain} -m addrtype ! --dst-type LOCAL {known}"])
+        # A kernel or an ip6tables without that match leaves the core with its own rules.
+        self.change(lambda net: (net["ip6tables"]["mangle"].pop(chain), net.update(unknown=["socket"])))
+        (self.run_dir / "made").unlink()
+        self.assertEqual(self.fill(first, *others, f"{chain} {known}"), [first, *others, f"{chain} {known}"])
+
+    def test_wrapper_keeps_the_count_of_aiprotection_apart_from_the_marks_of_the_core(self):
+        self.before_start(EXAMPLE_MARKS)
+        self.sh("ab_wrapper")
+        # Names that a device asks at the router's own address over one socket: each question is decided anew.
+        chain = "sing-box-prerouting-prematch"
+        reply, taken, direct = (f"{chain} {rule} -j RETURN" for rule in ("-m conntrack --ctdir REPLY", "-m connmark --mark 0x1/0x7", "-m connmark --mark 0x4/0x7"))
+        self.assertEqual(self.fill(reply, taken, direct), [reply, f"{chain} -p udp --dport 53 -m addrtype --dst-type LOCAL -j CONNMARK --set-xmark 0x0/0x7", taken, direct])
+        # Whoever comes to the port where the core takes connections over is refused by the address, not by the mark.
+        rule = "sing-box-input -p tcp --dport 40095 -m conntrack ! --ctstate DNAT {} -j REJECT --reject-with tcp-reset"
+        self.assertEqual(self.fill(rule.format("-m connmark ! --mark 0x1/0x7"), table="filter"), [rule.format("-m addrtype --dst-type LOCAL")])
+
+    def test_wrapper_gives_the_routers_own_connections_other_marks(self):
+        """Their low bits are AiProtection's count. The two highest bits say instead whether they go through the core or directly."""
+        core, direct = "0x40000000/0xc0000000", "0xc0000000/0xc0000000"
+        self.before_start(EXAMPLE_MARKS)
+        self.sh("ab_wrapper")
+        chain = "sing-box-output-prematch"
+        for asked, wanted in {
+                "! -p icmpv6 -m conntrack --ctdir REPLY -m connmark --mark 0x7/0x7 -j MARK --set-xmark 0x3/0xffffffff":
+                    f"! -p icmpv6 -m conntrack --ctdir REPLY -m connmark --mark {core} -j MARK --set-xmark 0x3/0xffffffff",
+                "-m conntrack --ctdir REPLY -j RETURN": None,
+                "-m connmark --mark 0x1/0x7 -j RETURN": f"-p tcp -m connmark --mark {core} -j RETURN",
+                "-m mark --mark 0x1/0xffffffff -j CONNMARK --set-xmark 0x1/0x7": f"-m mark --mark 0x1/0xffffffff -j CONNMARK --set-xmark {core}",
+                # Only the first packet of a TCP connection is asked about. Without a mark AiProtection comes to the end of its count, also for the core's own.
+                "-m mark --mark 0x4/0x5 -j CONNMARK --set-xmark 0x4/0x7": f"! -p tcp -m mark --mark 0x4/0x5 -j CONNMARK --set-xmark {direct}",
+                "-m mark --mark 0x4/0x5 -j RETURN": None,
+                "-m connmark --mark 0x4/0x7 -j MARK --set-xmark 0x4/0x5": f"-m connmark --mark {direct} -j MARK --set-xmark 0x4/0x5",
+                "-m mark --mark 0x3/0xffffffff -j CONNMARK --set-xmark 0x3/0x7": f"-m mark --mark 0x3/0xffffffff -j CONNMARK --set-xmark {core}",
+                "-m connmark --mark 0x3/0x7 -j RETURN": f"-m connmark --mark {core} -j RETURN"}.items():
+            with self.subTest(asked):
+                self.assertEqual(self.fill(f"{chain} {asked}"), [f"{chain} {wanted or asked}"])
+                self.change(lambda net: net["ip6tables"]["mangle"].pop(chain))
+        # So do the chains that such a chain leads into, until the core goes on with the devices' connections.
+        rules = ["sing-box-output-tproxy -m connmark --mark {1} -m conntrack --ctdir ORIGINAL -j MARK --set-xmark 0x1/0xffffffff",
+                 "sing-box-cont-12 -j CONNMARK --set-xmark {1}", "sing-box-cont-12 -m connmark ! --mark {7} -j CONNMARK --set-xmark {3}"]
+        low, high = {str(n): f"0x{n}/0x7" for n in (1, 3, 7)}, dict.fromkeys("137", core)
+        fill = lambda rules, marks: [rule.format(None, *(marks.get(str(n)) for n in range(1, 8))) for rule in rules]
+        self.assertEqual(self.fill(*fill(rules, low)), fill(rules, high))
+        rules = [rule.replace("output", "prerouting").replace("12", "15") for rule in rules]
+        self.assertEqual(self.fill(*fill(rules, low)), fill(rules, low))
+        rule = "sing-box-output -p tcp -m connmark --mark {} -j RETURN"
+        self.assertEqual(self.fill(rule.format("0x7/0x7"), tool="iptables", table="nat"), [rule.format(core)])
+        # What the core sends to the router itself out of the tun is answered through the tun.
+        rule = "sing-box-prerouting-prematch -i tun0 -m conntrack --ctdir ORIGINAL {}-j CONNMARK --set-xmark {}"
+        self.assertEqual(self.fill(rule.format("", "0x7/0x7")), [rule.format("-m addrtype --dst-type LOCAL ", core), rule.format("", "0x7/0x7")])
+
+    def test_wrapper_knows_the_marks_by_the_config(self):
+        # Any others do as well, and the usual ones when the config has none. Without a tun that redirects there is nothing to tell apart.
+        rule = "sing-box-output-mark -m connmark --mark {} -j RETURN"
+        for marks, direct, other in (("", "0x2024/0x2027", "0x2023/0x2027"), ('"auto_redirect_input_mark": "0x3000", "auto_redirect_output_mark": 16384,', "0x4000/0x7000", "0x3000/0x7000")):
+            with self.subTest(marks):
+                self.network_again()
+                self.before_start(EXAMPLE.replace('"type"', marks + '"type"'))
+                self.sh("ab_wrapper")
+                self.assertEqual(self.fill(rule.format(direct), rule.format(other)), [rule.format("0xc0000000/0xc0000000"), rule.format("0x40000000/0xc0000000")])
+
+    def test_wrapper_leaves_marks_alone_that_it_cannot_read(self):
+        self.before_start(EXAMPLE.replace('"type"', '"auto_redirect_input_mark": "0b11", "type"'))
+        self.sh("ab_wrapper")
+        for chain in ("sing-box-output-prematch", "sing-box-prerouting-prematch"):
+            rules = [f"{chain} -m connmark --mark {mark}/0x2027 -j RETURN" for mark in ("0x1", "0x2024", "0x3")]
+            self.assertEqual(self.fill(*rules), rules)
+
+    def test_wrapper_leaves_a_new_chain_empty(self):
         self.sh("ab_wrapper")
         for chain in ("sing-box-prerouting-prematch", "sing-box-prerouting-tproxy", "sing-box-prerouting-dns"):
             with self.subTest(chain):
@@ -237,10 +324,20 @@ class NetTests(Router):
         self.queue(90, 10, number=7)
         self.assertEqual(self.sh('ab_queue; echo "$AB_BACKLOG"'), "90\n")
 
-    def plan(self, text):
+    def plan(self, text, marks=False):
+        """What the plugin reads in a config, with the marks or without them."""
         self.config(text)
         self.sh("ab_net_plan")
-        return sorted((self.run_dir / "plan").read_text().splitlines())
+        return sorted(line for line in (self.run_dir / "plan").read_text().splitlines() if line.startswith("marks ") == marks)
+
+    def test_the_marks_are_the_configs_or_the_usual_ones(self):
+        text = '{ "inbounds": [{ "type": "tun", "auto_route": true, %s "auto_redirect": true }] }'
+        for marks, wanted in {'': ["0x2023 0x2024"], '"auto_redirect_output_mark": "0x4", "Auto_Redirect_Input_Mark": 3,': ["3 0x4"],
+                              # Zero means the usual one, and what no shell can read says nothing.
+                              '"auto_redirect_input_mark": 0, "auto_redirect_output_mark": "0x0",': ["0x2023 0x2024"], '"auto_redirect_output_mark": "0b100",': [],
+                              '"auto_redirect": false, "x": { "auto_redirect": true },': []}.items():
+            with self.subTest(marks):
+                self.assertEqual(self.plan(text % marks if '": false' not in marks else text.replace(', %s "auto_redirect": true', ', "auto_redirect": false'), marks=True), [f"marks {line}" for line in wanted])
 
     def test_the_config_is_read_as_the_core_reads_it(self):
         tun = '"type": "tun", "auto_route": true, "auto_redirect": true'
@@ -665,13 +762,12 @@ class NetTests(Router):
         for number, name in enumerate(names, 7):
             (folder / str(number)).write_text(f"pos:\t0\nflags:\t0104002\nmnt_id:\t17\niff:\t{name}\n")
 
-    def admit(self, new="new"):
-        """What the filter tables have after it, and how many of its calls changed something."""
-        before = len(self.calls("iptables") + self.calls("ip6tables"))
+    def admit(self, new="new", table="filter"):
+        """What the tables have after it, and how many of its calls changed something there."""
+        before = len(self.calls())
         self.sh(f"ab_core() {{ AB_PID=4242; }}; ab_core; ab_admit {new}")
-        calls = (self.calls("iptables") + self.calls("ip6tables"))[before:]
         net = self.load("net")
-        return {tool: net[tool]["filter"] for tool in ("iptables", "ip6tables")}, len([call for call in calls if "-S" not in call])
+        return {tool: net[tool][table] for tool in ("iptables", "ip6tables")}, len([call for call in self.calls()[before:] if table in call and "-S" not in call])
 
     def test_the_tun_gets_through_the_firmwares_filter(self):
         self.before_start()
@@ -946,8 +1042,12 @@ class NetTests(Router):
         # Not without IPv6 addresses, nor when nothing is redirected there.
         self.assertEqual([lacks("queue 100\nrules 9000\nfamily 4\n"), lacks("queue 100\nrules 9000\nfamily 4\nfamily 6\n")], ["", ""])
         self.assertEqual(self.calls("modprobe"), [])
+        # The match for sockets helps, but nothing depends on it.
         self.assertEqual(lacks(both), "TPROXY\n")
-        self.assertEqual(self.calls("modprobe"), [["xt_TPROXY"]])
+        self.assertEqual(self.calls("modprobe"), [["xt_socket"], ["xt_TPROXY"]])
+        (self.proc / "net/ip6_tables_matches").write_text("addrtype\nsocket\n")
+        self.assertEqual(lacks(both), "TPROXY\n")
+        self.assertEqual(self.calls("modprobe")[2:], [["xt_TPROXY"]])
         (self.bin / "modprobe").write_text(f'#!/opt/busybox/ash\n[ "$1" != xt_TPROXY ] || echo TPROXY >>{targets}\n')
         self.assertEqual((lacks(both), targets.read_text()), ("", "NFQUEUE\nMARK\nTPROXY\n"))
 

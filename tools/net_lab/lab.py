@@ -10,6 +10,7 @@ scenario. The router has the firmware's versions of BusyBox and iptables, and
 rules of the same shape as the firmware's.
 """
 import base64
+import collections
 import contextlib
 import hashlib
 import http.server
@@ -41,6 +42,8 @@ LOOPBACK = "10.7.0.1"
 # The same for IPv6, which only the scenarios ipv6 and route have
 LAN6, ROUTER6, WAN6, WAN_GATEWAY6 = "2600:1f00:50::100", "2600:1f00:50::1", "2600:1f00:1::2", "2600:1f00:1::1"
 DIRECT6, LISTED6, REFUSED6 = "2606:2800:21f::34", "2620:0:2d0::50", "2607:f8b0:1::50"
+# Where a server sends everything back
+ECHO = 7
 WORK, RUN, ROOT = Path("/tmp/lab"), Path("/var/run/airbox"), Path("/koolshare")
 IPTABLES = "/opt/iptables/sbin"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "AIRBOX_PATH": "/opt/firmware:/opt/busybox", "AIRBOX_FAKES": str(WORK)}
@@ -127,6 +130,68 @@ def serve(port, *addresses):
     Server(("::" if ":" in addresses[0] else "0.0.0.0", int(port)), Who).serve_forever()
 
 
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.request.sendall(f"peer={self.client_address[0]}\n".encode())
+        with contextlib.suppress(OSError):
+            while data := self.request.recv(2048):
+                self.request.sendall(data)
+
+
+def echo():
+    """Tell every TCP client over both families which address it comes from, and then send back whatever it says."""
+    class Server(socketserver.ThreadingTCPServer):
+        address_family, allow_reuse_address, daemon_threads = socket.AF_INET6, True, True
+    Server(("::", ECHO), Echo).serve_forever()
+
+
+def talk(address, count):
+    """Say COUNT words over one connection and print how many came back, how many of them late, and which address the server saw. One to three packets go in a row:
+    with a strict change of the directions a counter in the connection's mark would show only every other value."""
+    done, late, peer, end = 0, 0, "", time.monotonic() + 15
+    with contextlib.suppress(OSError), socket.create_connection((address, ECHO), timeout=3) as client:
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        answers = client.makefile("rb")
+        peer = answers.readline().decode().strip()
+        while done < int(count) and time.monotonic() < end:
+            began, words = time.monotonic(), 1 + done % 3
+            for _ in range(words):
+                client.sendall(b"x")
+            if len(answers.read(words)) < words:
+                break
+            done, late = done + words, late + (time.monotonic() - began > 0.15)
+    print(done, late, peer)
+
+
+def volley(address, port, rounds, size):
+    """Send SIZE packets in a row over one flow, ROUNDS times, and print the number of answers with each address in them."""
+    client, answers = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM), collections.Counter()
+    client.settimeout(1)
+    for _ in range(int(rounds)):
+        for _ in range(int(size)):
+            client.sendto(b"x", (address, int(port)))
+        with contextlib.suppress(OSError):
+            for _ in range(int(size)):
+                answers[client.recv(2048).decode()] += 1
+    print(json.dumps(answers))
+
+
+def ask(server, name, rounds, size):
+    """Ask SERVER for the address of NAME over one socket, SIZE times in a row and that ROUNDS times, as resolvers do that ask for both families at once."""
+    client, answers = socket.socket(socket.AF_INET6 if ":" in server else socket.AF_INET, socket.SOCK_DGRAM), collections.Counter()
+    client.settimeout(1)
+    client.connect((server, 53))
+    question = b"".join(bytes([len(part)]) + part.encode() for part in name.split(".")) + bytes([0, 0, 1, 0, 1])
+    for _ in range(int(rounds)):
+        for number in range(int(size)):
+            client.send(bytes([0, number, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]) + question)
+        with contextlib.suppress(OSError):
+            for _ in range(int(size)):
+                answers["fake" if client.recv(2048)[-4:-2] == bytes([198, 19]) else "real"] += 1
+    print(json.dumps(answers))
+
+
 def stranger(address, port, other):
     """Answer the packets that come to ADDRESS from the address OTHER, as programs do that connect two devices."""
     asked_at, answers_from = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
@@ -172,7 +237,41 @@ def tailscale():
     sh(f"{IPTABLES}/iptables -t mangle -D {rule.format('')} 2>/dev/null; {IPTABLES}/iptables -t mangle -I {rule.format(1)}")
 
 
-def firewall(dpi=0, hook=False):
+# What AiProtection's engine does in this scenario: the number that it gives the flows, or 0 without it, and whether one of its features counts packets
+engine = {"number": 0, "counts": True}
+
+
+def engine_rules():
+    """The engine, as rules for the table mangle. The mark of a forwarded connection keeps its low three bits and gets the flow's number above them. In a connection of
+    the router itself the whole mark is a count: the engine looks no further at 0x14, and drops everything at 0x15. The number of a LAN device joins the count, and then
+    0x14 never comes. Without a feature that counts, it writes 0x80000014 each time. Rules cannot add, so a bit that is set hands the carry on to the next one."""
+    if not engine["number"]:
+        return []
+    rules = [":ENGINE - [0:0]", f"-A FORWARD -j CONNMARK --set-xmark {engine['number'] << 3:#x}/0xfffffff8", "-A INPUT ! -i lo -j ENGINE", "-A OUTPUT ! -o lo -j ENGINE"]
+    if not engine["counts"]:
+        return rules + ["-A ENGINE -j CONNMARK --set-xmark 0x80000014/0xffffffff"]
+    rules += ["-A ENGINE -m connmark --mark 0x14 -j RETURN", "-A ENGINE -m connmark --mark 0x15 -j DROP", "-A ENGINE -i br0 -j CONNMARK --set-xmark 0xc00000/0x3fc00000"]
+    for number in range(22):
+        bit = f"{1 << number:#x}"
+        rules[0:0] = [f":SET{number} - [0:0]"]
+        rules += [f"-A ENGINE -m connmark --mark 0x0/{bit} -g SET{number}", f"-A ENGINE -j CONNMARK --set-xmark 0x0/{bit}", f"-A SET{number} -j CONNMARK --set-xmark {bit}/{bit}"]
+    return rules
+
+
+def engine_first():
+    """The engine sees a packet before the table does, so what the core puts first there comes second."""
+    for tool in ("iptables", "ip6tables"):
+        path = Path("/opt/firmware") / tool
+        path.unlink()
+        path.write_text(f"""#!/opt/busybox/ash
+[ "$1" != -w ] || shift
+case "$1 $2 $3 $4" in "-t mangle -I OUTPUT"|"-t mangle -I INPUT") chain=$4; shift 4; set -- -t mangle -I $chain 2 "$@";; esac
+exec {IPTABLES}/{tool} "$@"
+""")
+        path.chmod(0o755)
+
+
+def firewall(hook=False):
     """Rebuild the firewall as the firmware does: all of a table at once, and the plugins' hook before the last two."""
     sh("for d in /proc/sys/net/ipv4/conf/*; do case ${d##*/} in all) echo -1;; *) echo 1;; esac >$d/rp_filter; done")
     restore("nat", [":VSERVER - [0:0]", f"-A PREROUTING -d {WAN_IP}/32 -j VSERVER",
@@ -183,10 +282,12 @@ def firewall(dpi=0, hook=False):
         sh("/koolshare/init.d/N98airbox.sh start_nat")
         expect("the firewall hook returns at once", time.monotonic() - began, lambda seconds: seconds < 1)
         time.sleep(1)
-    # AiProtection's engine keeps a number for the flow in all but three bits of the connection mark of forwarded traffic.
-    restore("mangle", [f"-A FORWARD -j CONNMARK --set-xmark {dpi << 3:#x}/0xfffffff8"] if dpi else [])
+    restore("mangle", engine_rules())
+    # Guests reach nothing on the router but its DNS server. The internet reaches the one service that the user has opened.
     restore("filter", ["-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A INPUT -m conntrack --ctstate INVALID -j DROP",
-                       "-A INPUT -i br0 -j ACCEPT", "-A INPUT -i lo -j ACCEPT", "-A INPUT -i br1 -p udp -m udp --dport 53 -j ACCEPT", "-A INPUT -j DROP",
+                       "-A INPUT -i br0 -j ACCEPT", "-A INPUT -i lo -j ACCEPT", "-A INPUT -i br1 -p udp -m udp --dport 53 -j ACCEPT",
+                       f"-A INPUT -d {ROUTER}/32 -i br1 -j DROP", "-A INPUT -i br1 -m conntrack --ctstate NEW -j ACCEPT",
+                       f"-A INPUT -i eth0 -p tcp -m tcp --dport {ECHO} -j ACCEPT", "-A INPUT -j DROP",
                        "-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-A FORWARD -m conntrack --ctstate INVALID -j DROP",
                        "-A FORWARD -m conntrack --ctstate DNAT -j ACCEPT", "-A FORWARD -i br1 -o eth0 -j ACCEPT", "-A FORWARD -i br0 -j ACCEPT",
                        "-A FORWARD -j DROP"])
@@ -223,7 +324,8 @@ def config(marks=True, install=True, **extra):
     (folder / ".active").write_text("example.jsonc\n")
 
 
-def build(dpi=0, plugin=True):
+def build(dpi=0, counts=True, plugin=True):
+    engine.update(number=dpi, counts=counts)
     WORK.mkdir()
     for path in ("/proc/sys",):
         subprocess.run(["mount", "-o", "remount,rw", path], check=True)
@@ -244,6 +346,8 @@ def build(dpi=0, plugin=True):
         fakes.install(firmware / name)
     for name, target in (("iptables", f"{IPTABLES}/iptables"), ("ip6tables", f"{IPTABLES}/ip6tables"), ("ip", "/usr/sbin/ip"), ("curl", "/usr/bin/curl")):
         (firmware / name).symlink_to(target)
+    if dpi:
+        engine_first()
     (WORK / "nvram.json").write_text(json.dumps({"wan0_state_t": "2", "ntp_ready": "1", "ipv6_service": "disabled"}))
     (WORK / "dbus.json").write_text(json.dumps({"airbox_enable": "1"}))
     if plugin:
@@ -263,6 +367,8 @@ def build(dpi=0, plugin=True):
     spawn("lan", *me, "serve", "5000", LAN)
     spawn("guest", *me, "serve", "80", GUEST)
     spawn("rt", *me, "serve", "8080", ROUTER)
+    for ns in ("wan", "rt"):
+        spawn(ns, *me, "echo")
     spawn("wan", "dnsmasq", "-k", "--no-resolv", "--no-hosts", f"--listen-address={DNS}", "--bind-interfaces", "--user=root", "--pid-file=",
           f"--address=/www.example.net/{DIRECT}", f"--address=/www.example.org/{LISTED_SITE}")
     spawn("rt", "dnsmasq", "-k", "--no-resolv", "--no-hosts", "--interface=br0", "--interface=br1", "--cache-size=0", "--user=root", "--pid-file=", f"--server={DNS}")
@@ -271,7 +377,7 @@ def build(dpi=0, plugin=True):
         "inbounds": [{"type": "mixed", "listen": PROXY, "listen_port": 1080}], "outbounds": [{"type": "direct", "inet4_bind_address": PROXY}],
         "route": {"default_domain_resolver": "hosts"}}))
     spawn("wan", "/core/sing-box", "run", "-D", str(WORK), "-c", str(WORK / "proxy.json"))
-    firewall(dpi)
+    firewall()
     if plugin:
         config()
     until(lambda: not sh("ip -6 addr show tentative"), "the IPv6 addresses")
@@ -292,8 +398,9 @@ unused = itertools.count(10000)
 
 
 def way(answer):
-    return {f"peer={PROXY}": "proxy", f"peer={LISTED6}": "proxy", f"peer={WAN_IP}": "direct", f"peer={LAN6}": "direct",
-            f"peer={WAN6}": "direct"}.get(answer.strip(), answer.strip() or "nothing")
+    # A server that serves both families sees IPv4 addresses inside of IPv6 ones.
+    answer = answer.strip().replace("=::ffff:", "=")
+    return {f"peer={PROXY}": "proxy", f"peer={LISTED6}": "proxy", f"peer={WAN_IP}": "direct", f"peer={LAN6}": "direct", f"peer={WAN6}": "direct"}.get(answer, answer or "nothing")
 
 
 def web(name, ns="lan"):
@@ -311,6 +418,18 @@ def flow(address, count=1, ns="lan", port=80, source=0):
     """The number of answers to COUNT packets of one UDP flow, and the way that they took. With a SOURCE port it can go on later."""
     number, _, peers = sh(f"{sys.executable} {__file__} packets {address} {port} {count} {source or next(unused)}", ns).strip().partition(" ")
     return int(number), way(peers)
+
+
+def lasting(address, ns="lan", count=6000):
+    """Which way a long connection takes, or how it failed: this many packets make any counter in its mark go round."""
+    done, late, peer = sh(f"{sys.executable} {__file__} talk {address} {count}", ns).rstrip("\n").split(" ", 2)
+    return way(peer) if int(done) >= count and int(late) <= 2 else f"{way(peer)}, {done} of {count} answers, {late} of them late"
+
+
+def volleys(address, ns="lan", port=80, rounds=10, size=5):
+    """Which ways the packets of one flow take when several follow each other at once"""
+    found = json.loads(sh(f"{sys.executable} {__file__} volley {address} {port} {rounds} {size}", ns))
+    return {way(peer): number for peer, number in found.items()}
 
 
 def asked():
@@ -457,6 +576,7 @@ def dpi():
     start()
     udp_flows("with the three marks")
     works("with the three marks")
+    expect("long connections, also to the router itself", (lasting(LISTED), lasting(DIRECT), lasting(ROUTER)), ("proxy", "direct", f"peer={LAN}"))
 
 
 def marks():
@@ -467,7 +587,7 @@ def marks():
     works("started after Tailscale")
     tailscale()
     works("Tailscale started again")
-    firewall(dpi=11000, hook=True)
+    firewall(hook=True)
     tailscale()
     recovers("a rebuilt firewall")
 
@@ -479,7 +599,10 @@ def dual():
     sh(f"ip addr add {ROUTER6}/64 dev br0 nodad; ip addr add {WAN6}/64 dev eth0 nodad; ip -6 route add default via {WAN_GATEWAY6}; echo 1 >/proc/sys/net/ipv6/conf/all/forwarding; "
        f"{v6} -P FORWARD DROP; {v6} -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; {v6} -A FORWARD -m conntrack --ctstate INVALID -j DROP; "
        f"{v6} -A FORWARD -d {LAN6} -p tcp --dport 5000 -j ACCEPT; {v6} -A FORWARD -i br0 -o eth0 -j ACCEPT; {v6} -A FORWARD -j DROP; "
-       f"{v6} -A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; {v6} -A INPUT -i br0 -j ACCEPT; {v6} -A INPUT -p ipv6-icmp -j ACCEPT; {v6} -A INPUT -j DROP")
+       f"{v6} -A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; {v6} -A INPUT -i br0 -j ACCEPT; {v6} -A INPUT -i lo -j ACCEPT; {v6} -A INPUT -p ipv6-icmp -j ACCEPT; "
+       f"{v6} -A INPUT -i eth0 -p tcp --dport {ECHO} -j ACCEPT; {v6} -A INPUT -j DROP")
+    if engine["number"]:
+        sh(f"{v6}-restore --noflush", text="\n".join(["*mangle", *engine_rules(), "COMMIT", ""]))
     # The kernel answers from the address that it was asked at only when the proxy has none of its own.
     sh(f"ip addr add {WAN_GATEWAY6}/64 dev eth0 nodad; ip -6 route add {LAN6}/64 via {WAN6}; " + "".join(f"ip addr add {a}/128 dev lo nodad; " for a in (DIRECT6, LISTED6, REFUSED6)), "wan")
     spawn("wan", sys.executable, __file__, "serve", "8000", DIRECT6, LISTED6, REFUSED6)
@@ -492,13 +615,16 @@ def dual():
 TUN6 = {"address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]}
 
 
-def ipv6():
+SPLIT6 = [{"ip_cidr": [f"{LISTED6}/48"], "outbound": "proxy"}, {"ip_cidr": [f"{REFUSED6}/48"], "action": "reject"}]
+
+
+def ipv6(**options):
     """A tun with IPv6 addresses, too: some sites take the proxy, some stay direct, others are refused. Whoever connects to a device from outside
     gets its answers, and names asked at the router's IPv6 addresses get the core's."""
-    build()
+    build(**options)
     dual()
     before = state()
-    config(tun=TUN6, rules=[{"ip_cidr": [f"{LISTED6}/48"], "outbound": "proxy"}, {"ip_cidr": [f"{REFUSED6}/48"], "action": "reject"}])
+    config(tun=TUN6, rules=SPLIT6)
     start()
     works("with IPv6")
     count, through = asked(), tunnelled()
@@ -511,6 +637,108 @@ def ipv6():
     for what, server in (("global", ROUTER6), ("link-local", f"{link_local}%eth0")):
         expect(f"a name asked at the router's {what} address gets the core's answer", sh(f"dig +short +time=2 +tries=1 @{server} www.example.org A", "lan", check=False).strip(),
                lambda found: found.startswith("198.19."))
+    for rounds, size in ((20, 1), (10, 3)):
+        expect(f"so do {size} in a row over one socket, {rounds} times", json.loads(sh(f"{sys.executable} {__file__} ask {ROUTER6} www.example.org {rounds} {size}", "lan")), {"fake": rounds * size})
+    expect("long connections through the proxy and directly", (lasting(LISTED6), lasting(DIRECT6)), ("proxy", "direct"))
+    # The same address as a direct site sees: the lab's IPv6 has no NAT.
+    expect("long connections to the router itself, from a device and from outside", (lasting(ROUTER6), lasting(WAN6, "wan")), ("direct", f"peer={WAN_GATEWAY6}"))
+    # The core has a port of its own for the connections that it takes over. Nobody may use it, but a site may have the same.
+    port = re.search(r"--on-port (\d+)", sh(f"{IPTABLES}/ip6tables -t mangle -S sing-box-prerouting-tproxy"))[1]
+    spawn("wan", sys.executable, __file__, "serve", port, LISTED6)
+    until(lambda: tcp(LISTED6, "wan", port) != "nothing", "the site with this port")
+    expect("the core's own port is open for a site and closed for a device", (tcp(LISTED6, port=port), tcp(ROUTER6, port=port)), ("proxy", "nothing"))
+    service("stop")
+    same_state(before, "stopped")
+
+
+def ipv6_dpi():
+    """The same with AiProtection, which counts in the marks of all connections that end on the router: those to its own services, those that the core takes over, and DNS."""
+    ipv6(dpi=715)
+
+
+def ipv6_idle():
+    """The same when its engine is there for something else, and counts nothing."""
+    ipv6(dpi=715, counts=False)
+
+
+def router(**options):
+    """The core covers the router itself and the guest network, too, over both families. Nobody else's connection to or from the router suffers."""
+    build(**options)
+    dual()
+    before = state()
+    config(tun={**TUN6, "include_interface": ["br0", "br1", "lo"], "loopback_address": LOOPBACK}, rules=SPLIT6)
+    start()
+    works("devices")
+    # Out of the tun and into the router: the answers have to go back there.
+    expect("the router and a device connect to themselves", (lasting(LOOPBACK, "rt"), tcp(LOOPBACK, port=5000)), (f"peer={LOOPBACK}",) * 2)
+    expect("guests are covered as well", (web("www.example.org", "guest"), web("www.example.net", "guest"), tcp(LISTED, "guest")), ("proxy", "direct", "proxy"))
+    # Without a feature that counts, the engine writes over the marks each time, and nothing tells the router's own connection over IPv6 that the core has taken over.
+    known = engine["counts"]
+    for family, listed, direct, own, port in ((4, LISTED, DIRECT, ROUTER, 80), (6, LISTED6, DIRECT6, ROUTER6, 8000)):
+        if known or family == 4:
+            expect(f"IPv{family}: a long connection of the router takes the proxy", lasting(listed, "rt"), "proxy")
+        expect(f"IPv{family}: long ones to a direct site, from the router and from a device", (lasting(direct, "rt"), lasting(direct)), ("direct", "direct"))
+        expect(f"IPv{family}: one of a device through the proxy", lasting(listed), "proxy")
+        expect(f"IPv{family}: long ones to the router, from a device and from outside", (lasting(own), lasting(WAN_IP if family == 4 else WAN6, "wan")),
+               (f"peer={LAN}" if family == 4 else "direct", f"peer={WAN_GATEWAY if family == 4 else WAN_GATEWAY6}"))
+        for ns, who in (("rt", "the router"), ("lan", "a device")):
+            for address, wanted in ((listed, "proxy"), (direct, "direct")):
+                count, found = asked(), volleys(address, ns, port, 40, 10)
+                # The packets of the first volley may all come before the answer. Without the marks each one asks.
+                expect(f"IPv{family}: 400 packets of {who} in volleys, {wanted}", (found, asked() - count <= (10 if known or ns == "lan" else 400)), ({wanted: 400}, True))
+    service("stop")
+    same_state(before, "stopped")
+
+
+def router_dpi():
+    """The same with AiProtection, whose count is in the marks of the router's own connections."""
+    router(dpi=11000)
+
+
+def router_idle():
+    """The same when its engine counts nothing."""
+    router(dpi=11000, counts=False)
+
+
+def qos():
+    """The firmware's traditional QoS keeps a class in the low three bits of the marks. With the core's marks higher up both work."""
+    build()
+    classes = {8100 + number: number for number in range(1, 6)}
+    # What its rc writes for a WAN with DHCP: the packet gets the class that the connection has, and a connection without one gets it now.
+    rules = [":CLASSES - [0:0]", "-A CLASSES -j CONNMARK --restore-mark --mask 0x7", "-A CLASSES -m connmark ! --mark 0x0/0x10 -j RETURN",
+             "-A CLASSES -s 192.168.50.0/24 -d 192.168.50.0/24 -j CONNMARK --set-mark 0x16/0x17", "-A CLASSES -s 192.168.50.0/24 -d 192.168.50.0/24 -j RETURN"]
+    for port, number in classes.items():
+        for protocol in ("tcp", "udp"):
+            rules += [f"-A CLASSES -p {protocol} -m {protocol} --dport {port} -j {action}" for action in (f"CONNMARK --set-mark {0x10 | number:#x}/0x17", "RETURN")]
+    rules += ["-A CLASSES -j CONNMARK --set-mark 0x14/0x17", "-A POSTROUTING -o br0 -j CLASSES", "-A POSTROUTING -o eth0 -j CLASSES", "-A PREROUTING -i eth0 -j CONNMARK --restore-mark --mask 0x7",
+              ":COUNT - [0:0]", *(f"-A COUNT -m mark --mark {number}/0x3f" for number in range(1, 6)), "-A POSTROUTING -o eth0 -j COUNT"]
+    sh(f"{IPTABLES}/iptables-restore --noflush", text="\n".join(["*mangle", *rules, "COMMIT", ""]))
+    for port in classes:
+        spawn("wan", sys.executable, __file__, "serve", str(port), DIRECT, LISTED)
+    until(lambda: all(tcp(DIRECT, port=port) == "direct" for port in classes), "the servers")
+    before = state()
+
+    def used():
+        return {int(number): int(packets) for packets, number in re.findall(r"^ *(\d+) .* mark match 0x(\d)/0x3f", sh(f"{IPTABLES}/iptables -t mangle -nvxL COUNT"), re.M)}
+
+    def ways():
+        found = {}
+        for port, number in classes.items():
+            others = tcp(DIRECT, port=port), tcp(LISTED, port=port), flow(LISTED, 8, port=port)
+            count = used()
+            # The firmware's own first packet of a flow may have no class yet.
+            found[number] = (*others, flow(DIRECT, 8, port=port), used()[number] - count[number] >= 7)
+        return found
+    whole = {number: ("direct", "proxy", (8, "proxy"), (8, "direct"), True) for number in classes.values()}
+    config()
+    start()
+    expect("the lab shows the conflict with the marks of the example", ways() != whole, True)
+    service("stop")
+    config(tun={f"auto_redirect_{name}_mark": mark for name, mark in (("input", "0x3000"), ("output", "0x4000"), ("reset", "0x5000"))})
+    start()
+    works("with marks higher up")
+    expect("every class works and reaches the shaping", ways(), whole)
+    expect("so do forwarded ports", flow(WAN_IP, 10, "wan", 5000), (10, f"peer={WAN_GATEWAY}"))
     service("stop")
     same_state(before, "stopped")
 
@@ -535,7 +763,7 @@ def forward():
     sh(blocked.format("-I"))
     expect("a blocked device stays blocked", flow(LISTED), (0, "nothing"))
     sh(blocked.format("-D"))
-    firewall(dpi=11000, hook=True)
+    firewall(hook=True)
     tailscale()
     recovers("a rebuilt firewall")
     expect("both pass again", out_of_the_tun(), passes)
@@ -801,9 +1029,9 @@ def package(file, model, machine):
     expect("removed: settings as before", json.loads((WORK / "dbus.json").read_text()), dbus_before)
 
 
-HELPERS = {"serve": serve, "stranger": stranger, "packets": packets, "burst": burst, "rules": rules}
-SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "ipv6": ipv6, "forward": forward, "route": route, "crash": crash, "hang": hang,
-             "rebuild": rebuild, "trespass": trespass, "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
+HELPERS = {"serve": serve, "echo": echo, "talk": talk, "volley": volley, "ask": ask, "stranger": stranger, "packets": packets, "burst": burst, "rules": rules}
+SCENARIOS = {"example": example, "udp": udp_direct, "dpi": dpi, "marks": marks, "ipv6": ipv6, "ipv6_dpi": ipv6_dpi, "ipv6_idle": ipv6_idle, "router": router,
+             "router_dpi": router_dpi, "router_idle": router_idle, "qos": qos, "forward": forward, "route": route, "crash": crash, "hang": hang, "rebuild": rebuild, "trespass": trespass, "rule_flush": rule_flush, "stop": stop, "giveup": giveup, "slow": slow, "quiet": quiet}
 
 
 def main():

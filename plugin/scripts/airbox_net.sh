@@ -27,50 +27,119 @@ AB_XT=${AIRBOX_XT:-/tmp/.xt}
 #    nothing but that mark, and would ask itself about the packet again, without
 #    an end. So it looks at no other bits than those that it uses in the marks of
 #    connections. Its next rules put the whole mark right.
-# They also note in RUN/made what the core puts into its chains. The first list
-# of its rules is measured by that: see ab_hooks_made.
+# 6. AiProtection leaves the low three bits of the marks of forwarded connections
+#    alone. In those that end on the router it counts packets, one by one, and the
+#    core takes the count for its own marks. So there
+#    a. connections that the core has taken over with TPROXY, all TCP over IPv6,
+#       are known by their sockets;
+#    b. each question to the router's DNS server is decided anew. TPROXY takes
+#       them packet by packet, and a device may ask more than one from one port;
+#    c. connections that the router opens itself, or answers, have their marks in
+#       the two highest bits, which no count reaches: 01 goes through the core, 11
+#       goes directly. Without a counting feature, AiProtection writes 10. TCP that
+#       goes directly has none. The core is asked about its first packet only, and
+#       AiProtection looks no further once its count, without other bits, is full.
+# They also note in RUN/made what goes into the core's chains. The first list of
+# its rules is measured by that: see ab_hooks_made.
 ab_wrapper() {
     local tool real wait
+    ab_marks
     mkdir -p "$RUN/bin"
     for tool in iptables ip6tables; do
         real=$(which "$tool") || continue
         "$real" -w -S INPUT >/dev/null 2>&1
         [ $? = 2 ] && wait= || wait=-w
-        cat >"$RUN/bin/$tool" <<EOT
+        {
+            cat <<EOT
 #!/bin/sh
 # The core's way to $real. Airbox writes this file at every start.
+tool=$tool real="$real $wait" made=$RUN/made in=$AB_IN out=$AB_OUT
 [ -d $AB_XT ] && export XTABLES_LIBDIR=$AB_XT || unset XTABLES_LIBDIR
-[ "\$1" != -w ] || shift
-case " \$* " in
-    ' -t mangle -A '*'-prerouting-prematch -m mark --mark '*'/0xffffffff -j CONNMARK --set-xmark '*)
-        set -- "\$1" "\$2" "\$3" "\$4" "\$5" "\$6" "\$7" "\${8%/*}/\${12#*/}" "\$9" "\${10}" "\${11}" "\${12}";;
-esac
-tries=0
-while :; do
-    case " \$* " in
-        ' -t mangle -I PREROUTING '*)
-            # Looked for at every attempt: the program in the way may be the one that restores marks.
-            place=\$("\$0" -t mangle -S PREROUTING | awk '/^-A/ { rules++; if (/ -j CONNMARK --restore-mark/) last = rules } END { print last + 1 }')
-            (shift 4; exec $real $wait -t mangle -I PREROUTING "\$place" "\$@")
-            code=\$?;;
-        *' -S '*)
-            exec 3>&1
-            error=\$($real $wait "\$@" 2>&1 >&3 3>&-)
-            code=\$?
-            case \$error in
-                '') ;;
-                *"Can't find library for "*) exit 0;;
-                *) printf '%s\n' "\$error" >&2;;
-            esac;;
-        *) $real $wait "\$@"; code=\$?;;
-    esac
-    [ "\$code" = 4 ] && [ "\$tries" -lt 30 ] || break
-    tries=\$((tries + 1))
-    usleep 100000
-done
-[ "\$code" != 0 ] || case "\$3 \$4" in "-A sing-box-local-"*) ;; "-A sing-box-"*) echo "$tool \$*" >>"$RUN/made";; esac
-exit "\$code"
 EOT
+            cat <<'EOT'
+[ "$1" != -w ] || shift
+
+# Runs the program, again while another one changes the rules.
+run() {
+    local tries=0 code place error
+    while :; do
+        case " $* " in
+            ' -t mangle -I PREROUTING '*)
+                # Looked for at every attempt: the program in the way may be the one that restores marks.
+                place=$("$0" -t mangle -S PREROUTING | awk '/^-A/ { rules++; if (/ -j CONNMARK --restore-mark/) last = rules } END { print last + 1 }')
+                (shift 4; exec $real -t mangle -I PREROUTING "$place" "$@")
+                code=$?;;
+            *' -S '*)
+                exec 3>&1
+                error=$($real "$@" 2>&1 >&3 3>&-)
+                code=$?
+                case $error in
+                    '') ;;
+                    *"Can't find library for "*) return 0;;
+                    *) printf '%s\n' "$error" >&2;;
+                esac;;
+            *) $real "$@"; code=$?;;
+        esac
+        [ "$code" = 4 ] && [ "$tries" -lt 30 ] || return "$code"
+        tries=$((tries + 1))
+        usleep 100000
+    done
+}
+
+# The same, and notes a rule that went into a chain of the core.
+put() {
+    run "$@" || return
+    case "$3 $4" in "-A sing-box-local-"*) ;; "-A sing-box-"*) echo "$tool $*" >>"$made";; esac
+}
+
+# None of the core's rules has a word with a space in it, so they are changed as text.
+set -f
+rule="$* "
+own=$0.own
+case "$3 $4" in
+    # The chains for what the router itself sends come one after the other, each with those that it leads into.
+    "-N sing-box-output"*) : >"$own";;
+    "-N sing-box-prerouting"*|"-N sing-box-input") rm -f "$own";;
+esac
+case $rule in
+    '-t mangle -A '*'-prerouting-prematch -m mark --mark '*'/0xffffffff -j CONNMARK --set-xmark '*)
+        rule="${rule%%/0xffffffff -j *}/${rule##*/}${rule#*/0xffffffff }";;
+    '-t mangle -A '*'-prerouting-prematch -i '*' -j CONNMARK --set-xmark '*)
+        # A connection out of the tun that ends on the router: its answers go back into the tun.
+        put ${rule%%-j *}-m addrtype --dst-type LOCAL -j CONNMARK --set-xmark 0x40000000/0xc0000000;;
+    '-t mangle -A '*"-prematch -m connmark --mark $in/"*|'-t mangle -A '*"-prematch -m connmark --mark $out/"*) ;;
+    '-t mangle -A '*'-prematch -m connmark --mark '*' -j RETURN ')
+        # The third mark is for the TCP connections that the core has taken over.
+        if [ -z "$out" ]; then :
+        elif [ -f "$own" ]; then rule="${rule%%-m *}-p tcp -m ${rule#* -m }"
+        else
+            mask=${rule##*/}
+            put ${rule%%-m *}-p udp --dport 53 -m addrtype --dst-type LOCAL -j CONNMARK --set-xmark "0x0/${mask%% *}"
+        fi;;
+    '-t mangle -A '*"-output-prematch -m mark --mark $out/"*' -j CONNMARK '*)
+        rule="${rule%%-m *}! -p tcp -m ${rule#* -m }";;
+    '-t mangle -A '*'-prerouting-tproxy -m mark --mark '*' -j TPROXY '*)
+        put ${rule%%-m *}-m socket --transparent -p tcp -j ${rule#* -j } 2>/dev/null;;
+    '-t mangle -A '*'-prerouting-tproxy -m connmark --mark '*' -j TPROXY '*)
+        # Once the socket is gone only the mark tells. With an address of the router as the destination it is a count.
+        ! grep -q -- '-prerouting-tproxy -m socket ' "$made" || rule="${rule%%-m *}-m addrtype ! --dst-type LOCAL -m ${rule#* -m }";;
+    '-t filter -A '*'-input -p tcp '*' -m connmark ! --mark '*)
+        rule="${rule%%-m connmark *}-m addrtype --dst-type LOCAL -j ${rule#* -j }";;
+esac
+set -- $rule
+if [ "$3" = -A ] && [ -f "$own" ] && [ -n "$out" ]; then
+    rule= last= part=
+    for word; do
+        case $last in -m|-j) part=$word;; esac
+        case "$part $last" in 'connmark --mark'|'CONNMARK --set-xmark')
+            case $word in "$out"/*) word=0xc0000000/0xc0000000;; *) word=0x40000000/0xc0000000;; esac;;
+        esac
+        rule="$rule$word " last=$word
+    done
+fi
+put $rule
+EOT
+        } >"$RUN/bin/$tool"
         chmod 700 "$RUN/bin/$tool"
     done
 }
@@ -92,9 +161,10 @@ ab_ipt() {
 # its packet queue, "rules N" for the first of ten priorities of policy rules and
 # "rule N" for a single one, as far as a tun installs any, "family 4" and
 # "family 6" for the families of the addresses of a tun that routes, "tproxy"
-# when one that redirects has an IPv6 address, and "quiet" when the log does not
-# tell that the core has started. The core installs policy rules only for those
-# families.
+# when one that redirects has an IPv6 address, "marks IN OUT" for the marks of
+# what goes through the core and of what goes directly, and "quiet" when the log
+# does not tell that the core has started. The core installs policy rules only
+# for those families.
 #
 # A config has comments, as //, # and /* */, and a value may be on another line
 # than its name. The names that matter here are used nowhere else in a config, so
@@ -105,7 +175,7 @@ ab_ipt() {
 ab_net_plan() {
     awk '
         BEGIN {
-            split("level disabled output auto_route auto_redirect auto_redirect_nfqueue iproute2_rule_index auto_redirect_iproute2_fallback_rule_index address", part, " ")
+            split("level disabled output auto_route auto_redirect auto_redirect_nfqueue iproute2_rule_index auto_redirect_iproute2_fallback_rule_index auto_redirect_input_mark auto_redirect_output_mark address", part, " ")
             for (i in part) wanted[part[i]] = 1
             owner = -1
         }
@@ -132,8 +202,9 @@ ab_net_plan() {
             else if (name == "address") { tun["family " (index(value, ":") ? 6 : 4)] = 1; owner = depth }
             else { tun[name] = value; owner = depth }
         }
+        function mark(value, usual) { return value ~ /^(0[xX])?0*$/ ? usual : value }
         # The object with the names of a tun has ended. A number that is zero, or missing, is the usual one.
-        function done() {
+        function done(   marks) {
             if (tun["auto_route"] == "true") {
                 plan["rules " (tun["iproute2_rule_index"] + 0 ? tun["iproute2_rule_index"] + 0 : 9000)] = 1
                 if ("family 4" in tun) plan["family 4"] = 1
@@ -143,6 +214,9 @@ ab_net_plan() {
                 plan["queue " (tun["auto_redirect_nfqueue"] + 0 ? tun["auto_redirect_nfqueue"] + 0 : 100)] = 1
                 plan["rule 1"] = plan["rule " (tun["auto_redirect_iproute2_fallback_rule_index"] + 0 ? tun["auto_redirect_iproute2_fallback_rule_index"] + 0 : 32768)] = 1
                 if ("family 6" in tun) plan["tproxy"] = 1
+                marks = "marks " mark(tun["auto_redirect_input_mark"], "0x2023") " " mark(tun["auto_redirect_output_mark"], "0x2024")
+                # The core knows more ways to write a number than the shell does.
+                if (marks ~ /^marks (0[xX][0-9a-fA-F]+|[0-9]+) (0[xX][0-9a-fA-F]+|[0-9]+)$/) plan[marks] = 1
             }
             split("", tun)
             owner = -1
@@ -175,7 +249,7 @@ ab_net_plan() {
             if (name != "" && match(gap, /^:[^][{},]+/)) note(name, substr(gap, 2, RLENGTH - 1))
             braces(gap)
         }
-        !comment && name == "" && tolower($0) !~ /[{}]|"(level|disabled|output|auto_route|auto_redirect|auto_redirect_nfqueue|iproute2_rule_index|auto_redirect_iproute2_fallback_rule_index|address)"|\/\*|\\u/ { next }
+        !comment && name == "" && tolower($0) !~ /[{}]|"(level|disabled|output|auto_route|auto_redirect|auto_redirect_nfqueue|iproute2_rule_index|auto_redirect_iproute2_fallback_rule_index|auto_redirect_input_mark|auto_redirect_output_mark|address)"|\/\*|\\u/ { next }
         {
             rest = 0
             count = split($0, part, "\"")
@@ -213,6 +287,16 @@ ab_planned() {
     [ -f "$RUN/plan" ] || return 1
     while read -r kind _; do [ "$kind" != "$1" ] || return 0; done <"$RUN/plan"
     return 1
+}
+
+# Sets AB_IN and AB_OUT to the marks of the plan, written as the core writes them.
+ab_marks() {
+    local kind in out
+    AB_IN= AB_OUT=
+    [ -f "$RUN/plan" ] || return 0
+    while read -r kind in out; do
+        [ "$kind" != marks ] || AB_IN=$(printf '0x%x' "$in") AB_OUT=$(printf '0x%x' "$out")
+    done <"$RUN/plan"
 }
 
 # Prints the kernel parameters that the core changes, as "NAME VALUE" lines.
@@ -661,10 +745,12 @@ ab_kernel_lacks() {
 
 # Prints what a tun with IPv6 addresses needs beyond the rest and the kernel does
 # not have: the core takes the devices' IPv6 connections over with it, and the
-# firmware does not load its module by itself. The plan tells about the tun.
+# firmware does not load its module by itself. The plan tells about the tun. The
+# module that ab_wrapper has a use for is loaded as well, if there is one.
 ab_kernel_ipv6() {
     local tries
     ab_planned tproxy || return 0
+    grep -qx socket "$PROC/net/ip6_tables_matches" 2>/dev/null || modprobe xt_socket 2>/dev/null
     for tries in 1 2; do
         grep -qx TPROXY "$PROC/net/ip6_tables_targets" 2>/dev/null && return 0
         [ "$tries" = 2 ] || modprobe xt_TPROXY 2>/dev/null
