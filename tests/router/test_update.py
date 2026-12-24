@@ -333,27 +333,72 @@ exec /opt/busybox/mv "$@"
         self.assertEqual(self.current(), f"{BETA} lite arm64")
         self.assertFalse((self.run_dir / "core.old").exists())
 
-    def test_an_old_core_that_comes_back_also_runs_again(self):
-        # The action was ended after the new core had started, and before the old one was given up.
-        self.offer(BETA)
-        self.publish(beta=BETA)
-        self.fetch()
+    def cut_off(self, kept=None):
+        """An exchange whose action was ended before the old core was given up. It waits at KEPT, or beside the new one."""
         folder = self.installed.parent
-        self.installed.replace(folder / "sing-box.old")
+        self.have(BETA, "lite", "arm64")
+        self.installed.replace(kept or folder / "sing-box.old")
         (folder / "info").replace(folder / "info.old")
         self.have(STABLE, "lite", "arm64")
-        self.running()
-        pid = (self.run_dir / "core").read_text()
-        self.assertEqual(self.update("beta", "lite", "", BETA), "")
-        self.assertEqual((self.current(), self.phase(), self.core_calls("run")), (f"{BETA} lite arm64", "running", 2))
-        self.assertNotEqual((self.run_dir / "core").read_text(), pid)
-        # Without one that runs there is nothing to start.
-        self.service("stop")
-        self.installed.replace(folder / "sing-box.old")
-        (folder / "info").replace(folder / "info.old")
-        self.have(STABLE, "lite", "arm64")
-        self.assertEqual(self.update("beta", "lite", "", BETA), "")
-        self.assertEqual((self.current(), self.phase(), self.core_calls("run")), (f"{BETA} lite arm64", "stopped", 2))
+
+    def test_a_new_core_that_works_stays(self):
+        # Going back would only cut the connections, and what runs keeps its place on a storage that has no room for both.
+        for kept in (self.installed.parent / "sing-box.old", self.run_dir / "core.old"):
+            with self.subTest(kept):
+                self.sh(":")
+                self.cut_off(kept)
+                before = self.core_calls("run")
+                self.running()
+                pid = (self.run_dir / "core").read_text()
+                self.sh("ab_core_left")
+                self.assertEqual((self.current(), self.phase(), self.core_calls("run") - before, (self.run_dir / "core").read_text(), kept.exists()),
+                                 (f"{STABLE} lite arm64", "running", 1, pid, False))
+                self.service("stop")
+
+    def test_a_new_core_that_is_still_starting_shows_which_one_stays(self):
+        self.env["AIRBOX_START_LIMIT"] = "60"
+        self.config("home.json", '{ "log": { "level": "info" }, "fake": {} }')
+        for seconds, stays, phase in ((20, STABLE, "running"), (100000, BETA, "gaveup")):
+            with self.subTest(phase):
+                self.sh(":")
+                self.cut_off()
+                self.store("core", {"plans": [{"slow": [[seconds, 0]]}]})
+                self.assertEqual(self.run_sh("ab_lock_wait 60 && ab_start try && ab_core_left").returncode, 0)
+                self.assertEqual((self.current(), self.phase()), (f"{stays} lite arm64", phase))
+                self.service("stop")
+
+    def test_an_old_core_that_comes_back_takes_the_place_of_the_one_that_runs(self):
+        # That one does not work, and what runs keeps its place on the storage: it ends before the old one is written.
+        for state, runs in (("retrying", 2), ("stopping", 1)):
+            with self.subTest(state):
+                self.store("core", {})
+                self.sh(":")
+                self.cut_off(self.run_dir / "core.old")
+                before = self.core_calls("run")
+                self.running()
+                if state == "stopping":
+                    # Switched off, and the stop was cut off
+                    self.store("dbus", {"airbox_enable": "0"})
+                    (self.run_dir / "stop").write_text("")
+                stub = 'cat() { case $1 in *core.old) ! ab_core || echo "it still runs";; esac; /opt/busybox/cat "$@"; }; '
+                self.assertEqual(self.sh(stub + f"ab_lock_wait 60; ab_phase_set {state}; ab_core_left; ! ab_wanted || ab_started"), "")
+                self.assertEqual((self.current(), self.phase(), self.core_calls("run") - before), (f"{BETA} lite arm64", "running" if runs == 2 else "stopped", runs))
+                self.service("stop")
+                self.store("dbus", {"airbox_enable": "1"})
+
+    def test_a_copy_in_memory_counts_only_when_it_is_whole(self):
+        # The action was ended halfway through it. The core has not left its place, but its broken note cannot tell that.
+        self.big()
+        self.storage(4000)
+        self.memory(400000)
+        self.store("dbus", {"airbox_enable": "0"})
+        old = self.installed.read_bytes()
+        (self.installed.parent / "info").write_text("core 1.15")
+        stub = 'cat() { case $1 in */core/sing-box) head -c 1000 "$1"; exit 3;; esac; /opt/busybox/cat "$@"; }; '
+        self.assertEqual(self.run_sh(stub + f"ab_update release lite {STABLE}").returncode, 3)
+        self.sh("ab_core_left")
+        self.assertEqual(self.installed.read_bytes(), old)
+        self.assertEqual([path.name for path in self.run_dir.glob("core.old*")], [])
 
     def test_a_note_that_cannot_be_put_back_is_tried_again(self):
         self.sh(":")

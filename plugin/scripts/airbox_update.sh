@@ -202,7 +202,8 @@ ab_core_exchange() {
             ab_core_write "$RUN/try.core" || return 1
             [ ! -f "$core" ] || ln "$core" "$AB_KEEP" 2>/dev/null || mv -f "$core" "$AB_KEEP" || { rm -f "$DATA/core/sing-box.new"; return 1; };;
         *)
-            [ ! -f "$core" ] || { cat "$core" >"$AB_KEEP"; } 2>/dev/null || { rm -f "$AB_KEEP"; return 1; }
+            # It gets its name when it is whole: ab_core_left goes by the name.
+            [ ! -f "$core" ] || { cat "$core" >"$AB_KEEP.new" && mv -f "$AB_KEEP.new" "$AB_KEEP"; } 2>/dev/null || { rm -f "$AB_KEEP.new"; return 1; }
             rm -f "$core"
             ab_core_write "$RUN/try.core" || return 1;;
     esac
@@ -239,15 +240,22 @@ ab_core_back() {
     ab_core_note_back "$1"
 }
 
+# True when the core in its place works. A start that is under way tells first.
+ab_core_works() {
+    ab_phase
+    [ "$AB_PHASE" != starting ] || ab_started
+    [ "$AB_PHASE" = running ] && ab_core
+}
+
 # Clears up after an update that was cut off, and fails when that cannot be
 # done: what is needed for it stays. The caller holds the lock. After a power
 # cut between a core and its note, the note that fits the core counts. A note
 # at info.old means that the exchange did not come to its end, or that the new
 # core did not start and the old one could not be put back: the old one goes
-# back, and takes the place of one that runs. When no core is in place, the old
-# one goes back too.
+# back, unless the new one works. When no core is in place, the old one goes back
+# too.
 ab_core_left() {
-    local core=$DATA/core/sing-box info=$DATA/core/info note sha back=
+    local core=$DATA/core/sing-box info=$DATA/core/info note sha= runs=
     if [ -f "$core" ] && { [ -f "$info.new" ] || [ -f "$info.old" ]; }; then
         sha=$(openssl dgst -sha256 -r "$core" | cut -c 1-64)
         for note in "$info.new" "$info.old"; do
@@ -259,11 +267,17 @@ ab_core_left() {
             break
         done
     fi
+    # Only the last step of the exchange is missing.
+    if [ -f "$info.old" ] && [ -n "$sha" ] && [ "$(cut -d ' ' -f 6 "$info" 2>/dev/null)" = "$sha" ] && ab_core_works; then rm -f "$info.old"; fi
     if [ -f "$info.old" ]; then
+        # The file of a core that runs keeps its place on the storage until it ends.
+        if ab_core; then
+            ! ab_wanted || runs=1
+            ab_stop
+        fi
         for AB_KEEP in "$core.old" "$RUN/core.old"; do
             [ -f "$AB_KEEP" ] || continue
-            ab_core_back "$(cat "$info.old")" || return 1
-            back=1
+            ab_core_back "$(cat "$info.old")" || { [ -z "$runs" ] || ab_start; return 1; }
             break
         done
     fi
@@ -272,8 +286,9 @@ ab_core_left() {
     done
     [ ! -f "$core" ] || rm -f "$core.old" "$RUN/core.old"
     # A download whose action was ended takes up memory.
-    rm -f "$core.new" "$info.new" "$info.old" "$RUN/try.core" "$RUN/new.core"
-    [ -z "$back" ] || ! ab_core || ab_restart >/dev/null
+    rm -f "$core.new" "$info.new" "$info.old" "$RUN/try.core" "$RUN/new.core" "$RUN/core.old.new"
+    # What comes next may need the net, and that the core.
+    [ -z "$runs" ] || { ab_start; ab_started; }
     return 0
 }
 
