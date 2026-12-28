@@ -19,6 +19,7 @@ jobs:
       publish: ${{ steps.plan.outputs.publish }}
       cores: ${{ steps.plan.outputs.cores }}
       versions: ${{ steps.plan.outputs.versions }}
+      feed: ${{ steps.plan.outputs.feed }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -133,6 +134,8 @@ jobs:
     environment: core-release
     permissions:
       contents: write
+    outputs:
+      feed: ${{ steps.publish.outputs.feed }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -146,7 +149,8 @@ jobs:
           pattern: core-*
           path: build/cores
           merge-multiple: true
-      - name: Publish
+      - id: publish
+        name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
@@ -171,7 +175,9 @@ jobs:
           persist-credentials: false
       - name: Mirror
         env:
+          # The list that was published just now, or the one that the plan found in order.
+          FEED: ${{ needs.publish.result == 'skipped' && needs.plan.outputs.feed || needs.publish.outputs.feed }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python3 tools/core_mirror.py
+        run: python3 tools/core_mirror.py --feed "$FEED"

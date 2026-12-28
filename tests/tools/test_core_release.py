@@ -1,6 +1,9 @@
 """Planning, publishing and mirroring cores: tools/core_plan.py, core_release.py and core_mirror.py."""
+import contextlib
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -31,10 +34,11 @@ class Broken(Exception):
 
 
 class GitHub:
-    """The releases of a repository. "log" lists what changed, and the change number "fail" goes wrong."""
+    """The releases of a repository. "log" lists what changed, and the change number "fail" goes wrong. For the next "late"
+    looks at a file that was replaced, the public address still gives the one from before."""
 
     def __init__(self):
-        self.releases, self.log, self.fail = {}, [], None
+        self.releases, self.log, self.fail, self.replaced, self.late = {}, [], None, {}, 0
 
     def change(self, *what):
         if self.fail is not None and len(self.log) == self.fail:
@@ -64,9 +68,13 @@ class GitHub:
 
     def upload(self, tag, file):
         self.change("upload", tag, file.name)
+        self.replaced[f"{tag}/{file.name}"] = self.releases[tag]["files"].get(file.name)
         self.releases[tag]["files"][file.name] = file.read_bytes()
 
     def fetch(self, path, missing=False):
+        if self.late and path in self.replaced:
+            self.late -= 1
+            return self.replaced[path]
         tag, name = path.split("/")
         release = self.releases.get(tag)
         if release and not release["draft"] and name in release["files"]:
@@ -131,13 +139,15 @@ class ReleaseTests(unittest.TestCase):
         return core_plan.plan(tags, self.github, self.public)
 
     def publish(self, plan):
-        return core_release.publish(self.github, plan, self.dir / "cores", self.key, self.public, "main")
+        changed, self.expected = core_release.publish(self.github, plan, self.dir / "cores", self.key, self.public, "main")
+        return changed
 
     def feed(self):
         return core_index.read(self.github.fetch("core-feed/index.txt").decode(), self.public)
 
-    def mirror(self):
-        return core_mirror.mirror(self.bucket, self.github.fetch, self.public)
+    def mirror(self, pause=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return core_mirror.mirror(self.bucket, self.github.fetch, self.expected, self.public, pause)
 
     # What each channel offers
 
@@ -160,6 +170,7 @@ class ReleaseTests(unittest.TestCase):
         self.publish(plan)
         feed = hashlib.sha256(self.github.fetch("core-feed/index.txt")).hexdigest()
         self.assertEqual(self.plan(TAGS), {**plan, "build": [], "publish": False, "feed": feed})
+        self.assertEqual(self.expected, feed)
         # A new alpha is built alone.
         plan = self.plan([*TAGS, "1.16.0-alpha.1"])
         self.assertEqual((plan["build"], plan["channels"]["alpha"], plan["channels"]["beta"]), (["1.16.0-alpha.1"], core_release.core_id("1.16.0-alpha.1"), beta()))
@@ -393,6 +404,59 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.mirror()
         self.assertNotIn("core-feed/index.txt", self.bucket.files)
+
+    def test_mirror_waits_for_the_new_list(self):
+        self.built("1.15.0-beta.4")
+        self.publish(self.plan(TAGS))
+        self.mirror()
+        self.built("1.15.0-beta.5")
+        self.publish(self.plan([*TAGS, "1.15.0-beta.5"]))
+        self.github.late, pauses = 3, []
+        self.assertEqual(len(self.mirror(pauses.append)), 4 + 1 + 4)
+        self.assertEqual(self.bucket.files["core-feed/index.txt"], self.github.fetch("core-feed/index.txt"))
+        self.assertEqual(pauses, [core_mirror.PAUSE] * 3)
+
+    def test_mirror_is_not_taken_back_to_an_old_list(self):
+        self.built("1.15.0-beta.4")
+        self.publish(self.plan(TAGS))
+        self.built("1.15.0-beta.5")
+        self.publish(self.plan([*TAGS, "1.15.0-beta.5"]))
+        self.mirror()
+        files = dict(self.bucket.files)
+        self.bucket.log.clear()
+        self.github.late, pauses = 1000, []
+        with self.assertRaises(SystemExit) as refused:
+            self.mirror(pauses.append)
+        self.assertIn("the mirror stays as it is", str(refused.exception))
+        self.assertEqual((self.bucket.log, self.bucket.files), ([], files))
+        self.assertEqual(sum(pauses), core_mirror.PATIENCE)
+
+    def test_the_jobs_hand_over_the_hash_of_the_list(self):
+        plan, output, feed = self.dir / "plan.json", self.dir / "output", hashlib.sha256(b"list").hexdigest()
+
+        def run(module, *args):
+            output.write_text("")
+            with mock.patch.object(sys, "argv", [module.__name__, *map(str, args)]), mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                module.main()
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+        found = {"channels": {}, "build": [], "publish": False, "feed": feed}
+        with mock.patch.object(core_plan, "git", return_value=""), mock.patch.object(core_plan, "plan", return_value=found):
+            self.assertEqual(run(core_plan, "--output", plan)["feed"], feed)
+            # Before the first publication there is no list.
+            found["feed"] = None
+            self.assertEqual(run(core_plan, "--output", plan)["feed"], "")
+        for changed in (True, False):
+            with mock.patch.object(core_release, "publish", return_value=(changed, feed)):
+                self.assertEqual(run(core_release, "--plan", plan, "--key", self.key), {"feed": feed})
+        with mock.patch.object(core_mirror, "mirror", return_value=[]) as mirror, mock.patch.dict(os.environ, R2_ACCOUNT_ID="a", R2_ACCESS_KEY_ID="b", R2_SECRET_ACCESS_KEY="c"):
+            run(core_mirror, "--feed", feed)
+            self.assertEqual(mirror.call_args.args[2], feed)
+            # A hash that got lost between the jobs must not pass for any list.
+            for args in ((), ("--feed", ""), ("--feed", feed[:-1])):
+                with self.subTest(args), self.assertRaises(SystemExit):
+                    run(core_mirror, *args)
+            self.assertEqual(mirror.call_count, 1)
 
     def test_request_signature(self):
         # The example "GET Bucket (List Objects)" of Amazon's documentation for Signature Version 4.

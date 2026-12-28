@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bring the mirror in line with the list of cores on GitHub.
 
-    python3 tools/core_mirror.py
+    python3 tools/core_mirror.py --feed SHA256
 
 The mirror is a Cloudflare R2 bucket for routers that cannot reach GitHub. It
 has the cores that the list names and nothing else: new cores first, then the
@@ -10,13 +10,19 @@ themselves, so they take nothing from a mirror that was not published here. An
 older list is published too: with one, a mirror could hide a newer core, or
 offer an older one, which the page marks as such.
 
+For a while after a change, GitHub's public address may still give the list from
+before. So the plan or the publication tells the hash of the list to mirror.
+
 The credentials come from R2_ACCOUNT_ID, R2_ACCESS_KEY_ID and
 R2_SECRET_ACCESS_KEY.
 """
+import argparse
 import datetime
 import hashlib
 import hmac
 import os
+import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +34,8 @@ from core_release import GitHub
 BUCKET = "airbox-core"
 FEED = "core-feed/index.txt"
 NAMESPACE = "{http://s3.amazonaws.com/doc/2006-03-01/}"
+# Seconds between two looks at GitHub's list, and how long the right one may take.
+PAUSE, PATIENCE = 10, 600
 
 
 def authorization(method, host, path, query, headers, payload, region, key_id, secret, stamp):
@@ -90,9 +98,22 @@ class Bucket:
         self.call("DELETE", key)
 
 
-def mirror(bucket, fetch, public=core_index.PUBLIC_KEY):
-    """Returns the keys that were uploaded or deleted."""
-    feed = fetch(FEED)
+def current(fetch, expected, pause):
+    """The list on GitHub, once it is the one with the hash EXPECTED."""
+    for waited in range(0, PATIENCE + 1, PAUSE):
+        if waited:
+            pause(PAUSE)
+        feed = fetch(FEED)
+        found = hashlib.sha256(feed).hexdigest()
+        if found == expected:
+            return feed
+        print(f"after {waited} s GitHub gives the list {found[:12]} and not yet {expected[:12]}", flush=True)
+    raise SystemExit("GitHub does not give the list that this run is about, and the mirror stays as it is. Run the workflow again")
+
+
+def mirror(bucket, fetch, expected, public=core_index.PUBLIC_KEY, pause=time.sleep):
+    """Mirror the list with the hash EXPECTED. Returns the keys that were uploaded or deleted."""
+    feed = current(fetch, expected, pause)
     wanted = {core_index.path(core): core for core in core_index.read(feed.decode(), public)[1]}
     present, changed = bucket.list(), []
     for key, core in sorted(wanted.items()):
@@ -114,10 +135,15 @@ def mirror(bucket, fetch, public=core_index.PUBLIC_KEY):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--feed", required=True, help="the SHA-256 of the list to mirror")
+    args = parser.parse_args()
+    if not re.fullmatch("[0-9a-f]{64}", args.feed):
+        parser.error("--feed is not a SHA-256")
     account, key_id, secret = (os.environ.get(name, "") for name in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"))
     if not (account and key_id and secret):
         raise SystemExit("the credentials of the mirror are not set")
-    changed = mirror(Bucket(account, key_id, secret), GitHub().fetch)
+    changed = mirror(Bucket(account, key_id, secret), GitHub().fetch, args.feed)
     print("\n".join(changed) if changed else "the mirror is up to date")
 
 

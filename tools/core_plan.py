@@ -6,7 +6,7 @@
 Every channel offers the newest version of its kinds: release has final
 versions, rc adds release candidates, beta and alpha add theirs. Older upstream
 series than 1.15 are not offered. In a GitHub workflow the plan also sets the
-outputs "build", "publish" and "cores".
+outputs "build", "publish", "cores", "versions" and "feed".
 """
 import argparse
 import hashlib
@@ -69,7 +69,8 @@ def main():
     if output := os.environ.get("GITHUB_OUTPUT"):
         cores = [{"version": version, "edition": edition, "arch": arch} for version in found["build"] for edition in EDITIONS for arch in ARCHES]
         with open(output, "a") as lines:
-            lines.write(f"build={json.dumps(bool(cores))}\npublish={json.dumps(found['publish'])}\ncores={json.dumps(cores)}\nversions={json.dumps(found['build'])}\n")
+            lines.write(f"build={json.dumps(bool(cores))}\npublish={json.dumps(found['publish'])}\ncores={json.dumps(cores)}\nversions={json.dumps(found['build'])}\n"
+                        f"feed={found['feed'] or ''}\n")
 
 
 if __name__ == "__main__":

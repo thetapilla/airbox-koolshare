@@ -7,11 +7,12 @@ A core's release never changes once it is public: it starts as a draft, its
 files are compared, it is published, and the public files are compared again.
 The signed list in the release "core-feed" moves last, and names a core only
 after its public files were looked at, so that a router never sees a core that
-cannot be downloaded.
+cannot be downloaded. In a GitHub workflow its hash becomes the output "feed".
 """
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -177,7 +178,8 @@ def earlier_build(name, current):
 
 
 def publish(github, plan, folder, key, public=core_index.PUBLIC_KEY, target="main"):
-    """Carry out a plan of tools/core_plan.py. Returns whether the list of cores has changed."""
+    """Carry out a plan of tools/core_plan.py. Returns whether the list of cores has changed, and the hash of the list that
+    is public now."""
     current = github.fetch("core-feed/index.txt", missing=True)
     listed = core_index.read(current.decode(), public) if current is not None else (NONE, [])
     # A plan that a newer one has overtaken would take the channels back. One that has been carried out already may run again.
@@ -194,7 +196,7 @@ def publish(github, plan, folder, key, public=core_index.PUBLIC_KEY, target="mai
     offered = [core for name, found in cores.items() if name in plan["channels"].values() for core in found]
     text = core_index.render(plan["channels"], offered)
     if current is not None and core_index.render(*listed) == text:
-        return False
+        return False, hashlib.sha256(current).hexdigest()
     with tempfile.TemporaryDirectory() as temporary:
         index = Path(temporary) / "index.txt"
         index.write_text(signed(text, key, public))
@@ -206,7 +208,7 @@ def publish(github, plan, folder, key, public=core_index.PUBLIC_KEY, target="mai
             # An earlier run may have stopped before the release was public.
             if feed["isDraft"]:
                 github.publish("core-feed")
-    return True
+        return True, hashlib.sha256(index.read_bytes()).hexdigest()
 
 
 def main():
@@ -216,8 +218,11 @@ def main():
     parser.add_argument("--key", type=Path, required=True)
     parser.add_argument("--target", default="main", help="the commit that the releases name")
     args = parser.parse_args()
-    changed = publish(GitHub(), json.loads(args.plan.read_text()), args.cores, args.key, target=args.target)
+    changed, feed = publish(GitHub(), json.loads(args.plan.read_text()), args.cores, args.key, target=args.target)
     print("the list of cores has changed" if changed else "the list of cores is up to date")
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a") as lines:
+            lines.write(f"feed={feed}\n")
 
 
 if __name__ == "__main__":
